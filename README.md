@@ -21,6 +21,7 @@
 </p>
 
 <p>
+  <a href="#screenshots">Screenshots</a> ·
   <a href="#what-you-can-do">Features</a> ·
   <a href="#run-the-desktop-app">Getting started</a> ·
   <a href="#try-the-included-example">Try it</a> ·
@@ -38,16 +39,33 @@ Collections are plain OpenCollection YAML, so you can review them in an editor
 and version them with your own Git tools.
 
 **Status: ALPHA.** The HTTP/HTTPS workflow is functional and under active
-development. Public installers target macOS. Windows and Linux x64 have
-automated package installation, startup and removal checks; their broader
-interactive acceptance is still incomplete. Performance targets are not
-guarantees. See [current limitations](#current-limitations) before adopting it.
+development. Public installers target macOS. Windows 11 x64 and Debian 13
+x86_64 passed interactive validation with the packages from
+[run 44791755659](https://github.com/Khr0x/nimblepost/actions/runs/44791755659).
+Performance targets are not guarantees. See [current limitations](#current-limitations).
+
+## Screenshots
+
+### Request editor and response
+
+![NimblePost on macOS showing the List Users GET request with its query parameter and a formatted JSON response with status 200](assets/screenshots/http-request.webp)
+
+The [included HTTP example](#try-the-included-example) shows a query parameter
+driven by a variable and its formatted JSON response.
+
+### Folder defaults
+
+![Folder defaults Sources tab showing inherited headers and variables from opencollection.yml alongside a variable defined in users/folder.yml](assets/screenshots/folder-defaults.webp)
+
+The **Sources** tab shows which YAML file defines each inherited or local value.
 
 ## What you can do
 
 - Organize multiple collections in local workspaces, with folders and request tabs.
 - Refresh the tree automatically after external editor or Git changes, while
   keeping edited requests protected with reload and save-copy options.
+- Open **Git changes** from a collection's actions menu to review diffs, stage
+  or unstage files and commit a selection with the system Git.
 - Create requests from the sidebar or start an untitled request and choose where
   to save it later.
 - Edit query parameters, headers, variables, environments and JSON/text/XML bodies.
@@ -189,8 +207,11 @@ package acceptance or performance on every platform.
 - Secrets can be supplied for execution in memory; there is no persistent
   operating-system keychain integration. Literal values saved in requests or
   drafts remain local file content, so keep credentials in secret variables.
-- There are no importers, integrated Git operations, scripts/assertions,
-  collection runners, GraphQL, gRPC or WebSocket support.
+- Git changes works with ordinary local checkouts and commits all explicitly
+  selected staged paths. Use your Git tools for branch management, network
+  operations, signing, hooks and Git LFS files.
+- Importers, scripts/assertions, collection runners, GraphQL, gRPC and WebSocket
+  support are planned.
 
 ## Repository layout
 
@@ -205,23 +226,10 @@ package acceptance or performance on every platform.
 
 ## Contributing
 
-Bug reports, documentation fixes and focused pull requests are welcome.
-For bugs, include your OS, app version, reproduction steps and expected versus
-actual behavior. Remove credentials and private API data from examples and logs.
-Use [GitHub Issues](https://github.com/Khr0x/nimblepost/issues) to discuss larger
-changes before implementing them.
-
-For a pull request, fork the repository, create a branch and keep the change
-focused. Add tests when behavior changes, run the development checks above and
-explain what changed and how you verified it. Keep the shared execution logic
-in `crates/core` so desktop and CLI behavior stays consistent.
-
-Include a Changeset for user-facing behavior changes; documentation-only
-changes do not need one. See the [release guide](.changeset/README.md).
-Contributions are accepted under the project's Apache-2.0 license.
-
-For security vulnerabilities, follow the [security policy](SECURITY.md) and
-report privately rather than opening a public issue.
+Bug reports, documentation fixes, and focused pull requests are welcome.
+See the [contributing guide](CONTRIBUTING.md) and
+[code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately using
+the channel in the [security policy](SECURITY.md).
 
 ## macOS ALPHA releases
 
@@ -254,3 +262,5 @@ source attribution. Third-party material retains its own licensing, including
 [Inter fonts](apps/desktop/src/assets/fonts/OFL.txt),
 [shadcn-svelte components](apps/desktop/src/lib/components/ui/LICENSE.md) and
 [Bruno test fixtures](tests/fixtures/opencollection/LICENSE.bruno.md).
+Desktop installers include the project license and third-party notices in
+the app's `licenses/` resources.
