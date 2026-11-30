@@ -598,3 +598,238 @@ async fn examples_load_and_secrets_remain_outside_source_documents() {
         .unwrap();
     prepare(&loaded, &ExecutionContext::default()).unwrap();
 }
+
+#[test]
+fn curl_import_preserves_literal_http_fields_and_curl_defaults() {
+    use nimblepost_core::preview_curl_import;
+    let source = concat!(
+        "curl.exe -XPATCH \\\r\n",
+        "  --url='https://example.test/items?k=one%20two&k=second' ",
+        "-H'X-Repeat: first' --header='x-repeat: second' ",
+        "-H 'Content-Type: text/plain' ",
+        "--data-raw=\"dollar=\\$value; backslash=\\n; quoted=\\\"ok\\\"\""
+    );
+    let preview = preview_curl_import(source).unwrap();
+    assert!(preview.omitted_credentials.is_empty());
+    assert_eq!(
+        preview.document["http"],
+        serde_json::json!({
+            "method": "PATCH",
+            "url": "https://example.test/items?k=one%20two&k=second",
+            "headers": [
+                {"name": "X-Repeat", "value": "first"},
+                {"name": "x-repeat", "value": "second"},
+                {"name": "Content-Type", "value": "text/plain"}
+            ],
+            "body": {"type": "text", "data": r#"dollar=$value; backslash=\n; quoted="ok""#}
+        })
+    );
+    assert_eq!(preview.document["settings"]["followRedirects"], false);
+
+    let form = preview_curl_import("curl -d 'x=one&x=two' https://example.test").unwrap();
+    assert_eq!(form.document["http"]["method"], "POST");
+    assert_eq!(form.document["http"]["body"]["data"], "x=one&x=two");
+    assert_eq!(
+        form.document["http"]["headers"][0]["value"],
+        "application/x-www-form-urlencoded"
+    );
+
+    let head = preview_curl_import("curl -I -- 'https://[::1]:1234/'").unwrap();
+    assert_eq!(head.document["http"]["method"], "HEAD");
+
+    let xml = preview_curl_import(
+        "curl -H 'Content-Type: application/problem+xml; charset=utf-8' --data-binary '<a>café</a>' https://example.test"
+    ).unwrap();
+    assert_eq!(
+        xml.document["http"]["body"],
+        serde_json::json!({"type": "xml", "data": "<a>café</a>"})
+    );
+
+    let adjacent =
+        preview_curl_import(r#"curl -d 'it'\''s literal $HOME `literal`' https://example.test"#)
+            .unwrap();
+    assert_eq!(
+        adjacent.document["http"]["body"]["data"],
+        "it's literal $HOME `literal`"
+    );
+    let literal_at = preview_curl_import("curl --data-raw @literal https://example.test").unwrap();
+    assert_eq!(literal_at.document["http"]["body"]["data"], "@literal");
+}
+
+#[test]
+fn curl_import_sanitizes_credentials_and_blocks_ambiguous_or_active_inputs() {
+    use nimblepost_core::preview_curl_import;
+    let source = "curl https://example.test -H 'Authorization: Bearer redacted-token'         -H 'X-Api-Key: redacted-api-key' -H 'Cookie: secret=redacted-cookie' -u 'redacted-user:pass'         --cookie 'x=redacted-cookie-option' --oauth2-bearer=redacted-bearer";
+    let preview = preview_curl_import(source).unwrap();
+    assert_eq!(preview.omitted_credentials, [3, 5, 7, 9, 11, 13]);
+    assert!(
+        !serde_json::to_string(&preview)
+            .unwrap()
+            .contains("redacted-")
+    );
+
+    for (source, expected) in [
+        ("echo curl https://example.test", "invalid-source"),
+        ("curl 'https://example.test", "invalid-source"),
+        ("curl -X", "invalid-source"),
+        ("curl https://example.test | cat", "unsupported-feature"),
+        (
+            "curl https://example.test; echo anything",
+            "unsupported-feature",
+        ),
+        ("curl https://example.test > result", "unsupported-feature"),
+        (
+            "curl https://example.test\necho anything",
+            "unsupported-feature",
+        ),
+        (
+            "curl \"https://example.test/$(echo redacted-value)\"",
+            "unsupported-feature",
+        ),
+        (
+            "curl \"https://example.test/`echo redacted-value`\"",
+            "unsupported-feature",
+        ),
+        ("curl https://example.test/$HOME", "unsupported-feature"),
+        (
+            "curl 'https://example.test/items/[1-2]'",
+            "unsupported-feature",
+        ),
+        (
+            "curl https://example.test https://other.test",
+            "unsupported-feature",
+        ),
+        (
+            "curl --config 'redacted-config' https://example.test",
+            "unsupported-feature",
+        ),
+        (
+            "curl -H @redacted-headers https://example.test",
+            "unsupported-feature",
+        ),
+        (
+            "curl --data-binary @redacted-content https://example.test",
+            "unsupported-feature",
+        ),
+        (
+            "curl -b redacted-file https://example.test",
+            "unsupported-feature",
+        ),
+        (
+            "curl -F 'file=@redacted-content' https://example.test",
+            "unsupported-feature",
+        ),
+        (
+            "curl '--proxy=redacted-url' https://example.test",
+            "unsupported-feature",
+        ),
+        ("curl -L https://example.test", "unsupported-feature"),
+        ("curl -d a -d b https://example.test", "unsupported-feature"),
+        ("curl -I -d a https://example.test", "unsupported-feature"),
+        (
+            "curl -d '{{secret}}' https://example.test",
+            "unsupported-feature",
+        ),
+        (
+            "curl -H 'Content-Length: 100' https://example.test",
+            "unsupported-feature",
+        ),
+        ("curl -H 'Accept:' https://example.test", "invalid-source"),
+        (
+            "curl -H 'X-Unsafe: a\r\nInjected: b' https://example.test",
+            "invalid-source",
+        ),
+        (
+            "curl --json not-json https://example.test",
+            "invalid-source",
+        ),
+        ("curl 'file:///redacted-file'", "invalid-source"),
+        (
+            "curl 'https://example.test/#redacted-fragment'",
+            "invalid-source",
+        ),
+        (
+            "curl 'https://redacted-user:pass@example.test/'",
+            "secret-decision",
+        ),
+        (
+            "curl 'https://example.test/?access%5Ftoken=redacted-token'",
+            "secret-decision",
+        ),
+    ] {
+        let Err(error) = preview_curl_import(source) else {
+            panic!("expected rejection for {source}");
+        };
+        assert_eq!(error.code, expected, "{source}");
+        assert!(error.argument.is_some());
+        assert!(!serde_json::to_string(&error).unwrap().contains("redacted-"));
+    }
+
+    for source in [
+        " ".repeat(8 * 1024 * 1024 + 1),
+        format!("curl https://example.test {}", "-H 'x: y' ".repeat(1_024)),
+    ] {
+        let Err(error) = preview_curl_import(&source) else {
+            panic!("expected input limit");
+        };
+        assert_eq!(error.code, "limit");
+    }
+    let escaped_document = format!(
+        "curl https://example.test -d '{}'",
+        "\n".repeat(4 * 1024 * 1024)
+    );
+    let Err(error) = preview_curl_import(&escaped_document) else {
+        panic!("expected document size limit");
+    };
+    assert_eq!(error.message, "The imported request exceeds 8 MiB.");
+}
+
+#[tokio::test]
+async fn imported_curl_round_trips_through_storage_and_http_without_exposing_source_credentials() {
+    use nimblepost_core::{create_request_from_draft, preview_curl_import};
+
+    let mut mock = server(
+        b"HTTP/1.1 302 Found\r\nLocation: /redirect\r\nContent-Length: 0\r\n\r\n",
+        Stall::None,
+    )
+    .await;
+    let collection = tempfile::tempdir().unwrap();
+    let root = collection.path();
+    std::fs::write(
+        root.join("opencollection.yml"),
+        "opencollection: '1.0.0'\ninfo: {name: test}\n",
+    )
+    .unwrap();
+    let payload = r#"{"nested":{"count":1}}"#;
+    let command = format!(
+        "curl '{}/items?tag=a%20b&tag=c' --json '{}' -H 'X-Repeat: first' -H 'X-Repeat: second' -H 'Authorization: Bearer secret-for-test'",
+        mock.url, payload
+    );
+    let conversion = preview_curl_import(&command).unwrap();
+    assert_eq!(conversion.omitted_credentials, [9]);
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    assert!(matches!(
+        mock.received.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let saved = create_request_from_draft(
+        root.to_owned(),
+        String::new(),
+        "Imported cURL".into(),
+        conversion.document,
+    )
+    .await
+    .unwrap();
+    assert!(!saved.original().contains("secret-for-test"));
+    let loaded = load_request(root, "imported-curl.yml", None).await.unwrap();
+    let request = prepare(&loaded, &ExecutionContext::default()).unwrap();
+    let result = execute(request, &CancellationToken::new()).await.unwrap();
+    assert_eq!(result.status, 302);
+    let sent = String::from_utf8((&mut mock.received).await.unwrap()).unwrap();
+    assert!(sent.starts_with("POST /items?tag=a%20b&tag=c HTTP/1.1\r\n"));
+    assert!(sent.contains("x-repeat: first\r\nx-repeat: second\r\n"));
+    assert!(sent.contains("content-type: application/json\r\n"));
+    assert!(sent.contains("accept: application/json\r\n"));
+    assert!(sent.ends_with(payload));
+    assert!(!sent.contains("authorization:"));
+}

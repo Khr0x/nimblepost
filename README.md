@@ -134,6 +134,11 @@ You can also use **Open collection** to select an existing folder containing
 `opencollection.yml`. The **+** button in the tab bar starts an untitled request;
 its first save asks for a name, collection and destination folder.
 
+Choose **Import cURL** from Home or the request tab bar to turn one HTTP(S)
+cURL command into an editable draft. Review the method, URL, headers and body
+before opening it. Recognized credentials require confirmation to leave them
+out. The command is parsed locally and the draft uses the usual **Save** flow.
+
 To compile the native executable without creating an installer:
 
 ```sh

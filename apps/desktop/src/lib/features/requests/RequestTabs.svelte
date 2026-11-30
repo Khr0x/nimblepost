@@ -2,15 +2,16 @@
   import { tick } from 'svelte';
   import { recordStage } from '../../desktop/native-profile';
   import { Button } from '$lib/components/ui/button';
-  import { ChevronLeft, ChevronRight, GitCompareArrows, Plus, X } from '@lucide/svelte';
+  import { ChevronLeft, ChevronRight, ClipboardPaste, GitCompareArrows, Plus, X } from '@lucide/svelte';
   import type { Draft } from './draft';
   import type { RequestTab } from './request-tabs';
 
   let { tabs, activeId, draft, gitTabs, activeGitRoot, disabled = false, visible = true,
-    onactivate, onclose, onnew, onactivategit, onclosegit }: {
+    onactivate, onclose, onnew, onimport, onactivategit, onclosegit }: {
     tabs: RequestTab[]; activeId: number; draft: Draft | null; disabled?: boolean; visible?: boolean;
     gitTabs: { id: string; collection: { root: string; name: string } }[]; activeGitRoot: string | null;
     onactivate: (id: number) => Promise<void>; onclose: (id: number) => Promise<void>; onnew: () => Promise<void>;
+    onimport: (event: MouseEvent) => void;
     onactivategit: (root: string) => Promise<void>; onclosegit: (root: string) => Promise<void>;
   } = $props();
   const isEdited = $derived(!!draft?.edits.length);
@@ -93,4 +94,5 @@
     </div>
   {/if}
   <Button variant="ghost" size="icon-sm" class="size-[28px] shrink-0 text-muted-foreground" aria-label="New request" title="New untitled request" {disabled} onclick={onnew}><Plus aria-hidden="true" /></Button>
+  <Button variant="ghost" size="icon-sm" class="size-[28px] shrink-0 text-muted-foreground" aria-label="Import cURL" title="Import cURL" {disabled} onclick={onimport}><ClipboardPaste aria-hidden="true" /></Button>
 </nav>

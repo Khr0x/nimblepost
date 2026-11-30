@@ -7,7 +7,7 @@
   import { readTheme, saveTheme, type Theme } from '$lib/layout/theme';
   import { SIDEBAR_MIN_WIDTH, sidebarMaxWidth, clampSidebarWidth, readSidebarWidth, saveSidebarWidth } from '$lib/layout/sidebar';
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
-  import { api, type Collection, type CollectionChange, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
+  import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
   import { fileTree, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
   import { recordStage } from '$lib/desktop/native-profile';
@@ -18,6 +18,7 @@
   import { editRequestUrl, requestUrlWithParams } from '$lib/features/requests/request-url';
   import RequestEditor from '$lib/features/requests/RequestEditor.svelte';
   import RequestTabs from '$lib/features/requests/RequestTabs.svelte';
+  import CurlImportDialog from '$lib/features/requests/CurlImportDialog.svelte';
   let validationHideResponseView = $state(false);
   import ResponseText from '$lib/features/responses/ResponseText.svelte';
   import brandLight from './assets/nimblepost-glyph-light.svg';
@@ -31,7 +32,7 @@
   import * as Select from '$lib/components/ui/select';
   import * as ContextMenu from '$lib/components/ui/context-menu';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-  import { Check, ChevronDown, Copy, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Pencil, Plus, RotateCcw, Save, Send, Settings2, Trash2, X } from '@lucide/svelte';
+  import { Check, ChevronDown, ClipboardPaste, Copy, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Pencil, Plus, RotateCcw, Save, Send, Settings2, Trash2, X } from '@lucide/svelte';
 
   let theme = $state<Theme>(readTheme());
   let sidebarWidth = $state(readSidebarWidth());
@@ -339,6 +340,8 @@
   const creationMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map(value => ({ value, label: value }));
   let creationUrl = $state('');
   let creationError = $state('');
+  let curlImportOpen = $state(false);
+  let curlImportTrigger = $state<HTMLElement | null>(null);
   $effect(() => {
     if (!recoveryReady || recoveryBlocked || !workspace || loading || closingWindow) return;
     const began = import.meta.env.VITE_NATIVE_VALIDATION === '1' ? performance.now() : 0;
@@ -398,7 +401,7 @@
   }
   async function refreshExternalCollections() {
     if (externalDisposed || closingWindow) return;
-    if (workspaceBusy || chunkLoading || creation || deletingRequest || deletingWorkspace || closingRequestTab !== null || environmentOpen || addingEnvironment || defaultsTarget || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
+    if (workspaceBusy || chunkLoading || creation || curlImportOpen || deletingRequest || deletingWorkspace || closingRequestTab !== null || environmentOpen || addingEnvironment || defaultsTarget || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
     if (!workspace) return;
     const roots = new Set(pendingExternalRoots); pendingExternalRoots.clear();
     if (!roots.size) return;
@@ -478,11 +481,22 @@
     const item = requestTabs.find(item => item.id === activeRequestTab);
     if (item && draft) Object.assign(item, { draft, environment, baseUrl, response, body, offset, decoder: response?.text ? decoder : undefined });
   }
-  async function newUntitled() {
+  function openCurlImport(event: MouseEvent) {
+    if (defaultsTarget || workspaceBusy || chunkLoading || envDraft?.edits.length) return;
+    curlImportTrigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    curlImportOpen = true;
+  }
+  async function newUntitled(imported?: CurlImport['document']) {
     if (defaultsTarget || workspaceBusy || chunkLoading || envDraft?.edits.length) return;
     activeGitRoot = null;
     stashRequestTab();
-    draft = untitledDraft(); selected = ''; requestName = 'Untitled'; method = 'GET'; url = '';
+    if (imported) {
+      draft = draftFrom({ name: imported.info.name, method: imported.http.method, url: imported.http.url,
+        revision: 0, diagnostics: [], document: imported });
+      editDraft(draft, ['info', 'name'], imported.info.name);
+      environment = ''; baseUrl = ''; secretNames = []; secrets = {};
+    } else draft = untitledDraft();
+    selected = ''; requestName = draft.value.info.name; method = draft.value.http.method; url = draft.value.http.url;
     response = null; body = ''; offset = 0; decoder = new TextDecoder(); error = ''; notice = ''; home = false; manageWorkspacesOpen = false; environmentOpen = false; envDraft = null;
     activeRequestTab = ++nextRequestTab;
     requestTabs.push({ id: activeRequestTab, root: collection?.root ?? null, path: '', source: null, draft, environment, baseUrl, response: null, body: '', offset: 0 });
@@ -1174,7 +1188,7 @@
   }
 
   async function cancel() { try { await api.cancel(); } catch (e) { error = String(e); } }
-  function shortcut(e: KeyboardEvent) { if (activeGitTab || gitOperating || defaultsTarget || creation || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen || closingRequestTab !== null) return; if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void send(); } if ((e.metaKey || e.ctrlKey) && e.key === 's') { e.preventDefault(); if (environmentOpen) void saveEnvironment(); else void saveRequest(); } }
+  function shortcut(e: KeyboardEvent) { if (activeGitTab || gitOperating || defaultsTarget || creation || curlImportOpen || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen || closingRequestTab !== null) return; if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void send(); } if ((e.metaKey || e.ctrlKey) && e.key === 's') { e.preventDefault(); if (environmentOpen) void saveEnvironment(); else void saveRequest(); } }
   const size = (bytes: number) => bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
 </script>
 
@@ -1247,7 +1261,7 @@
         <div class="request-toolbar">
           <RequestTabs tabs={requestTabs} activeId={activeRequestTab} {draft} {gitTabs} {activeGitRoot}
             disabled={workspaceBusy || chunkLoading} visible={!manageWorkspacesOpen && !environmentOpen}
-            onactivate={activateEditorTab} onclose={closeRequestTab} onnew={newUntitled}
+            onactivate={activateEditorTab} onclose={closeRequestTab} onnew={() => newUntitled()} onimport={openCurlImport}
             onactivategit={activateGitTab} onclosegit={closeGitTab} />
           {#if collection && !activeGitTab}<div class="request-environment"><DropdownMenu.Root>
             <DropdownMenu.Trigger bind:ref={environmentMenuTrigger} class="workspace-select environment-select" aria-label="Environment" title="Switch environment" disabled={busy || loading}><span class="workspace-name">{environment || 'No environment'}</span><ChevronDown size={12} aria-hidden="true" /></DropdownMenu.Trigger>
@@ -1309,7 +1323,7 @@
         {/if}
         </div>
       {:else if !activeGitTab}
-        <div class="welcome"><span class="eyebrow">{welcomeCollection ? welcomeCollection.name : 'API DEVELOPMENT, LOCALLY'}</span><h1>{#if welcomeCollection}Your collection is ready.{:else if workspace?.collections.length}Choose a collection.{:else}A small client.<br />Your whole workflow.{/if}</h1><p>{#if welcomeCollection}Create your first request to get started.{:else if workspace?.collections.length}Select a collection in the sidebar or open another folder.{:else}Create a collection or open one from your repository.<br />Send requests without leaving your machine.{/if}</p><div>{#if welcomeCollection}<Button size="lg" onclick={() => beginCreate('request')} disabled={loading || welcomeCollection.readOnly}><Plus aria-hidden="true" />New request</Button>{:else}<Button size="lg" onclick={() => beginCreate('collection')} disabled={loading}><FolderPlus aria-hidden="true" />New collection</Button><Button variant="outline" size="lg" onclick={() => open()} disabled={loading}><FolderOpen aria-hidden="true" />Open collection</Button><Button variant="ghost" size="lg" onclick={() => open(true)} disabled={loading}>Try example</Button>{/if}</div>{#if error}<div class="error" role="alert">{error}</div>{/if}</div>
+        <div class="welcome"><span class="eyebrow">{welcomeCollection ? welcomeCollection.name : 'API DEVELOPMENT, LOCALLY'}</span><h1>{#if welcomeCollection}Your collection is ready.{:else if workspace?.collections.length}Choose a collection.{:else}A small client.<br />Your whole workflow.{/if}</h1><p>{#if welcomeCollection}Create your first request to get started.{:else if workspace?.collections.length}Select a collection in the sidebar or open another folder.{:else}Create a collection or open one from your repository.<br />Send requests without leaving your machine.{/if}</p><div>{#if welcomeCollection}<Button size="lg" onclick={() => beginCreate('request')} disabled={loading || welcomeCollection.readOnly}><Plus aria-hidden="true" />New request</Button>{:else}<Button size="lg" onclick={() => beginCreate('collection')} disabled={loading}><FolderPlus aria-hidden="true" />New collection</Button><Button variant="outline" size="lg" onclick={() => open()} disabled={loading}><FolderOpen aria-hidden="true" />Open collection</Button><Button variant="ghost" size="lg" onclick={() => open(true)} disabled={loading}>Try example</Button>{/if}<Button variant="outline" size="lg" onclick={openCurlImport} disabled={workspaceBusy || chunkLoading}><ClipboardPaste aria-hidden="true" />Import cURL</Button></div>{#if error}<div class="error" role="alert">{error}</div>{/if}</div>
       {/if}
       {#if GitChanges}
         {#each gitTabs as tab (tab.id)}
@@ -1332,6 +1346,8 @@
   </footer>
 </div>
 
+{#if curlImportOpen}<CurlImportDialog returnFocus={curlImportTrigger} onclose={() => curlImportOpen = false}
+  onaccept={(document) => { curlImportOpen = false; void newUntitled(document); }} />{/if}
 {#if defaultsTarget && DefaultsEditor}<DefaultsEditor bind:this={defaultsEditor} collection={defaultsTarget.collection} folder={defaultsTarget.folder} onclose={closeDefaults} onsaved={() => defaultsVersion++} />{/if}
 {#if creation}
   <Dialog.Root open={true} onOpenChange={(open) => { if (!open && !loading) cancelCreation(); }}><Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false} aria-label={titles[creation]} onInteractOutside={(event) => event.preventDefault()} onEscapeKeydown={(event) => { if (loading) event.preventDefault(); }} onOpenAutoFocus={(event) => { event.preventDefault(); document.querySelector<HTMLElement>('.shadcn-modal [autofocus]')?.focus(); }} onCloseAutoFocus={(event) => { event.preventDefault(); if (manageWorkspacesOpen) restoreWorkspaceManagerFocus(); else void restoreTreeFocus(creationReturnFocus); }}>

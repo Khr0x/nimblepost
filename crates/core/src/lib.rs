@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 mod collection;
+mod curl_import;
 mod environment;
 mod error;
 mod history;
@@ -13,6 +14,7 @@ pub use collection::{
     DefaultsDocument, Document, DocumentKind, LoadedRequest, load_defaults, load_environment,
     load_request, read_within,
 };
+pub use curl_import::{CurlImport, CurlImportError, preview_curl_import};
 pub use environment::{ExecutionContext, VariableOrigin, VariablePreview, inherited_variables};
 pub use error::{Error, NetworkError, Result};
 pub use history::{History, HistoryEntry};

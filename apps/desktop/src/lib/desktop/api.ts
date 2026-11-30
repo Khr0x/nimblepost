@@ -18,6 +18,14 @@ export interface RequestInspection { request: RequestInfo; changed: boolean | nu
 export interface FieldEdit { path: string[]; value: unknown }
 export interface RequestInfo { name: string; method: string; url: string; revision: number; document: Record<string, any>; diagnostics: string[] }
 export interface RequestSummary { name: string; method: string }
+export interface CurlImport {
+  document: {
+    info: { name: string; type: 'http' };
+    http: { method: string; url: string; headers?: { name: string; value: string }[]; body?: { type: 'text' | 'json' | 'xml'; data: string } };
+    settings: { followRedirects: false };
+  };
+  omittedCredentials: number[];
+}
 export interface DefaultsSource { path: string; headers: { name: string; disabled: boolean }[]; variables: { name: string; disabled: boolean }[]; auth: string | null }
 export interface DefaultsView { path: string; document: RequestInfo; ancestors: DefaultsSource[]; missing: boolean }
 export interface VariablePreview { name: string; value: string | null; scope: string; path: string; secret: boolean }
@@ -54,6 +62,7 @@ let gitOperationId = 0;
 export function nextGitOperationId() { return ++gitOperationId; }
 
 export const api = {
+  previewCurlImport: (source: string) => invoke<CurlImport>('preview_curl_import', { source }),
   git: (root: string, operationId: number, action: GitAction) => invoke<GitReply>('git_operation', { input: { root, operationId, action } }),
   cancelGit: (operationId: number) => invoke<void>('git_cancel', { operationId }),
   recovery: () => invoke<RecoveryView>('read_recovery'),

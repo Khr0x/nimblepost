@@ -173,11 +173,13 @@ impl Variables {
     }
 
     pub(crate) fn interpolate(&self, input: &str, field: &str) -> Result<String> {
+        // Adjacent closing braces are ordinary data in a body, including nested JSON.
+        let strict_closing_braces = field != "http.body.data";
         let mut rest = input;
         let mut output = String::new();
         while let Some(start) = rest.find("{{") {
             let prefix = &rest[..start];
-            if prefix.contains("}}") {
+            if strict_closing_braces && prefix.contains("}}") {
                 return Err(Error::config("", field, "Placeholder mal formado"));
             }
             output.push_str(prefix);
@@ -206,7 +208,7 @@ impl Variables {
             output.push_str(value);
             rest = &tail[end + 2..];
         }
-        if rest.contains("}}") {
+        if strict_closing_braces && rest.contains("}}") {
             return Err(Error::config("", field, "Placeholder mal formado"));
         }
         output.push_str(rest);
