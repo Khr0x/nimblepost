@@ -10,6 +10,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod sync;
+
 const MAX_ENTRIES: usize = 10_000;
 const SYMBOLIC_LINK: &str =
     "This path uses a symbolic link. Git Changes only supports regular files.";
@@ -95,7 +97,7 @@ impl<'a> Repo<'a> {
         let snapshot = self.snapshot().await?;
         match action {
             Action::Status => Ok(Reply::Status {
-                status: snapshot.status,
+                status: self.sync_status(snapshot.status).await,
             }),
             Action::Diff {
                 path,
@@ -157,10 +159,11 @@ impl<'a> Repo<'a> {
                 snapshot.status.ensure_mutable()?;
                 self.commit(snapshot, paths, message, &revision).await
             }
+            action => self.sync(snapshot, action).await,
         }
     }
 
-    async fn config(&self) -> Result<(Option<Error>, bool)> {
+    async fn config(&self) -> Result<(Option<Error>, bool, [u8; 32])> {
         for directory in [".git", ".git/objects", ".git/refs"] {
             if metadata(&self.git.directory.join(directory))?
                 .is_none_or(|item| !item.is_dir() || is_link(&item))
@@ -182,6 +185,7 @@ impl<'a> Repo<'a> {
             .git
             .read(&["config", "--null", "--show-scope", "--list", "--includes"])
             .await?;
+        let config_digest = Sha256::digest(&config).into();
         let config = utf8(&config)?;
         let mut hooks = self.git.directory.join(".git/hooks");
         let mut signing = false;
@@ -241,7 +245,7 @@ impl<'a> Repo<'a> {
         } else {
             None
         };
-        Ok((block, has_filters))
+        Ok((block, has_filters, config_digest))
     }
 
     async fn index(&self) -> Result<Option<Vec<u8>>> {
@@ -256,7 +260,7 @@ impl<'a> Repo<'a> {
     }
 
     async fn snapshot(&self) -> Result<Snapshot> {
-        let (commit_block, has_filters) = self.config().await?;
+        let (commit_block, has_filters, config_digest) = self.config().await?;
         let index = self.index().await?;
         if !self
             .git
@@ -274,6 +278,7 @@ impl<'a> Repo<'a> {
                 "--porcelain=v2",
                 "-z",
                 "--branch",
+                "--ahead-behind",
                 "--no-renames",
                 "--untracked-files=all",
                 "--ignore-submodules=all",
@@ -318,7 +323,12 @@ impl<'a> Repo<'a> {
         if let Some(index) = &index {
             hash.update(index);
         }
-        status.revision = format!("{:x}", hash.finalize());
+        let revision = hash.finalize();
+        status.revision = format!("{revision:x}");
+        let mut sync_hash = Sha256::new();
+        sync_hash.update(revision);
+        sync_hash.update(config_digest);
+        status.sync_revision = format!("{:x}", sync_hash.finalize());
         if status.mutation_block.is_none()
             && [
                 "MERGE_HEAD",
@@ -952,10 +962,15 @@ fn parse_status(raw: &[u8], prefix: &str) -> Result<Status> {
         branch: None,
         head_oid: None,
         revision: String::new(),
+        sync_revision: String::new(),
         entries: Vec::new(),
         outside_staged_count: 0,
         mutation_block: None,
         commit_block: None,
+        upstream: None,
+        ahead: 0,
+        behind: 0,
+        sync: None,
     };
     let mut count = 0;
     for record in utf8(raw)?.split_terminator('\0') {
@@ -964,6 +979,20 @@ fn parse_status(raw: &[u8], prefix: &str) -> Result<Status> {
         } else if let Some(value) = record.strip_prefix("# branch.oid ") {
             if value != "(initial)" {
                 status.head_oid = Some(oid(value.as_bytes())?.to_owned());
+            }
+        } else if let Some(value) = record.strip_prefix("# branch.upstream ") {
+            status.upstream = Some(value.to_owned());
+        } else if let Some(value) = record.strip_prefix("# branch.ab ") {
+            let (ahead, behind) = value.split_once(' ').ok_or_else(Error::io)?;
+            if value != "+? -?" {
+                status.ahead = ahead
+                    .strip_prefix('+')
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(Error::io)?;
+                status.behind = behind
+                    .strip_prefix('-')
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(Error::io)?;
             }
         } else if !record.starts_with("# ") {
             count += 1;

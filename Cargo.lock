@@ -2282,6 +2282,7 @@ name = "nimblepost-desktop"
 version = "0.2.0-alpha.4"
 dependencies = [
  "base64 0.22.1",
+ "libc",
  "nimblepost-core",
  "notify",
  "serde",
@@ -2292,6 +2293,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

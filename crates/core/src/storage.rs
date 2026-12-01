@@ -25,20 +25,23 @@ pub struct FieldEdit {
 impl Document {
     pub fn edited(&self, kind: DocumentKind, edits: &[FieldEdit]) -> Result<Self> {
         if edits.len() > 1024 {
-            return Err(self.error("edits", "Máximo 1,024 cambios por guardado"));
+            return Err(self.error("edits", "You can save up to 1,024 edits at once"));
         }
         let mut syntax = yaml_edit::YamlFile::from_str(self.original())
-            .map_err(|_| self.error("yaml", "Esta representación YAML no admite edición segura"))?;
+            .map_err(|_| self.error("yaml", "This YAML cannot be edited safely"))?;
         if syntax.to_string() != self.original() {
-            return Err(self.error("yaml", "El editor no conserva este documento byte a byte"));
+            return Err(self.error(
+                "yaml",
+                "The editor cannot preserve this document byte for byte",
+            ));
         }
         let mut expected = self.value.clone();
         for edit in edits {
             let tree = syntax
                 .document()
-                .ok_or_else(|| self.error("yaml", "Documento ausente"))?;
+                .ok_or_else(|| self.error("yaml", "Document is missing"))?;
             if !allowed(kind, &edit.path) {
-                return Err(self.error("edits.path", "Campo no editable en esta versión"));
+                return Err(self.error("edits.path", "This field cannot be edited in this version"));
             }
             let mut path = String::new();
             for segment in &edit.path {
@@ -53,7 +56,7 @@ impl Document {
             }
             let before = expected.clone();
             change_value(&mut expected, &edit.path, edit.value.as_ref())
-                .map_err(|_| self.error("edits.path", "Ruta o índice inválido"))?;
+                .map_err(|_| self.error("edits.path", "Invalid path or index"))?;
             if expected == before {
                 continue;
             }
@@ -68,13 +71,13 @@ impl Document {
                     // yaml-edit 0.3.2 misindents inserted collections. Create a scalar
                     // slot, then insert a JSON flow value (valid YAML 1.2) at its span.
                     tree.try_set_path(&path, yaml_edit::YamlValue::parse_raw("null"))
-                        .map_err(|_| self.error("edits.path", "No se pudo crear el nodo"))?;
+                        .map_err(|_| self.error("edits.path", "Could not create the node"))?;
                     tree.try_get_path(&path)
-                        .map_err(|_| self.error("edits.path", "Nodo insertado ausente"))?
+                        .map_err(|_| self.error("edits.path", "Inserted node is missing"))?
                 };
                 let range = node
                     .as_node()
-                    .ok_or_else(|| self.error("edits.path", "Nodo sin posición"))?
+                    .ok_or_else(|| self.error("edits.path", "Node position is missing"))?
                     .text_range();
                 let mut rendered = syntax.to_string();
                 let start = usize::from(range.start());
@@ -94,7 +97,7 @@ impl Document {
                 }
                 rendered.replace_range(start..end, &replacement);
                 syntax = yaml_edit::YamlFile::from_str(&rendered)
-                    .map_err(|_| self.error("yaml", "Edición no conservable"))?;
+                    .map_err(|_| self.error("yaml", "The edit cannot be preserved"))?;
             } else {
                 if let Some(index) = edit.path.last().and_then(|part| part.parse::<usize>().ok()) {
                     let parent = path.rsplit_once('[').unwrap().0;
@@ -102,10 +105,10 @@ impl Document {
                         .ok()
                         .and_then(|node| node.as_sequence().cloned())
                         .and_then(|sequence| sequence.remove(index))
-                        .ok_or_else(|| self.error("edits.path", "No se pudo eliminar la fila"))?;
+                        .ok_or_else(|| self.error("edits.path", "Could not remove the row"))?;
                 } else {
                     tree.try_remove_path(&path)
-                        .map_err(|_| self.error("edits.path", "No se pudo eliminar el nodo"))?;
+                        .map_err(|_| self.error("edits.path", "Could not remove the node"))?;
                 }
             }
         }
@@ -116,12 +119,12 @@ impl Document {
         if edited.value != expected {
             return Err(self.error(
                 "yaml",
-                "La edición cambiaría otros valores; guardado bloqueado",
+                "The edit would change other values and cannot be saved",
             ));
         }
         let old = self.validation_signatures(kind);
         if !edited.validation_signatures(kind).is_subset(&old) {
-            return Err(self.error("edits", "El cambio introduce errores de esquema"));
+            return Err(self.error("edits", "The edit introduces schema errors"));
         }
         Ok(edited)
     }
@@ -255,7 +258,7 @@ pub async fn save_document(original: Document, edited: Document) -> Result<Docum
     tokio::task::spawn_blocking(move || {
         let _writer = WRITER.lock().unwrap();
         if original.path() != edited.path() {
-            return Err(original.error("path", "El destino del documento cambió"));
+            return Err(original.error("path", "The document destination changed"));
         }
         let metadata = check_revision(&original)?;
         if original.original() == edited.original() {
@@ -296,13 +299,13 @@ pub async fn save_document(original: Document, edited: Document) -> Result<Docum
             .map_err(|_| {
                 original.error(
                     "save",
-                    "Archivo reemplazado, pero no se pudo sincronizar el directorio",
+                    "File replaced, but the directory could not be synced",
                 )
             })?;
         Ok(edited)
     })
     .await
-    .map_err(|_| Error::config("", "save", "No se pudo completar el guardado"))?
+    .map_err(|_| Error::config("", "save", "Could not complete the save"))?
 }
 
 pub async fn create_environment(root: PathBuf, name: String) -> Result<Document> {
@@ -318,7 +321,7 @@ pub async fn create_environment(root: PathBuf, name: String) -> Result<Document>
             return Err(Error::config(
                 &root,
                 "name",
-                "Usa 1–64 letras ASCII, números, _ o -",
+                "Use 1–64 ASCII letters, digits, underscores, or hyphens",
             ));
         }
         let directory = root.join("environments");
@@ -332,7 +335,7 @@ pub async fn create_environment(root: PathBuf, name: String) -> Result<Document>
             return Err(Error::config(
                 directory,
                 "path",
-                "La ruta sale de la raíz abierta",
+                "Path is outside the open collection root",
             ));
         }
         let path = directory.join(format!("{name}.yml"));
@@ -348,7 +351,7 @@ pub async fn create_environment(root: PathBuf, name: String) -> Result<Document>
         Ok(doc)
     })
     .await
-    .map_err(|_| Error::config("", "environment", "No se pudo crear el environment"))?
+    .map_err(|_| Error::config("", "environment", "Could not create the environment"))?
 }
 
 /// Explicitly create missing folder metadata; never replace a file that appeared meanwhile.
@@ -359,9 +362,10 @@ pub async fn create_folder_defaults(
 ) -> Result<Document> {
     let scope = crate::load_defaults(&root, &folder).await?;
     if !scope.missing {
-        return Err(scope
-            .document
-            .error("folder", "El archivo de defaults ya existe; recarga"));
+        return Err(scope.document.error(
+            "folder",
+            "The defaults file already exists. Reload from disk.",
+        ));
     }
     let document = scope.document.edited(DocumentKind::Folder, &edits)?;
     document.validate(DocumentKind::Folder)?;
@@ -371,7 +375,7 @@ pub async fn create_folder_defaults(
         Ok(document)
     })
     .await
-    .map_err(|_| Error::config("", "folder", "No se pudieron crear los defaults"))?
+    .map_err(|_| Error::config("", "folder", "Could not create the defaults file"))?
 }
 
 fn write_new_document(doc: &Document) -> Result<()> {
@@ -394,7 +398,11 @@ fn write_new_with_permissions(doc: &Document, permissions: Option<fs::Permission
         .map_err(|e| Error::io(path, e))?;
     temporary.persist_noclobber(path).map_err(|e| {
         if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::config(path, "fileName", "El archivo ya existe; usa otro nombre")
+            Error::config(
+                path,
+                "fileName",
+                "A file with this name already exists. Choose a different name.",
+            )
         } else {
             Error::io(path, e.error)
         }
@@ -407,7 +415,7 @@ fn validate_new_name(root: &Path, name: &str, file_name: &str) -> Result<()> {
         return Err(Error::config(
             root,
             "name",
-            "Usa un nombre de 1–128 caracteres sin controles",
+            "Use a name with 1–128 characters and no control characters",
         ));
     }
     if file_name.is_empty()
@@ -425,7 +433,7 @@ fn validate_new_name(root: &Path, name: &str, file_name: &str) -> Result<()> {
         return Err(Error::config(
             root,
             "fileName",
-            "Usa 1–64 letras ASCII, números, _ o -; sin nombres reservados",
+            "Use 1–64 ASCII letters, digits, underscores, or hyphens. Reserved names are unavailable.",
         ));
     }
     Ok(())
@@ -448,7 +456,11 @@ pub async fn create_collection(parent: PathBuf, name: String, folder: String) ->
         doc.validate(DocumentKind::Collection)?;
         fs::create_dir(&root).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::config(&root, "folder", "La carpeta ya existe; usa otro nombre")
+                Error::config(
+                    &root,
+                    "folder",
+                    "A folder with this name already exists. Choose a different name.",
+                )
             } else {
                 Error::io(&root, e)
             }
@@ -461,7 +473,7 @@ pub async fn create_collection(parent: PathBuf, name: String, folder: String) ->
         Ok(root)
     })
     .await
-    .map_err(|_| Error::config("", "collection", "No se pudo crear la colección"))?
+    .map_err(|_| Error::config("", "collection", "Could not create the collection"))?
 }
 
 fn request_name(root: &Path, name: &str, file_name: &str) -> Result<()> {
@@ -470,7 +482,7 @@ fn request_name(root: &Path, name: &str, file_name: &str) -> Result<()> {
         return Err(Error::config(
             root,
             "fileName",
-            "Este nombre está reservado para metadatos de la colección",
+            "This name is reserved for collection metadata",
         ));
     }
     Ok(())
@@ -497,7 +509,7 @@ fn directory_within(root: &Path, folder: &str) -> Result<PathBuf> {
         return Err(Error::config(
             relative,
             "folder",
-            "Selecciona una carpeta de la colección",
+            "Select a folder in the collection",
         ));
     }
     let path = root.join(relative);
@@ -506,7 +518,7 @@ fn directory_within(root: &Path, folder: &str) -> Result<PathBuf> {
         return Err(Error::config(
             path,
             "folder",
-            "La carpeta debe estar dentro de la colección y no ser un enlace",
+            "Choose a folder inside the collection that is not a link",
         ));
     }
     Ok(resolved)
@@ -523,7 +535,7 @@ fn validate_folder_name(root: &Path, name: &str, folder: &str) -> Result<()> {
     ]
     .contains(&folder.to_ascii_lowercase().as_str())
     {
-        return Err(Error::config(root, "folder", "Nombre de carpeta reservado"));
+        return Err(Error::config(root, "folder", "Reserved folder name"));
     }
     Ok(())
 }
@@ -539,7 +551,7 @@ pub async fn rename_folder(root: PathBuf, folder: String, name: String) -> Resul
         validate_folder_name(&root, &name, &name)?;
         let source = directory_within(&root, &folder)?;
         if source == root {
-            return Err(Error::config(source, "folder", "Selecciona una subcarpeta"));
+            return Err(Error::config(source, "folder", "Select a subfolder"));
         }
         let destination = source.parent().unwrap().join(name);
         if source == destination {
@@ -550,7 +562,7 @@ pub async fn rename_folder(root: PathBuf, folder: String, name: String) -> Resul
                 return Err(Error::config(
                     destination,
                     "folder",
-                    "La carpeta ya existe; usa otro nombre",
+                    "A folder with this name already exists. Choose a different name.",
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -561,7 +573,7 @@ pub async fn rename_folder(root: PathBuf, folder: String, name: String) -> Resul
         Ok(destination)
     })
     .await
-    .map_err(|_| Error::config("", "folder", "No se pudo renombrar la carpeta"))?
+    .map_err(|_| Error::config("", "folder", "Could not rename the folder"))?
 }
 
 pub async fn create_folder(
@@ -581,7 +593,7 @@ pub async fn create_folder(
             return Err(Error::config(
                 &root,
                 "folder",
-                "Nombre reservado o profundidad máxima de carpetas alcanzada",
+                "Reserved folder name or maximum folder depth reached",
             ));
         }
         let path = directory_within(&root, &parent)?.join(folder);
@@ -601,7 +613,7 @@ pub async fn create_folder(
         Ok(path)
     })
     .await
-    .map_err(|_| Error::config("", "folder", "No se pudo crear la carpeta"))?
+    .map_err(|_| Error::config("", "folder", "Could not create the folder"))?
 }
 
 /// Create a request in an existing collection folder with an exclusive, validated YAML write.
@@ -627,13 +639,13 @@ pub async fn create_request_with_edits(
     edits: Vec<FieldEdit>,
 ) -> Result<Document> {
     if reqwest::Method::from_bytes(method.as_bytes()).is_err() {
-        return Err(Error::config(&root, "method", "Método HTTP inválido"));
+        return Err(Error::config(&root, "method", "Invalid HTTP method"));
     }
     if url.len() > 8192 || url.chars().any(char::is_control) {
         return Err(Error::config(
             &root,
             "url",
-            "La URL no debe superar 8192 bytes ni contener controles",
+            "URL must be at most 8,192 bytes and contain no control characters",
         ));
     }
     let source = format!(
@@ -653,7 +665,7 @@ pub async fn create_request_from_draft(
     value: Value,
 ) -> Result<Document> {
     let source = serde_json::to_string(&value)
-        .map_err(|_| Error::config(&root, "request", "Borrador inválido"))?;
+        .map_err(|_| Error::config(&root, "request", "Invalid draft"))?;
     create_request_from_source(root, folder, name, String::new(), source, vec![], false).await
 }
 
@@ -697,21 +709,21 @@ async fn create_request_from_source(
         )?;
         let method = doc.value()["http"]["method"]
             .as_str()
-            .ok_or_else(|| doc.error("method", "Método HTTP inválido"))?;
+            .ok_or_else(|| doc.error("method", "Invalid HTTP method"))?;
         let url = doc.value()["http"]["url"]
             .as_str()
-            .ok_or_else(|| doc.error("url", "URL inválida"))?;
+            .ok_or_else(|| doc.error("url", "Invalid URL"))?;
         if doc.value()["info"]["type"] != "http" {
-            return Err(doc.error("info.type", "Se requiere una petición HTTP"));
+            return Err(doc.error("info.type", "An HTTP request is required"));
         }
         if reqwest::Method::from_bytes(method.as_bytes()).is_err() {
-            return Err(Error::config(&root, "method", "Método HTTP inválido"));
+            return Err(Error::config(&root, "method", "Invalid HTTP method"));
         }
         if url.len() > 8192 || url.chars().any(char::is_control) {
             return Err(Error::config(
                 &root,
                 "url",
-                "La URL no debe superar 8192 bytes ni contener controles",
+                "URL must be at most 8,192 bytes and contain no control characters",
             ));
         }
         edits.push(FieldEdit {
@@ -727,7 +739,7 @@ async fn create_request_from_source(
         Ok(doc)
     })
     .await
-    .map_err(|_| Error::config("", "request", "No se pudo crear la petición"))?
+    .map_err(|_| Error::config("", "request", "Could not create the request"))?
 }
 
 pub async fn duplicate_request(
@@ -752,7 +764,7 @@ fn request_parent(root: &Path, original: &Document) -> Result<PathBuf> {
     let relative = original
         .path()
         .strip_prefix(root)
-        .map_err(|_| original.error("path", "La petición pertenece a otra colección"))?;
+        .map_err(|_| original.error("path", "The request belongs to a different collection"))?;
     if original.value()["info"]["type"] != "http"
         || !matches!(
             relative.extension().and_then(|s| s.to_str()),
@@ -766,7 +778,7 @@ fn request_parent(root: &Path, original: &Document) -> Result<PathBuf> {
             .file_name()
             .is_some_and(|s| s.to_string_lossy().starts_with('.'))
     {
-        return Err(original.error("path", "Selecciona un archivo de petición HTTP"));
+        return Err(original.error("path", "Select an HTTP request file"));
     }
     directory_within(
         root,
@@ -788,7 +800,7 @@ pub async fn delete_request(root: PathBuf, original: Document) -> Result<()> {
         fs::remove_file(original.path()).map_err(|e| Error::io(original.path(), e))
     })
     .await
-    .map_err(|_| Error::config("", "request", "No se pudo eliminar la petición"))?
+    .map_err(|_| Error::config("", "request", "Could not delete the request"))?
 }
 
 async fn copy_request(
@@ -834,11 +846,5 @@ async fn copy_request(
         Ok(copy)
     })
     .await
-    .map_err(|_| {
-        Error::config(
-            "",
-            "request",
-            "No se pudo completar la operación de petición",
-        )
-    })?
+    .map_err(|_| Error::config("", "request", "Could not complete the request operation"))?
 }

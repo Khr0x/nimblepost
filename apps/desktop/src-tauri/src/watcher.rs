@@ -38,7 +38,7 @@ impl CollectionWatcher {
                     Ok(_) => return,
                     Err(error) => CollectionChange {
                         roots: roots.iter().cloned().collect(),
-                        warning: Some(error.to_string()),
+                        warning: Some(watch_error_message(error)),
                     },
                 };
                 drop(roots);
@@ -49,7 +49,7 @@ impl CollectionWatcher {
             Config::default().with_follow_symlinks(false),
         ) {
             Ok(watcher) => self.watcher = Some(watcher),
-            Err(error) => self.warning = Some(error.to_string()),
+            Err(error) => self.warning = Some(watch_error_message(error)),
         }
     }
 
@@ -108,11 +108,18 @@ impl CollectionWatcher {
                 Ok(()) => {
                     self.subscriptions.insert(path, target);
                 }
-                Err(error) => errors.push(error.to_string()),
+                Err(error) => errors.push(watch_error_message(error)),
             }
         }
         self.warning = (!errors.is_empty()).then(|| errors.join("; "));
     }
+}
+
+fn watch_error_message(mut error: notify::Error) -> String {
+    if let notify::ErrorKind::Io(source) = &mut error.kind {
+        *source = std::io::Error::from(source.kind());
+    }
+    error.to_string()
 }
 
 fn affected_roots(event: &Event, roots: &BTreeSet<PathBuf>) -> Vec<PathBuf> {

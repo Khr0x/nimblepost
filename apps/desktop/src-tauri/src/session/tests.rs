@@ -1337,7 +1337,7 @@ async fn cancel_and_failure_release_the_active_request() {
         session.cancel();
     };
     let (result, _) = tokio::join!(session.send(input), cancel);
-    assert!(result.err().unwrap().contains("cancelada"));
+    assert_eq!(result.err().as_deref(), Some("Request canceled"));
     assert!(session.inner.lock().unwrap().active.is_none());
     let error = session
         .send(SendInput {
@@ -1470,7 +1470,7 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
             .await
             .err()
             .unwrap()
-            .contains("Conflicto")
+            .starts_with("Conflict:")
     );
     assert_eq!(
         std::fs::read_to_string(directory.join("users/create.yml")).unwrap(),

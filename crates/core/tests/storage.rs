@@ -16,6 +16,38 @@ fn edit(path: &[&str], value: Option<serde_json::Value>) -> FieldEdit {
 const SOURCE: &str = "# comentario ajeno\ninfo: {name: Test, type: http}\nhttp:\n  method: GET # conservar inline\n  url: '{{baseUrl}}/users'\n  headers:\n    - name: X-Demo # conservar fila\n      value: 'yes'\n      description: untouched\nforeign: {note: 'keep unknown'}\ndocs: |\n  multilínea ñ\n";
 
 #[tokio::test]
+async fn saving_and_removing_the_only_query_parameter_restores_the_original_yaml() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().canonicalize().unwrap().join("request.yml");
+    for original in [
+        "info: {name: Test, type: http}\nhttp:\n  method: GET\n  url: 'https://example.com/remote'\n",
+        SOURCE,
+    ] {
+        fs::write(&path, original).unwrap();
+        let document = Document::from_yaml(path.clone(), original.to_owned()).unwrap();
+        let edited = document
+            .edited(
+                DocumentKind::HttpRequest,
+                &[edit(
+                    &["http", "params"],
+                    Some(json!([{"name":"limit","type":"query","value":"10"}])),
+                )],
+            )
+            .unwrap();
+        let saved = save_document(document, edited).await.unwrap();
+        assert_eq!(saved.value()["http"]["params"][0]["name"], "limit");
+        let removed = saved
+            .edited(
+                DocumentKind::HttpRequest,
+                &[edit(&["http", "params"], None)],
+            )
+            .unwrap();
+        save_document(saved, removed).await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[tokio::test]
 async fn defaults_preserve_yaml_and_only_allow_the_supported_scope_fields() {
     let temp = tempfile::tempdir().unwrap();
     let root = create_collection(temp.path().into(), "API".into(), "api".into())

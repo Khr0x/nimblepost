@@ -213,7 +213,7 @@ export async function validateResponses(controls: MemoryControls) {
     await delay(750);
     const cancel = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Cancel');
     ensure(cancel && !cancel.disabled, 'Cancellation must be available during transfer');
-    await action('cancel', async () => { cancel!.click(); await pending; }, () => !controls.inspect().busy && /cancelada/.test(controls.inspect().error));
+    await action('cancel', async () => { cancel!.click(); await pending; }, () => !controls.inspect().busy && controls.inspect().error === 'Request canceled');
     await send(`${controls.url}/text`); await complete(); clean();
     await phase(cycle, 'after-cancel', { content: await content() });
     for (const tab of controls.inspect().tabs) await controls.close(tab);

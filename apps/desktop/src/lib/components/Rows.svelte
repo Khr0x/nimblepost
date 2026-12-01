@@ -1,5 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import type { Snippet } from 'svelte';
+  import { Tooltip } from 'bits-ui';
   import type { VariablePreview } from '$lib/desktop/api';
   type Row = Record<string, any>;
   import * as Table from '$lib/components/ui/table';
@@ -15,6 +17,8 @@
   } = $props();
   const emptyRow = $derived<Row>(mode === 'params' ? { name: '', value: '', type: 'query' } : { name: '', value: '' });
   const visibleRows = $derived([...rows, emptyRow]);
+  const fieldTooltip = Tooltip.createTether<string>();
+  let textMetrics: CanvasRenderingContext2D | null = null;
   let host: HTMLDivElement;
   let dragging = $state<number | null>(null), dropTarget = $state<number | null>(null), reorderNotice = $state('');
   let dragPointer: number | null = null;
@@ -73,13 +77,54 @@
     else { set(index, 'secret', null); set(index, 'type', null); set(index, 'value', ''); }
   }
   const text = (row: Row) => typeof row.value === 'string' ? row.value : row.value?.type === 'string' ? row.value.data : JSON.stringify(row.value ?? '');
+
+  function isClipped(triggerId: string, value: string) {
+    const document = host.ownerDocument;
+    const input = document.getElementById(triggerId)?.querySelector('input');
+    if (!input) return false;
+    const style = getComputedStyle(input);
+    textMetrics ??= document.createElement('canvas').getContext('2d');
+    if (!textMetrics) return false;
+    textMetrics.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const availableWidth = input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    return textMetrics.measureText(value).width > availableWidth;
+  }
 </script>
+
+{#snippet preview(value: string, field: Snippet)}
+  {#if environment}
+    <Tooltip.Trigger tether={fieldTooltip} payload={value} disabled={!value}>
+      {#snippet child({ props: { type, disabled, tabindex, onfocus, onblur, ...props } })}
+        <div {...props}
+          onfocusin={(event) => { if (typeof onfocus === 'function') onfocus(event); }}
+          onfocusout={(event) => { if (typeof onblur === 'function') onblur(event); }}>
+          {@render field()}
+        </div>
+      {/snippet}
+    </Tooltip.Trigger>
+  {:else}
+    {@render field()}
+  {/if}
+{/snippet}
 
 <div class="rows-editor" bind:this={host}>
   <span class="sr-only" role="status">{reorderNotice}</span>
   <div class="rows-table">
   <Table.Root><Table.Header><Table.Row><Table.Head><span class="sr-only">Enabled</span></Table.Head><Table.Head>Name</Table.Head><Table.Head>Value</Table.Head>{#if environment}<Table.Head>Description</Table.Head><Table.Head>Secret</Table.Head>{/if}<Table.Head><span class="sr-only">Remove</span></Table.Head></Table.Row></Table.Header>
-    <Table.Body>{#each visibleRows as row, index}<Table.Row
+    <Table.Body>{#each visibleRows as row, index}
+      {@const value = row.secret ? '' : text(row)}
+      {@const description = typeof row.description === 'string' ? row.description : row.description?.content ?? ''}
+      {#snippet valueField()}
+        <VariableInput {variables} {onvariableedit} class="h-[28px]" aria-label={`${mode} value ${index + 1}`} {value}
+          disabled={disabled || !!row.secret || (typeof row.value !== 'string' && row.value !== undefined && row.value?.type !== 'string')}
+          placeholder={row.secret ? undefined : 'Value or {{variable}}'}
+          oninput={(e) => row.value?.type === 'string' ? onedit([...path, String(index), 'value', 'data'], e.currentTarget.value) : set(index, 'value', e.currentTarget.value)} />
+      {/snippet}
+      {#snippet descriptionField()}
+        <Input class="h-[28px]" aria-label={`variables description ${index + 1}`} value={description} {disabled} placeholder="Description"
+          oninput={(e) => row.description && typeof row.description === 'object' ? onedit([...path, String(index), 'description', 'content'], e.currentTarget.value) : set(index, 'description', e.currentTarget.value)} />
+      {/snippet}
+      <Table.Row
       class={dragging === index ? 'row-dragging' : dropTarget === index && dragging !== null ? dragging > index ? 'row-drop-before' : dragging < index ? 'row-drop-after' : '' : ''}>
       <Table.Cell>{#if index < rows.length}<div class="row-controls"><Button type="button" variant="ghost" size="icon-xs" class="row-drag-handle" data-row-handle={index}
         aria-label={`Reorder ${mode} row ${index + 1}`} title="Drag to reorder · ↑/↓ to move" disabled={disabled || rows.length < 2}
@@ -87,10 +132,25 @@
         onpointerdown={(event) => startDrag(event, index)} onpointermove={dragMove} onpointerup={endDrag}
         onpointercancel={finishDrag} onlostpointercapture={finishDrag}><GripVertical size={14} aria-hidden="true" /></Button><Checkbox aria-label={`Enable ${mode} row ${index + 1}`} checked={!row.disabled} {disabled} onCheckedChange={(checked) => set(index, 'disabled', !checked)} /></div>{/if}</Table.Cell>
       <Table.Cell><VariableInput {variables} {onvariableedit} class="h-[28px]" aria-label={`${mode} name ${index + 1}`} value={row.name ?? ''} {disabled} oninput={(e) => set(index, 'name', e.currentTarget.value)} placeholder={mode === 'headers' ? 'Header name' : 'Name'} /></Table.Cell>
-      <Table.Cell><VariableInput {variables} {onvariableedit} class="h-[28px]" aria-label={`${mode} value ${index + 1}`} value={row.secret ? '' : text(row)} disabled={disabled || !!row.secret || (typeof row.value !== 'string' && row.value !== undefined && row.value?.type !== 'string')} placeholder={row.secret ? 'Supplied in memory at Send' : 'Value or {{variable}}'} oninput={(e) => row.value?.type === 'string' ? onedit([...path, String(index), 'value', 'data'], e.currentTarget.value) : set(index, 'value', e.currentTarget.value)} /></Table.Cell>
-      {#if environment}<Table.Cell><Input class="h-[28px]" aria-label={`variables description ${index + 1}`} value={typeof row.description === 'string' ? row.description : row.description?.content ?? ''} {disabled} placeholder="Description" oninput={(e) => row.description && typeof row.description === 'object' ? onedit([...path, String(index), 'description', 'content'], e.currentTarget.value) : set(index, 'description', e.currentTarget.value)} /></Table.Cell><Table.Cell>{#if index < rows.length}<Checkbox aria-label={`Secret variable ${index + 1}`} checked={!!row.secret} {disabled} onCheckedChange={(checked) => secret(index, checked)} />{/if}</Table.Cell>{/if}
-      <Table.Cell>{#if index < rows.length}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label={`Remove ${mode} row ${index + 1}`} {disabled} onclick={() => onedit([...path, String(index)], null)}><Trash2 aria-hidden="true" /></Button>{/if}</Table.Cell>
+      <Table.Cell>{@render preview(value, valueField)}</Table.Cell>
+      {#if environment}
+        <Table.Cell>{@render preview(description, descriptionField)}</Table.Cell>
+        <Table.Cell>{#if index < rows.length}<Checkbox aria-label={`Secret variable ${index + 1}`} checked={!!row.secret} {disabled} onCheckedChange={(checked) => secret(index, checked)} />{/if}</Table.Cell>
+      {/if}
+      <Table.Cell>{#if index < rows.length}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label={`Remove ${mode} row ${index + 1}`} {disabled}
+        onclick={() => onedit(mode === 'params' && rows.length === 1 ? path : [...path, String(index)], null)}><Trash2 aria-hidden="true" /></Button>{/if}</Table.Cell>
     </Table.Row>{/each}</Table.Body>
   </Table.Root>
   </div>
+  {#if environment}
+    <Tooltip.Root tether={fieldTooltip} disableCloseOnTriggerClick>
+      {#snippet children({ open, triggerId, payload })}
+        {#if open && triggerId && payload && isClipped(triggerId, payload)}
+          <Tooltip.Portal>
+            <Tooltip.Content class="environment-tooltip" side="bottom" sideOffset={4} collisionPadding={8} hideWhenDetached>{payload}</Tooltip.Content>
+          </Tooltip.Portal>
+        {/if}
+      {/snippet}
+    </Tooltip.Root>
+  {/if}
 </div>

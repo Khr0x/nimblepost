@@ -184,7 +184,7 @@ impl Store {
             Ok(file) => {
                 file.take(1024 * 1024 + 1)
                     .read_to_end(&mut bytes)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.kind().to_string())?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self {
@@ -192,7 +192,7 @@ impl Store {
                     ..Self::default()
                 });
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error.kind().to_string()),
         }
         if bytes.len() > 1024 * 1024 {
             return Err("Workspace file exceeds 1 MiB; it will not be overwritten".into());
@@ -223,7 +223,7 @@ impl Store {
         let current =
             match fs::symlink_metadata(path) {
                 Ok(metadata) if metadata.is_file() && !metadata.permissions().readonly() => {
-                    Some(fs::read(path).map_err(|error| error.to_string())?)
+                    Some(fs::read(path).map_err(|error| error.kind().to_string())?)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 _ => return Err(
@@ -246,22 +246,22 @@ impl Store {
         if let Some(path) = &self.path {
             self.check_revision()?;
             let parent = path.parent().ok_or("Invalid workspace storage location")?;
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            fs::create_dir_all(parent).map_err(|error| error.kind().to_string())?;
             let bytes = serde_json::to_vec_pretty(&registry).map_err(|error| error.to_string())?;
             if bytes.len() > 1024 * 1024 {
                 return Err("Workspace references exceed 1 MiB".into());
             }
-            let mut temporary =
-                tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)
+                .map_err(|error| error.kind().to_string())?;
             temporary
                 .write_all(&bytes)
                 .and_then(|_| temporary.as_file().sync_all())
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.kind().to_string())?;
             self.check_revision()?;
             // ponytail: one app writer and path-based conflict checks, like history; use OS locking if multiple instances must edit concurrently.
             temporary
                 .persist(path)
-                .map_err(|error| error.error.to_string())?;
+                .map_err(|error| error.error.kind().to_string())?;
             self.original = Some(bytes);
         }
         self.registry = registry.clone();

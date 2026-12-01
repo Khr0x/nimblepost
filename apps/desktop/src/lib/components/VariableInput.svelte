@@ -139,7 +139,7 @@
   .variable-input :global(input.variable-text) { position:relative; color:transparent; caret-color:var(--text); padding:4px var(--variable-input-padding, 10px); font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; line-height:20px; }
   .variable-input :global(input.variable-text::selection) { background:transparent; color:transparent; }
   .variable-tooltip { position:fixed; z-index:100; width:min(420px, calc(100vw - 16px)); padding:10px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--text); box-shadow:0 6px 20px #0003; font-size:12px; }
-  .variable-tooltip:focus-visible { outline:1px solid var(--brand-text); outline-offset:2px; }
+  .variable-tooltip:focus-visible { outline:1px solid var(--text-muted); outline-offset:2px; }
   .variable-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; }
   .variable-heading strong { color:var(--brand-text); overflow-wrap:anywhere; }
   .variable-scope { display:flex; align-items:center; gap:4px; flex-shrink:0; padding:4px 6px; border-radius:5px; background:var(--brand-subtle); color:var(--brand-text); font-size:11px; }

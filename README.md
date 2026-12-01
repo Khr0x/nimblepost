@@ -64,8 +64,10 @@ The **Sources** tab shows which YAML file defines each inherited or local value.
 - Organize multiple collections in local workspaces, with folders and request tabs.
 - Refresh the tree automatically after external editor or Git changes, while
   keeping edited requests protected with reload and save-copy options.
-- Open **Git changes** from a collection's actions menu to review diffs, stage
-  or unstage files and commit a selection with the system Git.
+- Open **Git Changes** from a collection's actions menu to review diffs, stage
+  or unstage files and commit a selection with the system Git. At the repository
+  root you can switch or create local branches, fetch, pull fast-forward only,
+  and review the destination before pushing the active branch.
 - Create requests from the sidebar or start an untitled request and choose where
   to save it later.
 - Edit query parameters, headers, variables, environments and JSON/text/XML bodies.
@@ -75,8 +77,8 @@ The **Sources** tab shows which YAML file defines each inherited or local value.
 - Send requests, cancel execution and inspect response status, timing and headers.
 - Read JSON with formatting, syntax highlighting and collapsible objects and
   arrays, or switch to Text, Raw or Hex views.
-- Work in dark mode by default, switch to light mode and resize the sidebar and
-  response panel.
+- Use **Appearance** to set Light, Dark, or System mode and choose the Nimble,
+  Ocean, or Violet palette. Resize the sidebar and response panel.
 - Execute a saved request from the CLI using the same Rust engine.
 
 ## Your data stays local
@@ -131,10 +133,10 @@ To create your first request:
 4. Click **Send** to inspect the response and **Save** to persist your edits.
 
 You can also use **Open collection** to select an existing folder containing
-`opencollection.yml`. The **+** button in the tab bar starts an untitled request;
-its first save asks for a name, collection and destination folder.
+`opencollection.yml`. The **+** button in the tab bar opens **New request**. Choose **Open draft**
+to start editing. Its first save asks for a name, collection and destination folder.
 
-Choose **Import cURL** from Home or the request tab bar to turn one HTTP(S)
+Choose **Import cURL** in **New request** to turn one HTTP(S)
 cURL command into an editable draft. Review the method, URL, headers and body
 before opening it. Recognized credentials require confirmation to leave them
 out. The command is parsed locally and the draft uses the usual **Save** flow.
@@ -212,9 +214,13 @@ package acceptance or performance on every platform.
 - Secrets can be supplied for execution in memory; there is no persistent
   operating-system keychain integration. Literal values saved in requests or
   drafts remain local file content, so keep credentials in secret variables.
-- Git changes works with ordinary local checkouts and commits all explicitly
-  selected staged paths. Use your Git tools for branch management, network
-  operations, signing, hooks and Git LFS files.
+- Git Changes works with ordinary local checkouts and commits all explicitly
+  selected staged paths. Creating a branch keeps local files, staging, and editor
+  drafts in place. Switching to an existing branch requires saved editor drafts,
+  and Git stops if the switch would overwrite local changes. Pull also requires
+  a clean working tree and index. Fetch and Push leave local changes in place.
+  Use your Git tools to manage remotes, resolve divergence, sign commits, run
+  hooks, or work with Git LFS files.
 - Importers, scripts/assertions, collection runners, GraphQL, gRPC and WebSocket
   support are planned.
 

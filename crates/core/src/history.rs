@@ -109,17 +109,21 @@ impl History {
             return Err(Error::config(
                 &path,
                 "history",
-                "Historial mayor de 512 KiB; no se sobrescribirá",
+                "History exceeds 512 KiB and will be preserved",
             ));
         }
         let stored: StoredHistory = serde_json::from_slice(&bytes).map_err(|_| {
-            Error::config(&path, "history", "Historial inválido; no se sobrescribirá")
+            Error::config(
+                &path,
+                "history",
+                "Invalid history file. The original will be preserved.",
+            )
         })?;
         if stored.version != 1 || stored.entries.len() > 200 {
             return Err(Error::config(
                 &path,
                 "history",
-                "Versión o límite de historial incompatible",
+                "Unsupported history version or entry limit",
             ));
         }
         Ok(Self {
@@ -157,7 +161,7 @@ impl History {
             return Err(Error::config(
                 &self.path,
                 "history",
-                "El historial supera 512 KiB",
+                "History exceeds 512 KiB",
             ));
         }
         let mut temporary =

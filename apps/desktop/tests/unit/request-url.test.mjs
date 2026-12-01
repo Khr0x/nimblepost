@@ -44,3 +44,16 @@ test('deleting query text removes active params and keeps disabled and unsupport
   assert.deepEqual(draft.value.http.params.map(row => row.name), ['off', 'id']);
   assert.equal(requestUrlWithParams(draft.value.http.url, draft.value.http.params), '/users#results');
 });
+
+test('removing the last query parameter deletes the optional params field', () => {
+  const draft = draftFrom({revision:1, diagnostics:[], document:{http:{url:'/users', params:[
+    {type:'query', name:'limit', value:'10'},
+  ]}}});
+  editRequestUrl(draft, '/users');
+  assert.deepEqual(draft.value.http, {url:'/users'});
+  assert.deepEqual(draft.edits, [{path:['http', 'params'], value:null}]);
+
+  const explicitEmpty = draftFrom({revision:2, diagnostics:[], document:{http:{url:'/users', params:[]}}});
+  editRequestUrl(explicitEmpty, '/accounts');
+  assert.deepEqual(explicitEmpty.value.http, {url:'/accounts', params:[]});
+});

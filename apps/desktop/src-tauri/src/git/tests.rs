@@ -67,6 +67,16 @@ impl Fixture {
         .await
     }
 
+    async fn root_call(&self, action: Action) -> Result<Reply> {
+        run(
+            &self.root,
+            action,
+            CancellationToken::new(),
+            &self.executable,
+        )
+        .await
+    }
+
     async fn status(&self) -> Status {
         let Reply::Status { status } = self.call(Action::Status).await.unwrap() else {
             panic!("expected status")
@@ -1149,4 +1159,1052 @@ async fn only_a_confirmed_index_update_keeps_the_commit_selection() {
     let status = mutation(result);
     assert_eq!(entry(&status, "one").index, 'A');
     assert_eq!(entry(&status, "other").index, 'A');
+}
+
+struct SyncFixture {
+    work: Fixture,
+    _remotes: TempDir,
+    remote: PathBuf,
+}
+
+impl SyncFixture {
+    fn new() -> Self {
+        let work = Fixture::new();
+        let remotes = tempfile::tempdir().unwrap();
+        let remote = remotes.path().canonicalize().unwrap().join("remote");
+        work.git(&["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
+        work.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+        work.write("request.yml", b"base\n");
+        work.git(&["add", "--all"]);
+        work.git(&["commit", "-m", "Initial revision"]);
+        Self {
+            work,
+            _remotes: remotes,
+            remote,
+        }
+    }
+
+    async fn call(&self, action: Action) -> Result<Reply> {
+        self.work.root_call(action).await
+    }
+
+    async fn status(&self) -> Status {
+        let Reply::Status { status } = self.call(Action::Status).await.unwrap() else {
+            panic!("expected status");
+        };
+        status
+    }
+
+    fn peer(&self) -> Fixture {
+        let peer = Fixture::new();
+        peer.git(&["remote", "add", "origin", self.remote.to_str().unwrap()]);
+        peer.git(&["fetch", "origin"]);
+        peer.git(&["reset", "--hard", "origin/main"]);
+        peer
+    }
+
+    async fn publish(&self, branch: &str, revision: String) -> Status {
+        let (status, changed) = synced(
+            self.call(Action::Push {
+                remote: "origin".into(),
+                destination: branch.into(),
+                revision,
+            })
+            .await,
+        );
+        assert!(!changed);
+        status
+    }
+}
+
+fn synced(reply: Result<Reply>) -> (Status, bool) {
+    let reply = reply.unwrap();
+    let Reply::Sync {
+        status: Some(status),
+        issue: None,
+        worktree_changed,
+    } = reply
+    else {
+        panic!("expected successful sync: {reply:?}");
+    };
+    (status, worktree_changed)
+}
+
+fn sync_error(reply: Result<Reply>) -> Error {
+    match reply {
+        Err(error)
+        | Ok(Reply::Sync {
+            issue: Some(error), ..
+        }) => error,
+        reply => panic!("expected blocked sync: {reply:?}"),
+    }
+}
+
+#[tokio::test]
+async fn sync_branches_create_switch_and_keep_dirty_or_ignored_files() {
+    let fixture = SyncFixture::new();
+    let start = fixture.status().await;
+    assert_eq!(
+        start
+            .sync
+            .unwrap()
+            .branches
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect::<Vec<_>>(),
+        ["main"]
+    );
+    let create = |revision| Action::SwitchBranch {
+        branch: "feature/new".into(),
+        create: true,
+        revision,
+    };
+    let switch = |revision| Action::SwitchBranch {
+        branch: "main".into(),
+        create: false,
+        revision,
+    };
+    assert_eq!(
+        sync_error(
+            fixture
+                .work
+                .call(create(fixture.work.status().await.sync_revision))
+                .await
+        )
+        .code,
+        "repository-root"
+    );
+    fixture.work.write("request.yml", b"staged\n");
+    fixture.work.git(&["add", "--all"]);
+    fixture.work.write("request.yml", b"working\n");
+    fixture.work.write("untracked.yml", b"mine\n");
+    fs::write(
+        fixture.work.root.join(".git/info/exclude"),
+        "collection/ignored.yml\n",
+    )
+    .unwrap();
+    fixture.work.write("ignored.yml", b"ignored\n");
+    let files = fixture.work.git(&["status", "--porcelain", "--ignored"]);
+    let index = fixture.work.git(&["ls-files", "--stage"]);
+    let (feature, changed) = synced(
+        fixture
+            .call(create(fixture.status().await.sync_revision))
+            .await,
+    );
+    assert!(changed);
+    assert_eq!(feature.branch.as_deref(), Some("feature/new"));
+    assert_eq!(feature.head_oid, start.head_oid);
+    assert_eq!(
+        feature
+            .sync
+            .unwrap()
+            .branches
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect::<Vec<_>>(),
+        ["feature/new", "main"]
+    );
+    assert_eq!(
+        sync_error(fixture.call(create(feature.sync_revision.clone())).await).code,
+        "branch-exists"
+    );
+    assert_eq!(
+        sync_error(
+            fixture
+                .call(Action::SwitchBranch {
+                    branch: "not valid".into(),
+                    create: true,
+                    revision: feature.sync_revision.clone(),
+                })
+                .await
+        )
+        .code,
+        "invalid-branch"
+    );
+    assert_eq!(fixture.status().await.branch, feature.branch);
+    let (main, changed) = synced(fixture.call(switch(feature.sync_revision)).await);
+    assert!(changed);
+    assert_eq!(main.branch.as_deref(), Some("main"));
+    assert_eq!(fixture.work.git(&["ls-files", "--stage"]), index);
+    assert_eq!(
+        fixture.work.git(&["status", "--porcelain", "--ignored"]),
+        files
+    );
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"working\n"
+    );
+    assert_eq!(
+        fixture.work.git(&["show", ":collection/request.yml"]),
+        b"staged\n"
+    );
+}
+
+#[tokio::test]
+async fn sync_switch_preserves_compatible_edits_and_refuses_overwrites_or_occupied_branch() {
+    let fixture = SyncFixture::new();
+    fixture.work.git(&["switch", "-c", "other"]);
+    fixture.work.write("request.yml", b"other version\n");
+    fixture.work.write("new.yml", b"tracked on other\n");
+    fixture.work.git(&["add", "--all"]);
+    fixture.work.git(&["commit", "-m", "Different files"]);
+    fixture.work.git(&["switch", "main"]);
+    let switch = |revision| Action::SwitchBranch {
+        branch: "other".into(),
+        create: false,
+        revision,
+    };
+
+    for ignored in [false, true] {
+        if ignored {
+            fs::write(
+                fixture.work.root.join(".git/info/exclude"),
+                "collection/new.yml\n",
+            )
+            .unwrap();
+        }
+        fixture.work.write("new.yml", b"local new file\n");
+        let reply = fixture
+            .call(switch(fixture.status().await.sync_revision))
+            .await;
+        assert!(matches!(
+            reply,
+            Ok(Reply::Sync {
+                worktree_changed: false,
+                ..
+            })
+        ));
+        assert_eq!(sync_error(reply).code, "checkout-overwrite");
+        assert_eq!(
+            fs::read(fixture.work.collection.join("new.yml")).unwrap(),
+            b"local new file\n"
+        );
+        fs::remove_file(fixture.work.collection.join("new.yml")).unwrap();
+    }
+    fixture.work.write("request.yml", b"local edit\n");
+    for staged in [false, true] {
+        if staged {
+            fixture.work.git(&["add", "--all"]);
+        }
+        let status = fixture.status().await;
+        let reply = fixture.call(switch(status.sync_revision)).await;
+        assert!(matches!(
+            reply,
+            Ok(Reply::Sync {
+                worktree_changed: false,
+                ..
+            })
+        ));
+        assert_eq!(sync_error(reply).code, "checkout-overwrite");
+        assert_eq!(fixture.status().await.branch.as_deref(), Some("main"));
+    }
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"local edit\n"
+    );
+    fixture.work.git(&[
+        "restore",
+        "--staged",
+        "--worktree",
+        "collection/request.yml",
+    ]);
+
+    let linked = fixture._remotes.path().join("linked");
+    fixture
+        .work
+        .git(&["worktree", "add", linked.to_str().unwrap(), "other"]);
+    assert_eq!(
+        sync_error(
+            fixture
+                .call(switch(fixture.status().await.sync_revision))
+                .await
+        )
+        .code,
+        "branch-in-use"
+    );
+    fixture
+        .work
+        .git(&["worktree", "remove", linked.to_str().unwrap()]);
+    fixture.work.write("unrelated.yml", b"keep me\n");
+    fixture.work.git(&["add", "--all"]);
+    let (status, changed) = synced(
+        fixture
+            .call(switch(fixture.status().await.sync_revision))
+            .await,
+    );
+    assert!(changed);
+    assert_eq!(status.branch.as_deref(), Some("other"));
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"other version\n"
+    );
+    assert_eq!(
+        fixture.work.git(&["show", ":collection/unrelated.yml"]),
+        b"keep me\n"
+    );
+}
+
+#[tokio::test]
+async fn sync_create_branch_on_initial_and_detached_head_and_block_ongoing_operations() {
+    let fixture = Fixture::new();
+    fixture.write("request.yml", b"first edit\n");
+    fixture.git(&["add", "--all"]);
+    let create = |branch: &str, revision| Action::SwitchBranch {
+        branch: branch.into(),
+        create: true,
+        revision,
+    };
+    let Reply::Status { status } = fixture.root_call(Action::Status).await.unwrap() else {
+        panic!("expected status");
+    };
+    let (initial, changed) = synced(
+        fixture
+            .root_call(create("initial", status.sync_revision))
+            .await,
+    );
+    assert!(changed);
+    assert_eq!(initial.branch.as_deref(), Some("initial"));
+    assert!(initial.head_oid.is_none());
+    assert_eq!(entry(&initial, "collection/request.yml").index, 'A');
+    fixture.git(&["commit", "-m", "Initial"]);
+    let head = fixture.git(&["rev-parse", "refs/heads/initial"]);
+    fixture.git(&["switch", "--detach"]);
+    fixture.write("request.yml", b"detached edit\n");
+    let Reply::Status { status } = fixture.root_call(Action::Status).await.unwrap() else {
+        panic!("expected status");
+    };
+    let (branch, changed) = synced(
+        fixture
+            .root_call(create("from-detached", status.sync_revision))
+            .await,
+    );
+    assert!(changed);
+    assert_eq!(branch.branch.as_deref(), Some("from-detached"));
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(entry(&branch, "collection/request.yml").worktree, 'M');
+
+    for marker in ["MERGE_HEAD", "rebase-merge"] {
+        let path = fixture.root.join(".git").join(marker);
+        if marker == "MERGE_HEAD" {
+            fs::write(&path, &head).unwrap();
+        } else {
+            fs::create_dir(&path).unwrap();
+        }
+        let Reply::Status { status } = fixture.root_call(Action::Status).await.unwrap() else {
+            panic!("expected status");
+        };
+        assert_eq!(
+            sync_error(
+                fixture
+                    .root_call(create("blocked", status.sync_revision))
+                    .await
+            )
+            .code,
+            "conflict"
+        );
+        if path.is_dir() {
+            fs::remove_dir(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    assert_eq!(
+        fixture.git(&["branch", "--show-current"]),
+        b"from-detached\n"
+    );
+}
+
+#[tokio::test]
+async fn sync_lists_fetched_branches_by_remote_without_aliases() {
+    let fixture = SyncFixture::new();
+    let upstream = fixture._remotes.path().join("upstream");
+    let upstream = upstream.to_str().unwrap();
+    let origin = fixture.remote.to_str().unwrap();
+    fixture
+        .work
+        .git(&["init", "--bare", "-b", "main", upstream]);
+    fixture.work.git(&["remote", "add", "upstream", upstream]);
+    fixture.work.git(&[
+        "push",
+        origin,
+        "main",
+        "main:refs/heads/review/example-page",
+    ]);
+    fixture
+        .work
+        .git(&["push", upstream, "main:refs/heads/docs"]);
+    fixture
+        .work
+        .git(&["update-ref", "refs/remotes/unconfigured/stale", "HEAD"]);
+
+    let before = fixture.status().await;
+    assert!(before.sync.unwrap().remote_branches.unwrap().is_empty());
+    let fetch = |remote: &str, prune, revision| Action::Fetch {
+        remote: remote.into(),
+        prune,
+        revision,
+    };
+    let (first, changed) = synced(
+        fixture
+            .call(fetch("origin", false, before.sync_revision))
+            .await,
+    );
+    assert!(!changed);
+    fixture.work.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    let (fetched, changed) = synced(
+        fixture
+            .call(fetch("upstream", false, first.sync_revision))
+            .await,
+    );
+    assert!(!changed);
+    let groups = fetched.sync.unwrap().remote_branches.unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].remote, "origin");
+    assert_eq!(groups[0].branches, ["main", "review/example-page"]);
+    assert_eq!(groups[1].remote, "upstream");
+    assert_eq!(groups[1].branches, ["docs"]);
+
+    fixture.work.git(&[
+        "--git-dir",
+        origin,
+        "update-ref",
+        "-d",
+        "refs/heads/review/example-page",
+    ]);
+    let (pruned, changed) = synced(
+        fixture
+            .call(fetch("origin", true, fetched.sync_revision))
+            .await,
+    );
+    assert!(!changed);
+    assert_eq!(pruned.branch.as_deref(), Some("main"));
+    assert_eq!(pruned.head_oid, before.head_oid);
+    let sync = pruned.sync.unwrap();
+    assert_eq!(sync.branches.len(), 1);
+    let groups = sync.remote_branches.unwrap();
+    assert_eq!(groups[0].branches, ["main"]);
+    assert_eq!(groups[1].branches, ["docs"]);
+}
+
+#[tokio::test]
+async fn sync_prune_and_delete_remove_only_the_reviewed_branch_refs() {
+    let fixture = SyncFixture::new();
+    let work = &fixture.work;
+    fixture
+        .publish("main", fixture.status().await.sync_revision)
+        .await;
+    work.git(&["switch", "-c", "review/merged"]);
+    work.write("request.yml", b"review version\n");
+    work.git(&["commit", "-am", "Review changes"]);
+    fixture
+        .publish("review/merged", fixture.status().await.sync_revision)
+        .await;
+    work.git(&["switch", "main"]);
+    work.git(&["merge", "--ff-only", "review/merged"]);
+    work.git(&["tag", "keep-local"]);
+    work.git(&["update-ref", "refs/remotes/backup/review/merged", "HEAD"]);
+    work.git(&[
+        "--git-dir",
+        fixture.remote.to_str().unwrap(),
+        "update-ref",
+        "-d",
+        "refs/heads/review/merged",
+    ]);
+    work.write("request.yml", b"unstaged edit\n");
+    let index = work.index();
+    let head = work.git(&["rev-parse", "HEAD"]);
+    let fetch = |revision, prune| Action::Fetch {
+        remote: "origin".into(),
+        prune,
+        revision,
+    };
+    let (fetched, changed) = synced(
+        fixture
+            .call(fetch(fixture.status().await.sync_revision, false))
+            .await,
+    );
+    assert!(!changed);
+    assert_eq!(
+        work.git(&["rev-parse", "refs/remotes/origin/review/merged"]),
+        head
+    );
+    let (pruned, changed) = synced(fixture.call(fetch(fetched.sync_revision, true)).await);
+    assert!(!changed);
+    let branch = pruned
+        .sync
+        .as_ref()
+        .unwrap()
+        .branches
+        .iter()
+        .find(|branch| branch.name == "review/merged")
+        .unwrap();
+    assert!(branch.upstream_gone && branch.merged && !branch.checked_out);
+    assert!(
+        work.git(&["for-each-ref", "refs/remotes/origin/review/merged"])
+            .is_empty()
+    );
+    assert_eq!(
+        work.git(&["rev-parse", "refs/remotes/backup/review/merged"]),
+        head
+    );
+    let (deleted, changed) = synced(
+        fixture
+            .call(Action::DeleteBranch {
+                branch: branch.name.clone(),
+                oid: branch.oid.clone(),
+                revision: pruned.sync_revision,
+            })
+            .await,
+    );
+    assert!(!changed);
+    assert!(
+        deleted
+            .sync
+            .unwrap()
+            .branches
+            .iter()
+            .all(|branch| branch.name != "review/merged")
+    );
+    assert!(
+        work.git(&["config", "--local", "--list"])
+            .windows(b"branch.review/merged.".len())
+            .all(|window| window != b"branch.review/merged.")
+    );
+    assert_eq!(work.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(work.git(&["rev-parse", "refs/tags/keep-local"]), head);
+    assert_eq!(work.index(), index);
+    assert_eq!(
+        fs::read(work.collection.join("request.yml")).unwrap(),
+        b"unstaged edit\n"
+    );
+}
+
+#[tokio::test]
+async fn sync_delete_branch_refuses_unmerged_checked_out_and_changed_tips() {
+    let fixture = SyncFixture::new();
+    let work = &fixture.work;
+    work.git(&["switch", "-c", "review/unmerged"]);
+    work.write("request.yml", b"unmerged revision\n");
+    work.git(&["commit", "-am", "Unmerged branch"]);
+    fixture
+        .publish("review/unmerged", fixture.status().await.sync_revision)
+        .await;
+    work.git(&["switch", "main"]);
+    work.git(&["commit", "--allow-empty", "-m", "Advance the base"]);
+    work.git(&["branch", "review/stale"]);
+    work.git(&["branch", "review/used"]);
+    let linked = fixture._remotes.path().join("linked");
+    work.git(&["worktree", "add", linked.to_str().unwrap(), "review/used"]);
+    let reviewed = fixture.status().await;
+    let delete = |name: &str| {
+        let branch = reviewed
+            .sync
+            .as_ref()
+            .unwrap()
+            .branches
+            .iter()
+            .find(|branch| branch.name == name)
+            .unwrap();
+        Action::DeleteBranch {
+            branch: name.into(),
+            oid: branch.oid.clone(),
+            revision: reviewed.sync_revision.clone(),
+        }
+    };
+    assert_eq!(
+        sync_error(fixture.call(delete("main")).await).code,
+        "branch-in-use"
+    );
+    assert_eq!(
+        sync_error(fixture.call(delete("review/used")).await).code,
+        "branch-in-use"
+    );
+    assert_eq!(
+        sync_error(fixture.call(delete("review/unmerged")).await).code,
+        "branch-not-merged"
+    );
+    work.git(&["branch", "-f", "review/stale", "HEAD~1"]);
+    assert_eq!(
+        sync_error(fixture.call(delete("review/stale")).await).code,
+        "stale-state"
+    );
+    assert_eq!(
+        work.git(&["rev-parse", "refs/heads/review/stale"]),
+        work.git(&["rev-parse", "HEAD~1"])
+    );
+    assert_eq!(fixture.status().await.sync.unwrap().branches.len(), 4);
+}
+
+#[tokio::test]
+async fn sync_fetch_pull_and_explicit_push_refuse_to_overwrite_divergence() {
+    let fixture = SyncFixture::new();
+    let start = fixture.status().await;
+    assert_eq!(start.upstream, None);
+    let published = fixture.publish("main", start.sync_revision).await;
+    assert_eq!(published.upstream.as_deref(), Some("origin/main"));
+    let upstream = published.sync.unwrap().upstream.unwrap();
+    assert_eq!(
+        (upstream.remote.as_str(), upstream.branch.as_str()),
+        ("origin", "main")
+    );
+    let initial_head = published.head_oid;
+    let peer = fixture.peer();
+    // Both the current file and one ignored file will change when pulling.
+    peer.write("request.yml", b"remote revision\n");
+    peer.write("local-only.yml", b"now tracked\n");
+    peer.git(&["add", "--all"]);
+    peer.git(&["commit", "-m", "Remote changes"]);
+    peer.git(&["push", "origin", "main"]);
+    let fetch = |revision| Action::Fetch {
+        remote: "origin".into(),
+        prune: false,
+        revision,
+    };
+    let pull = |revision| Action::Pull { revision };
+    fixture.work.write("request.yml", b"unstaged for review\n");
+    let index = fixture.work.index();
+    let (fetched, changed) = synced(
+        fixture
+            .call(fetch(fixture.status().await.sync_revision))
+            .await,
+    );
+    assert!(!changed);
+    assert_eq!((fetched.ahead, fetched.behind), (0, 1));
+    assert_eq!(fetched.head_oid, initial_head);
+    assert_eq!(fixture.work.index(), index);
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"unstaged for review\n"
+    );
+    assert_eq!(
+        sync_error(fixture.call(pull(fetched.sync_revision)).await).code,
+        "dirty-worktree"
+    );
+    fixture.work.git(&["restore", "collection/request.yml"]);
+    fs::write(
+        fixture.work.root.join(".git/info/exclude"),
+        "collection/local-only.yml\n",
+    )
+    .unwrap();
+    fixture.work.write("local-only.yml", b"mine\n");
+    assert_eq!(
+        sync_error(
+            fixture
+                .call(pull(fixture.status().await.sync_revision))
+                .await
+        )
+        .code,
+        "checkout-overwrite"
+    );
+    assert_eq!(
+        fs::read(fixture.work.collection.join("local-only.yml")).unwrap(),
+        b"mine\n"
+    );
+    fs::remove_file(fixture.work.collection.join("local-only.yml")).unwrap();
+    let (fast_forward, changed) = synced(
+        fixture
+            .call(pull(fixture.status().await.sync_revision))
+            .await,
+    );
+    assert!(changed);
+    assert_eq!((fast_forward.ahead, fast_forward.behind), (0, 0));
+    assert_ne!(fast_forward.head_oid, initial_head);
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"remote revision\n"
+    );
+    assert!(!synced(fixture.call(pull(fast_forward.sync_revision)).await).1);
+
+    fixture.work.write("request.yml", b"local branch\n");
+    fixture.work.git(&["commit", "-am", "Local commit"]);
+    let ahead = fixture.status().await;
+    let (unchanged, changed) = synced(fixture.call(pull(ahead.sync_revision)).await);
+    assert!(!changed);
+    assert_eq!((unchanged.ahead, unchanged.behind), (1, 0));
+    assert_eq!(unchanged.head_oid, ahead.head_oid);
+    peer.write("request.yml", b"branch on remote\n");
+    peer.git(&["commit", "-am", "Remote branch"]);
+    peer.git(&["push", "origin", "main"]);
+    let local = fixture.status().await;
+    let push = Action::Push {
+        remote: "origin".into(),
+        destination: "main".into(),
+        revision: local.sync_revision.clone(),
+    };
+    assert_eq!(sync_error(fixture.call(push).await).code, "push-rejected");
+    // Config values that would normally use a rebase or a merge do not change Pull.
+    fixture.work.git(&["config", "pull.rebase", "true"]);
+    fixture.work.git(&["config", "merge.ff", "false"]);
+    assert_eq!(
+        sync_error(
+            fixture
+                .call(pull(fixture.status().await.sync_revision))
+                .await
+        )
+        .code,
+        "diverged"
+    );
+    let diverged = fixture.status().await;
+    assert_eq!((diverged.ahead, diverged.behind), (1, 1));
+    assert_eq!(diverged.head_oid, local.head_oid);
+    assert!(!fixture.work.root.join(".git/MERGE_HEAD").exists());
+    assert!(diverged.entries.is_empty());
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"local branch\n"
+    );
+
+    fixture.work.git(&["switch", "-c", "review/topic"]);
+    fixture
+        .work
+        .write("request.yml", b"uncommitted draft on disk\n");
+    let index = fixture.work.index();
+    let topic = fixture
+        .publish("review/topic", fixture.status().await.sync_revision)
+        .await;
+    assert_eq!(topic.upstream.as_deref(), Some("origin/review/topic"));
+    assert_eq!(fixture.work.index(), index);
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"uncommitted draft on disk\n"
+    );
+}
+
+#[tokio::test]
+async fn sync_push_only_publishes_the_confirmed_upstream_branch() {
+    let fixture = SyncFixture::new();
+    let published = fixture
+        .publish("main", fixture.status().await.sync_revision)
+        .await;
+    fixture
+        .work
+        .git(&["config", "branch.main.merge", "refs/heads/team/review"]);
+    let status = fixture.status().await;
+    let upstream = status.sync.unwrap().upstream.unwrap();
+    assert_eq!(
+        (upstream.remote.as_str(), upstream.branch.as_str()),
+        ("origin", "team/review")
+    );
+    let refs = || {
+        fixture.work.git(&[
+            "--git-dir",
+            fixture.remote.to_str().unwrap(),
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+        ])
+    };
+    let push = |destination: &str, revision| Action::Push {
+        remote: "origin".into(),
+        destination: destination.into(),
+        revision,
+    };
+    assert_eq!(
+        sync_error(fixture.call(push("main", published.sync_revision)).await).code,
+        "stale-state"
+    );
+    assert_eq!(
+        sync_error(
+            fixture
+                .call(push("main", status.sync_revision.clone()))
+                .await
+        )
+        .code,
+        "stale-state"
+    );
+    assert_eq!(refs(), b"refs/heads/main\n");
+    let (_, changed) = synced(
+        fixture
+            .call(push("team/review", status.sync_revision))
+            .await,
+    );
+    assert!(!changed);
+    assert_eq!(refs(), b"refs/heads/main\nrefs/heads/team/review\n");
+}
+
+#[tokio::test]
+async fn sync_rejects_missing_remote_unsafe_configuration_and_credentials_in_urls() {
+    let fixture = SyncFixture::new();
+    let fetch = |revision| Action::Fetch {
+        remote: "origin".into(),
+        prune: false,
+        revision,
+    };
+    let status = fixture.status().await;
+    assert_eq!(
+        sync_error(fixture.call(fetch("obsolete".into())).await).code,
+        "stale-state"
+    );
+    assert_eq!(
+        sync_error(
+            fixture
+                .call(Action::Fetch {
+                    remote: "--all".into(),
+                    prune: false,
+                    revision: status.sync_revision
+                })
+                .await
+        )
+        .code,
+        "remote-config"
+    );
+    fs::rename(&fixture.remote, fixture.remote.with_extension("missing")).unwrap();
+    assert_eq!(
+        sync_error(
+            fixture
+                .call(fetch(fixture.status().await.sync_revision))
+                .await
+        )
+        .code,
+        "git-remote"
+    );
+    for url in [
+        "https://user:private-token@example.invalid/repo",
+        "ext::printf secret",
+        "http://example.invalid/repo",
+    ] {
+        fixture.work.git(&["remote", "set-url", "origin", url]);
+        let error = sync_error(
+            fixture
+                .call(fetch(fixture.status().await.sync_revision))
+                .await,
+        );
+        assert_eq!(error.code, "remote-config");
+        assert!(!error.message.contains("private-token"));
+    }
+    fixture.work.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://example.invalid/repo",
+    ]);
+    fixture
+        .work
+        .git(&["config", "credential.helper", "!exit 97"]);
+    let status = fixture.status().await;
+    assert_eq!(
+        status.sync.unwrap().remote_block.unwrap().code,
+        "remote-config"
+    );
+    assert_eq!(
+        sync_error(fixture.call(fetch(status.sync_revision)).await).code,
+        "remote-config"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sync_cancel_stops_transport_and_preserves_status() {
+    let fixture = SyncFixture::new();
+    let status = fixture.status().await;
+    let executable = wrapper(
+        &fixture.work,
+        r#"
+        for arg in "$@"; do
+            if [ "$arg" = fetch ]; then
+                ( /bin/sleep 1; printf finished > .git/transport-finished ) &
+                printf running > .git/transport-started
+                wait
+                exit $?
+            fi
+        done"#,
+    );
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let marker = fixture.work.root.join(".git/transport-started");
+    let (reply, ()) = tokio::join!(
+        run(
+            &fixture.work.root,
+            Action::Fetch {
+                remote: "origin".into(),
+                prune: false,
+                revision: status.sync_revision
+            },
+            token,
+            &executable
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel.cancel();
+        }
+    );
+    let Reply::Sync {
+        issue: Some(error),
+        status: Some(after),
+        worktree_changed: false,
+    } = reply.unwrap()
+    else {
+        panic!("expected cancellation with current status");
+    };
+    assert_eq!(error.code, "cancelled");
+    assert_eq!(after.head_oid, status.head_oid);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!fixture.work.root.join(".git/transport-finished").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sync_cancelled_push_reconciles_without_assuming_remote_outcome() {
+    for already_published in [false, true] {
+        let fixture = SyncFixture::new();
+        let initial = fixture
+            .publish("main", fixture.status().await.sync_revision)
+            .await;
+        fixture.work.write("request.yml", b"content to publish\n");
+        fixture.work.git(&["commit", "-am", "Advance fixture"]);
+        fixture.work.write("request.yml", b"unsaved disk change\n");
+        let index = fixture.work.index();
+        let status = fixture.status().await;
+        let publish = if already_published {
+            r#""$real" "$@" || exit $?"#
+        } else {
+            ":"
+        };
+        let executable = wrapper(
+            &fixture.work,
+            &format!(
+                r#"
+                for arg in "$@"; do
+                    if [ "$arg" = push ]; then
+                        {publish}
+                        printf ready > .git/push-paused
+                        exec /bin/sleep 25
+                    fi
+                done"#
+            ),
+        );
+        let marker = fixture.work.root.join(".git/push-paused");
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let (reply, ()) = tokio::join!(
+            run(
+                &fixture.work.root,
+                Action::Push {
+                    remote: "origin".into(),
+                    destination: "main".into(),
+                    revision: status.sync_revision,
+                },
+                token,
+                &executable,
+            ),
+            async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !marker.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                cancel.cancel();
+            }
+        );
+        let Reply::Sync {
+            issue: Some(error),
+            status: Some(after),
+            worktree_changed: false,
+        } = reply.unwrap()
+        else {
+            panic!("expected an interrupted push with reconciled local status");
+        };
+        assert_eq!(error.code, "cancelled");
+        assert!(
+            error
+                .message
+                .contains("check whether the remote received the commit")
+        );
+        assert_eq!(after.head_oid, status.head_oid);
+        assert_eq!(fixture.work.index(), index);
+        assert_eq!(
+            fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+            b"unsaved disk change\n"
+        );
+        let remote = fixture.work.git(&[
+            "--git-dir",
+            fixture.remote.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main",
+        ]);
+        let expected = if already_published {
+            after.head_oid
+        } else {
+            initial.head_oid
+        };
+        assert_eq!(remote.trim_ascii(), expected.unwrap().as_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sync_pull_rechecks_files_after_fetch_and_sanitizes_auth_failure() {
+    let fixture = SyncFixture::new();
+    let published = fixture
+        .publish("main", fixture.status().await.sync_revision)
+        .await;
+    let peer = fixture.peer();
+    peer.write("request.yml", b"updated remote\n");
+    peer.git(&["commit", "-am", "Advance upstream"]);
+    peer.git(&["push", "origin", "main"]);
+    let executable = wrapper(
+        &fixture.work,
+        r#"
+        for arg in "$@"; do
+            if [ "$arg" = fetch ]; then
+                "$real" "$@" || exit $?
+                printf 'external change\n' > collection/request.yml
+                exit 0
+            fi
+        done"#,
+    );
+    let reply = run(
+        &fixture.work.root,
+        Action::Pull {
+            revision: published.sync_revision,
+        },
+        CancellationToken::new(),
+        &executable,
+    )
+    .await;
+    assert_eq!(sync_error(reply).code, "dirty-worktree");
+    assert_eq!(fixture.status().await.head_oid, published.head_oid);
+    assert_eq!(
+        fs::read(fixture.work.collection.join("request.yml")).unwrap(),
+        b"external change\n"
+    );
+
+    let executable = wrapper(
+        &fixture.work,
+        r#"
+        for arg in "$@"; do
+            if [ "$arg" = fetch ]; then
+                printf 'Authentication failed: private fixture detail\n' >&2
+                exit 128
+            fi
+        done"#,
+    );
+    let status = fixture.status().await;
+    let error = sync_error(
+        run(
+            &fixture.work.root,
+            Action::Fetch {
+                remote: "origin".into(),
+                prune: false,
+                revision: status.sync_revision,
+            },
+            CancellationToken::new(),
+            &executable,
+        )
+        .await,
+    );
+    assert_eq!(error.code, "git-auth");
+    assert!(!error.message.contains("private fixture detail"));
 }

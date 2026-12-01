@@ -151,7 +151,7 @@
     '.cm-variable-hover label': { display: 'flex', flexDirection: 'column', gap: '4px' },
     '.cm-variable-hover input, .cm-variable-hover textarea': { width: '100%', padding: '5px 7px', backgroundColor: 'var(--workbench)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: '4px', fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: '12px' },
     '.cm-variable-hover textarea': { minHeight: '60px', maxHeight: '180px', resize: 'vertical' },
-    '.cm-variable-hover input:focus-visible, .cm-variable-hover textarea:focus-visible, .cm-variable-hover button:focus-visible': { outline: '2px solid var(--json-boolean)', outlineOffset: '1px' },
+    '.cm-variable-hover input:focus-visible, .cm-variable-hover textarea:focus-visible, .cm-variable-hover button:focus-visible': { outline: '1px solid var(--text-muted)', outlineOffset: '1px' },
     '.cm-variable-hover button': { alignSelf: 'flex-end', padding: '4px 10px', backgroundColor: 'var(--subtle)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: '4px', cursor: 'pointer' },
     '.cm-panels': { backgroundColor: 'var(--surface)', color: 'var(--text)', borderColor: 'var(--border)' },
     '.cm-search': { padding: '6px', fontFamily: 'Inter, sans-serif', fontSize: '11px' },

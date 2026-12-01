@@ -53,7 +53,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
     let doc = &loaded.request;
     doc.validate(DocumentKind::HttpRequest)?;
     if doc.value["info"]["type"] != "http" {
-        return Err(doc.error("info.type", "Se requiere una petición HTTP"));
+        return Err(doc.error("info.type", "An HTTP request is required"));
     }
     reject_active(
         doc,
@@ -64,7 +64,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
     let interpolate = |value: &Value, field: &str| -> Result<String> {
         let text = value
             .as_str()
-            .ok_or_else(|| doc.error(field, "Se requiere un string"))?;
+            .ok_or_else(|| doc.error(field, "A string is required"))?;
         variables
             .interpolate(text, field)
             .map_err(|error| with_path(error, doc))
@@ -72,29 +72,23 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
     let method_text = doc.value["http"]["method"]
         .as_str()
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| doc.error("http.method", "Método HTTP obligatorio"))?;
+        .ok_or_else(|| doc.error("http.method", "HTTP method is required"))?;
     let method = Method::from_bytes(method_text.as_bytes())
-        .map_err(|_| doc.error("http.method", "Método HTTP inválido"))?;
+        .map_err(|_| doc.error("http.method", "Invalid HTTP method"))?;
     let url_text = interpolate(&doc.value["http"]["url"], "http.url")?;
     let mut url =
-        Url::parse(&url_text).map_err(|_| doc.error("http.url", "URL absoluta inválida"))?;
+        Url::parse(&url_text).map_err(|_| doc.error("http.url", "Invalid absolute URL"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(doc.error(
             "http.url",
-            "Solo URLs HTTP/HTTPS absolutas están soportadas",
+            "Only absolute HTTP and HTTPS URLs are supported",
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(doc.error(
-            "http.url",
-            "Usa http.auth en lugar de credenciales dentro de la URL",
-        ));
+        return Err(doc.error("http.url", "Use http.auth to supply credentials"));
     }
     if url.fragment().is_some() {
-        return Err(doc.error(
-            "http.url",
-            "Los fragmentos no forman parte de una petición HTTP",
-        ));
+        return Err(doc.error("http.url", "Request URLs cannot include fragments"));
     }
 
     let mut headers = HeaderMap::new();
@@ -133,7 +127,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
             continue;
         }
         if param["type"] != "query" {
-            return Err(doc.error("http.params.type", "Path params aún no están soportados"));
+            return Err(doc.error("http.params.type", "Path parameters are unsupported"));
         }
         let name = interpolate(&param["name"], "http.params.name")?;
         let value = interpolate(&param["value"], "http.params.value")?;
@@ -150,16 +144,13 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
             _ => {
                 return Err(doc.error(
                     "http.body",
-                    "Solo body json/text/xml sin variantes está soportado",
+                    "Only JSON, text, and XML bodies without variants are supported",
                 ));
             }
         };
         let data = interpolate(&raw_body["data"], "http.body.data")?;
         if raw_body["type"] == "json" && serde_json::from_str::<Value>(&data).is_err() {
-            return Err(doc.error(
-                "http.body.data",
-                "JSON inválido después de resolver variables",
-            ));
+            return Err(doc.error("http.body.data", "Invalid JSON after variable substitution"));
         }
         if !headers.contains_key(CONTENT_TYPE) {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -176,7 +167,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         .flatten()
     {
         let name = HeaderName::from_bytes(omitted.as_str().unwrap().as_bytes())
-            .map_err(|_| doc.error("settings.omitHeaders", "Nombre de header inválido"))?;
+            .map_err(|_| doc.error("settings.omitHeaders", "Invalid header name"))?;
         headers.remove(name);
     }
     // reqwest handles framing. Accepting manual framing can create ambiguous sends.
@@ -190,7 +181,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         if headers.contains_key(name) {
             return Err(doc.error(
                 "http.headers",
-                "Headers de transporte manuales aún no soportados",
+                "Manually set transport headers are unsupported",
             ));
         }
     }
@@ -200,7 +191,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         .ok_or_else(|| {
             doc.error(
                 "settings.timeout",
-                "El timeout debe ser 0 o un entero positivo en ms",
+                "The timeout must be zero or a positive integer in milliseconds",
             )
         })?;
     let max_redirects = settings
@@ -210,13 +201,13 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         .ok_or_else(|| {
             doc.error(
                 "settings.maxRedirects",
-                "maxRedirects debe ser un entero entre 0 y 20",
+                "maxRedirects must be an integer between 0 and 20",
             )
         })? as usize;
     if settings.get("encodeUrl").copied() == Some(&Value::Bool(false)) {
         return Err(doc.error(
             "settings.encodeUrl",
-            "URLs sin codificación aún no están soportadas",
+            "Disabling URL encoding is unsupported",
         ));
     }
     Ok(PreparedRequest {
@@ -247,7 +238,7 @@ fn merge_headers(
     let mut groups: HashMap<HeaderName, Vec<HeaderValue>> = HashMap::new();
     for row in rows.as_array().into_iter().flatten() {
         let name = HeaderName::from_bytes(row["name"].as_str().unwrap().as_bytes())
-            .map_err(|_| doc.error("headers.name", "Nombre de header inválido"))?;
+            .map_err(|_| doc.error("headers.name", "Invalid header name"))?;
         let group = groups.entry(name).or_default();
         if row["disabled"] == true {
             continue;
@@ -258,7 +249,7 @@ fn merge_headers(
         group.push(HeaderValue::from_str(&value).map_err(|_| {
             doc.error(
                 "headers.value",
-                "Valor de header inválido (incluye CR/LF u otros caracteres prohibidos)",
+                "Invalid header value (contains CR, LF, or other disallowed characters)",
             )
         })?);
     }
@@ -293,7 +284,7 @@ fn apply_auth(
     let field = |key: &str| -> Result<String> {
         let value = auth[key]
             .as_str()
-            .ok_or_else(|| doc.error("http.auth", "Falta un campo requerido de autenticación"))?;
+            .ok_or_else(|| doc.error("http.auth", "Required authentication field is missing"))?;
         variables
             .interpolate(value, "http.auth")
             .map_err(|e| with_path(e, doc))
@@ -301,32 +292,41 @@ fn apply_auth(
     match auth["type"].as_str() {
         Some("basic") => {
             if headers.contains_key(AUTHORIZATION) {
-                return Err(doc.error("http.auth", "Auth choca con un header Authorization manual"));
+                return Err(doc.error(
+                    "http.auth",
+                    "Authentication conflicts with a manually set Authorization header",
+                ));
             }
             let user = field("username")?;
             let password = field("password")?;
             if user.contains(':') {
-                return Err(doc.error("http.auth.username", "Basic username no puede contener ':'"));
+                return Err(doc.error(
+                    "http.auth.username",
+                    "Basic authentication username cannot contain ':'",
+                ));
             }
             let encoded =
                 base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
             let mut value = HeaderValue::from_str(&format!("Basic {encoded}"))
-                .map_err(|_| doc.error("http.auth", "Autenticación Basic inválida"))?;
+                .map_err(|_| doc.error("http.auth", "Invalid Basic authentication"))?;
             value.set_sensitive(true);
             headers.insert(AUTHORIZATION, value);
         }
         Some("bearer") => {
             if headers.contains_key(AUTHORIZATION) {
-                return Err(doc.error("http.auth", "Auth choca con un header Authorization manual"));
+                return Err(doc.error(
+                    "http.auth",
+                    "Authentication conflicts with a manually set Authorization header",
+                ));
             }
             let token = field("token")?;
             if token.is_empty() {
-                return Err(doc.error("http.auth.token", "Bearer token no puede estar vacío"));
+                return Err(doc.error("http.auth.token", "Bearer token cannot be empty"));
             }
             let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
                 doc.error(
                     "http.auth.token",
-                    "Bearer token no es un valor de header válido",
+                    "Bearer token is not a valid header value",
                 )
             })?;
             value.set_sensitive(true);
@@ -336,38 +336,40 @@ fn apply_auth(
             let key = field("key")?;
             let value = field("value")?;
             if key.is_empty() {
-                return Err(doc.error("http.auth.key", "API key requiere un nombre"));
+                return Err(doc.error("http.auth.key", "API key name is required"));
             }
             match auth["placement"].as_str() {
                 Some("header") => {
-                    let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| {
-                        doc.error("http.auth.key", "Nombre de header API key inválido")
-                    })?;
+                    let name = HeaderName::from_bytes(key.as_bytes())
+                        .map_err(|_| doc.error("http.auth.key", "Invalid API key header name"))?;
                     if headers.contains_key(&name) {
-                        return Err(doc.error("http.auth", "API key choca con un header manual"));
+                        return Err(
+                            doc.error("http.auth", "API key conflicts with a manually set header")
+                        );
                     }
                     let mut value = HeaderValue::from_str(&value)
-                        .map_err(|_| doc.error("http.auth.value", "Valor de API key inválido"))?;
+                        .map_err(|_| doc.error("http.auth.value", "Invalid API key value"))?;
                     value.set_sensitive(true);
                     headers.insert(name, value);
                 }
                 Some("query") => {
                     if url.query_pairs().any(|(name, _)| name == key) {
-                        return Err(
-                            doc.error("http.auth", "API key choca con un query param manual")
-                        );
+                        return Err(doc.error(
+                            "http.auth",
+                            "API key conflicts with a manually set query parameter",
+                        ));
                     }
                     url.query_pairs_mut().append_pair(&key, &value);
                 }
                 _ => {
                     return Err(doc.error(
                         "http.auth.placement",
-                        "API key requiere placement header/query",
+                        "API key placement must be header or query",
                     ));
                 }
             }
         }
-        _ => return Err(doc.error("http.auth.type", "Autenticación aún no soportada")),
+        _ => return Err(doc.error("http.auth.type", "Authentication type is unsupported")),
     }
     Ok(())
 }

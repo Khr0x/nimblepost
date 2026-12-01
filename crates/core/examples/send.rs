@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, error::Error};
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !(2..=4).contains(&args.len()) {
-        return Err("Uso: send <colección> <request.yml> [environment|-] [baseUrl]".into());
+        return Err("Usage: send <collection> <request.yml> [environment|-] [baseUrl]".into());
     }
     let environment = args
         .get(2)

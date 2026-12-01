@@ -119,6 +119,9 @@ it. Tabs are capped at 240 px and truncate long names. Chevrons scroll
 overflowing tabs while **+** stays visible. Opening or selecting a request
 scrolls its tab into view.
 
+A dot in a request, environment, or defaults tab marks unsaved edits. Hover
+or focus the dot to reveal the close button.
+
 A new, unedited tab closes immediately. Closing an edited request offers
 **Save**, **Close without saving**, and **Cancel**. Saving an untitled request
 opens the destination picker. A failed or cancelled save preserves the tab
@@ -193,14 +196,19 @@ override for an inherited variable. **Save** writes the draft and
 precedence over YAML. Secrets use an empty password field for in-memory
 replacement. Their values stay out of the display, YAML, and history.
 
-The **Environment** menu selects an environment or opens **Create environment**
-or **Manage environments**. Creation needs only a name and selects the new
-environment. Management opens a separate view with a searchable sidebar for
-the active collection's environments. Returning keeps the current request.
-The table edits names, values, and descriptions and appends a blank row as
-you type. Rows can be enabled, edited, deleted, or declared secret. The
-selected environment is marked in the sidebar. **Save** and **Reset**
-handle pending edits before you leave or select another environment.
+The **Environment** menu selects an environment or opens **New environment**
+or **Manage environments**. Management opens an **Environments** tab with a
+searchable list for the active collection. The highlighted row is open for
+editing, and the check marks the environment used by the current request.
+Hover or focus a clipped value or description to read it in full. The table
+scrolls with its column headers, **Save**, and **Discard changes** visible.
+You can switch tabs with pending edits. Resolve those edits before selecting
+another environment in the manager. Closing the tab asks what to do with them.
+
+Choose **Edit collection defaults** or **Edit folder defaults** from the
+corresponding menu to open that scope's tab. Edits stay in their tab while you work on
+requests. Resolve edits in these configuration tabs before switching
+collections or workspaces.
 
 **Send** or Ctrl/Cmd+Enter runs the draft through the Rust core.
 **Cancel** cancels it. The response panel shows status, duration, size, and
@@ -274,7 +282,8 @@ reads only process variables explicitly named with `--secret-env`. **Save**
 writes templates and edited configuration values, including the configured
 body. Use `{{token}}` or `{{password}}` to keep credentials out of files.
 
-**History** stores UTC timestamps, relative request paths, methods,
+The **History** button in the footer opens the execution history tab. It records
+UTC timestamps, relative request paths, methods,
 status or result categories, durations, and received byte counts. It excludes
 URLs, resolved queries, environment values, credentials, headers, error
 messages, and request and response bodies. Method names are standardized or
@@ -283,7 +292,7 @@ the collection root.
 
 The app keeps the last 200 executions in `history.json` under the Tauri
 data directory (`dev.nimblepost.desktop`), with atomic replacement and
-mode 0600 on Unix. **Clear history** clears the entries. An incompatible
+mode 0600 on Unix. **Clear history** asks you to confirm before clearing the entries. An incompatible
 or corrupt file is retained and reported. History write failures preserve
 the HTTP result. One app instance writes the history file. Storing
 bodies, headers, or credentials would require a separate decision with explicit
@@ -348,10 +357,10 @@ regular CI.
 
 ## Collection and folder defaults
 
-Select **Edit defaults** in a collection or folder menu to edit scoped
+Select **Edit collection defaults** or **Edit folder defaults** to edit scoped
 headers, authentication, and variables, with source information.
 **Save** and **Discard** are explicit. Opening the editor leaves disk untouched,
 and a missing `folder.yml` is created exclusively on save. Conflicts and
-read-only status block an overwrite. The dialog protects pending edits and
+read-only status block an overwrite. The tab protects pending edits and
 supports keyboard navigation and focus. The request recovery file excludes
 defaults drafts.

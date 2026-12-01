@@ -77,7 +77,7 @@ fn help_bad_arguments_and_missing_variables_have_useful_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("baseUrl"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Variable 'baseUrl' is missing"));
     assert!(output.stdout.is_empty());
 }
 

@@ -1,31 +1,42 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { Tooltip } from 'bits-ui';
-  import { FileText, GitBranch, GitCompareArrows, Minus, Pencil, Plus, RefreshCw, Square, TriangleAlert } from '@lucide/svelte';
-  import { api, nextGitOperationId, type Collection, type GitAction, type GitEntry, type GitReply, type GitSide, type GitStatus } from '$lib/desktop/api';
+  import { onMount, tick } from 'svelte';
+  import { isTauri } from '@tauri-apps/api/core';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { Popover, Tooltip } from 'bits-ui';
+  import { ArrowDown, ArrowUp, Check, ChevronDown, Cloud, CloudDownload, Ellipsis, FileText, GitBranch, GitCompareArrows, Minus, Pencil, Plus, RefreshCw, Square, Trash2, TriangleAlert } from '@lucide/svelte';
+  import { api, nextGitOperationId, type Collection, type GitAction, type GitEntry, type GitLocalBranch, type GitReply, type GitSide, type GitStatus } from '$lib/desktop/api';
   import { Button } from '$lib/components/ui/button';
   import { Checkbox } from '$lib/components/ui/checkbox';
+  import * as Dialog from '$lib/components/ui/dialog';
+  import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
+  import { Input } from '$lib/components/ui/input';
   import { Separator } from '$lib/components/ui/separator';
   import { Textarea } from '$lib/components/ui/textarea';
   import GitDiff from './GitDiff.svelte';
   import { indexGitDiff } from './git-diff';
   import { TREE_ROW_HEIGHT } from './tree';
 
-  let { id, collection, filesVersion, hasDraft, hidden, blocked, operating = $bindable(false) }: {
+  let { id, collection, filesVersion, hasDraft, hasCheckoutDraft, oncheckout, hidden, blocked, operating = $bindable(false) }: {
     id: string;
     collection: Collection;
     filesVersion: number;
     hasDraft: (paths: string[]) => boolean;
+    hasCheckoutDraft: (repo: string) => boolean;
+    oncheckout: (repo: string, reloadCollections: boolean) => void;
     hidden: boolean;
     blocked: boolean;
     operating?: boolean;
   } = $props();
   const listId = $props.id();
-  const checkboxTooltip = Tooltip.createTether<string>();
+  const gitTooltip = Tooltip.createTether<string>();
 
   type Pane = 'filesWidth' | 'filesHeight' | 'commitHeight';
   type PaneSize = { min: number; max: number; value: number };
   type DiffAction = Extract<GitAction, { kind: 'diff' }>;
+  type StagingAction = Extract<GitAction, { kind: 'stagePaths' | 'unstage' }>;
+  type PushAction = Extract<GitAction, { kind: 'push' }>;
+  type DeleteBranchAction = Extract<GitAction, { kind: 'deleteBranch' }>;
+  type SyncAction = Extract<GitAction, { kind: 'switchBranch' | 'deleteBranch' | 'fetch' | 'pull' | 'push' }>;
   const resizeHandleSize = 8;
   const commitMinimum = 74;
   let bodyWidth = $state(0);
@@ -42,9 +53,19 @@
   let operation = $state<number | null>(null);
   let readingDiff = $state<DiffAction | null>(null);
   let queuedDiff = $state<DiffAction | null>(null);
+  let queuedStaging = $state<StagingAction | null>(null);
+  let refreshOnFocus = $state(false);
+  let refreshing = $state(false);
   let cancelling = $state(false);
   let observedVersion = $state(-1);
   let confirmation = $state<{ action: GitAction; text: string } | null>(null);
+  let pushConfirmation = $state<{ branch: string; action: PushAction } | null>(null);
+  let deleteConfirmation = $state<{ base: string; action: DeleteBranchAction } | null>(null);
+  let runningSync = $state<SyncAction['kind'] | null>(null);
+  let creatingBranch = $state(false);
+  let branchName = $state('');
+  let branchInput = $state<HTMLInputElement | null>(null);
+  let branchTrigger = $state<HTMLButtonElement | null>(null);
   let disposed = false;
 
   const compact = $derived(bodyWidth > 0 && bodyWidth <= 630);
@@ -52,13 +73,15 @@
   const commitDefault = $derived(commitMinimum + (confirmation ? confirmationHeight + 10 : 0));
   const commitSize = $derived(paneSize(bodyHeight, preferred.commitHeight ?? commitDefault,
     commitDefault, compact ? 128 : 104));
-  const reviewHeight = $derived(status?.entries.length ? bodyHeight - commitSize.value - resizeHandleSize : bodyHeight);
+  const showCommit = $derived(!!status?.entries.length || !!message.length);
+  const reviewHeight = $derived(showCommit ? bodyHeight - commitSize.value - resizeHandleSize : bodyHeight);
   const filesSize = $derived(compact
     ? paneSize(reviewHeight, preferred.filesHeight ?? reviewHeight * .42, 54, 54)
     : paneSize(bodyWidth, preferred.filesWidth ?? Math.max(210, bodyWidth * .30), 160, 240));
 
   const stale = $derived(!!status && filesVersion !== observedVersion);
-  const stagingBlock = $derived(stale ? 'Files changed outside this panel. Refresh Git status.' : status?.mutationBlock?.message ?? null);
+  const refreshingMessage = 'Refreshing Git status…';
+  const stagingBlock = $derived(stale ? refreshingMessage : status?.mutationBlock?.message ?? null);
   const entries = $derived(status?.entries.slice().sort((a, b) => a.path === b.path ? 0 : a.path < b.path ? -1 : 1) ?? []);
   const selectable = $derived(entries.filter(entry => !entry.blockedReason && !entry.conflict));
   const allBlocked = $derived(stagingBlock ?? (selectable.length ? null : 'There are no eligible changes to stage.'));
@@ -72,9 +95,99 @@
   const available = $derived(!!status && !stale && !blocked && !confirmation);
   const canReview = $derived(available && (operation === null || (!!readingDiff && !cancelling)));
   const canChange = $derived(available && operation === null && !stagingBlock);
-  const commitReady = $derived(available && !stagingBlock && !status?.commitBlock && status?.outsideStagedCount === 0
-    && staged.length > 0 && !unsupportedStaged && !!message.trim());
+  const canToggleStaging = $derived(canChange || (canReview && !!readingDiff && !stagingBlock && !queuedStaging));
+  const staging = $derived(pending?.staged ?? (queuedStaging && queuedStaging.kind === 'stagePaths'));
+  const eligibleToCommit = $derived(available && !stagingBlock && !status?.commitBlock && status?.outsideStagedCount === 0
+    && staged.length > 0 && !unsupportedStaged);
+  const hasCommitMessage = $derived(!!message.trim());
+  const commitReady = $derived(eligibleToCommit && hasCommitMessage);
   const canCommit = $derived(commitReady && operation === null);
+  const gitBusy = $derived(!available || operation !== null);
+  const branchBlock = $derived(status?.sync?.worktreeBlock?.message ?? status?.mutationBlock?.message ?? null);
+  const draftBlock = $derived(status && hasCheckoutDraft(status.repoRoot) ? 'Save your drafts in this repository before switching branches or pulling.' : null);
+  const switchBlock = $derived(branchBlock ?? draftBlock);
+  const remoteBlock = $derived(status?.sync?.remoteBlock?.message ?? (status?.sync ? null : 'Refresh Git status to load remotes.'));
+  const upstream = $derived(status?.sync?.upstream);
+  const upstreamGone = $derived(status?.sync?.branches.find(branch => branch.name === status?.branch)?.upstreamGone ?? false);
+  const upstreamBlock = $derived(status?.sync?.upstreamBlock?.message);
+  const pullBlock = $derived(switchBlock ?? (entries.length ? 'Commit or move your local changes before pulling.' : null) ?? remoteBlock ?? upstreamBlock
+    ?? (upstreamGone ? 'The upstream branch was deleted.' : !upstream ? 'Set an upstream branch before pulling.' : null));
+  const pushBlock = $derived(remoteBlock ?? upstreamBlock ?? status?.mutationBlock?.message
+    ?? (!status?.branch || !status.headOid ? 'Check out a branch with at least one commit before pushing.' : null));
+  const remotes = $derived(status?.sync?.remotes ?? []);
+  const pushRemotes = $derived(upstream ? [upstream.remote] : remotes);
+  const pushReviewStale = $derived(!!pushConfirmation && (stale || pushConfirmation.action.revision !== status?.syncRevision));
+  const deleteReviewStale = $derived(!!deleteConfirmation && (stale || deleteConfirmation.action.revision !== status?.syncRevision));
+  const syncProgress = {
+    switchBranch: 'Switching branch…', deleteBranch: 'Deleting local branch…', fetch: 'Fetching…', pull: 'Pulling…', push: 'Pushing…',
+  } satisfies Record<SyncAction['kind'], string>;
+  const warnings = $derived([
+    status?.mutationBlock?.message ?? status?.commitBlock?.message,
+    status?.outsideStagedCount ? `${status.outsideStagedCount} staged ${status.outsideStagedCount === 1 ? 'file is' : 'files are'} outside this collection. Resolve them in Git before committing here.` : null,
+    unsupportedStaged ? 'Some staged files are unsupported here. Review them in Git before committing.' : null,
+  ].filter((value): value is string => !!value));
+  const branchFormIssue = $derived(stale && creatingBranch ? refreshingMessage : error || branchBlock);
+  const feedback = $derived((creatingBranch ? '' : error) || (stale && refreshingMessage)
+    || (runningSync && syncProgress[runningSync]) || notice || warnings[0]
+    || (!status && operation !== null ? 'Reading Git status…' : ''));
+  const feedbackDetail = $derived([feedback, ...warnings.filter(warning => warning !== feedback)].filter(Boolean).join('\n'));
+
+  function showBranchForm() {
+    if (gitBusy || branchBlock) return;
+    error = '';
+    branchName = '';
+    creatingBranch = true;
+  }
+
+  type SyncInput =
+    | { kind: 'switchBranch'; branch: string; create: boolean }
+    | { kind: 'fetch'; remote: string; prune?: boolean }
+    | { kind: 'push'; remote: string }
+    | { kind: 'pull' };
+
+  function synchronize(input: SyncInput) {
+    if (!status || gitBusy || pushConfirmation || deleteConfirmation) return;
+    const reason = input.kind === 'switchBranch' ? (input.create ? branchBlock : switchBlock)
+      : input.kind === 'pull' ? pullBlock : input.kind === 'push' ? pushBlock : remoteBlock;
+    if (reason) return;
+    const revision = status.syncRevision;
+    if (input.kind === 'push') {
+      const branch = status.branch;
+      if (!branch || !pushRemotes.includes(input.remote)) return;
+      pushConfirmation = { branch, action: { ...input, destination: upstream?.branch ?? branch, revision } };
+      return;
+    }
+    void perform({ ...input, revision });
+  }
+
+  function confirmPush() {
+    if (!pushConfirmation || pushReviewStale || gitBusy || pushBlock) return;
+    const action = pushConfirmation.action;
+    pushConfirmation = null;
+    void perform(action);
+  }
+
+  function deleteBranchBlock(branch: GitLocalBranch) {
+    return status?.sync?.worktreeBlock?.message ?? status?.mutationBlock?.message
+      ?? (branch.checkedOut ? 'Switch away from this branch before deleting it.' : null)
+      ?? (!status?.branch ? 'Switch to the branch that contains these commits first.' : null)
+      ?? (!branch.merged ? 'Git could not verify that this branch is merged into the active branch.' : null);
+  }
+
+  function reviewBranchDeletion(branch: GitLocalBranch) {
+    if (!status?.branch || gitBusy || deleteBranchBlock(branch)) return;
+    deleteConfirmation = {
+      base: status.branch,
+      action: { kind: 'deleteBranch', branch: branch.name, oid: branch.oid, revision: status.syncRevision },
+    };
+  }
+
+  function confirmBranchDeletion() {
+    if (!deleteConfirmation || deleteReviewStale || gitBusy) return;
+    const action = deleteConfirmation.action;
+    deleteConfirmation = null;
+    void perform(action);
+  }
 
   function paneSize(available: number, requested: number, minimum: number, reserve: number): PaneSize {
     const space = Math.max(0, available - resizeHandleSize);
@@ -144,22 +257,40 @@
   }
 
   onMount(() => {
-    void perform({ kind: 'status' });
+    const focus = () => { refreshOnFocus = true; };
+    const focusListener = isTauri()
+      ? getCurrentWindow().onFocusChanged(({ payload }) => { if (payload) focus(); }).catch(() => {
+        if (!disposed) window.addEventListener('focus', focus);
+      })
+      : null;
+    if (!focusListener) window.addEventListener('focus', focus);
     return () => {
       disposed = true;
+      window.removeEventListener('focus', focus);
+      void focusListener?.then(unlisten => unlisten?.());
       if (operation !== null) void api.cancelGit(operation).catch(() => {});
     };
   });
 
+  $effect(() => {
+    const filesChanged = filesVersion !== observedVersion;
+    if ((!refreshOnFocus && !filesChanged) || hidden || operation !== null || blocked || confirmation || pushConfirmation || deleteConfirmation) return;
+    const timer = setTimeout(() => {
+      refreshOnFocus = false;
+      void perform({ kind: 'status' }, { automatic: true });
+    }, filesChanged && observedVersion !== -1 ? 120 : 0);
+    return () => clearTimeout(timer);
+  });
+
   function updateStatus(next: GitStatus | null, version: number) {
-    status = next;
+    status = next ? { ...next, sync: next.sync ?? status?.sync ?? null } : null;
     observedVersion = version;
   }
 
   function refreshPreview(next: GitStatus): DiffAction | undefined {
     const review = preview;
     const entry = next.entries.find(item => item.path === review?.path);
-    if (!review?.result || !entry || entry.blockedReason || entry.conflict) {
+    if (!review || !entry || entry.blockedReason || entry.conflict) {
       preview = null;
       return;
     }
@@ -169,24 +300,30 @@
     return { kind: 'diff', path: entry.path, side, revision: next.revision };
   }
 
-  async function perform(action: GitAction, keepDiff = false) {
+  async function perform(action: GitAction, { keepDiff = false, automatic = false } = {}) {
     if (operation !== null || blocked) return;
     const version = filesVersion;
     const id = nextGitOperationId();
     operation = id;
+    const syncAction = action.kind === 'switchBranch' || action.kind === 'deleteBranch' || action.kind === 'fetch'
+      || action.kind === 'pull' || action.kind === 'push' ? action : null;
+    const repo = status?.repoRoot;
+    const previousHead = status?.headOid;
+    runningSync = syncAction?.kind ?? null;
+    refreshing = automatic;
     readingDiff = action.kind === 'diff' ? action : null;
     operating = true;
     if (action.kind === 'stagePaths' || action.kind === 'unstage') {
       pending = { paths: new Set(action.paths), staged: action.kind === 'stagePaths' };
     }
     confirmation = null;
-    error = '';
-    if (action.kind !== 'diff') notice = '';
+    if (!automatic || !creatingBranch) error = '';
+    if (action.kind !== 'diff' && !automatic) notice = '';
     if (action.kind === 'diff' && !keepDiff) preview = { path: action.path, side: action.side };
     let reloadDiff: DiffAction | undefined;
     try {
       const result = await api.git(collection.root, id, action);
-      if (disposed) return;
+      if (disposed || (action.kind === 'status' && version !== filesVersion)) return;
       if (result.kind === 'status') {
         updateStatus(result.status, version);
         reloadDiff = refreshPreview(result.status);
@@ -218,9 +355,34 @@
           if (result.effect === 'unknown') error += ' The result is uncertain. Refresh before trying again.';
         }
       }
+      if (result.kind === 'sync') {
+        updateStatus(result.status, version);
+        if (result.worktreeChanged && repo) {
+          oncheckout(repo, !result.status || result.status.headOid !== previousHead);
+          reloadDiff = result.status ? refreshPreview(result.status) : undefined;
+        }
+        if (!result.status) preview = null;
+        if (result.issue) error = result.issue.message;
+        else if (syncAction) {
+          if (syncAction.kind === 'switchBranch') {
+            creatingBranch = false;
+            const branch = result.status?.branch ?? syncAction.branch;
+            notice = syncAction.create ? `Created and switched to ${branch}.` : `Switched to ${branch}.`;
+          }
+          if (syncAction.kind === 'deleteBranch') notice = `Deleted local branch ${syncAction.branch}.`;
+          if (syncAction.kind === 'fetch') notice = syncAction.prune ? `Fetched and pruned ${syncAction.remote}.` : `Fetched ${syncAction.remote}.`;
+          if (syncAction.kind === 'pull') notice = result.worktreeChanged ? 'Fast-forward complete.' : 'Already up to date.';
+          if (syncAction.kind === 'push') notice = `Pushed to ${syncAction.remote}.`;
+        }
+      }
     } catch (issue) {
-      if (disposed) return;
-      if (action.kind === 'status' || (typeof issue === 'object' && issue && 'code' in issue && issue.code === 'stale-state')) {
+      if (disposed || (version !== filesVersion && (action.kind === 'status' || action.kind === 'diff'))) return;
+      const revisionChanged = typeof issue === 'object' && issue && 'code' in issue && issue.code === 'stale-state';
+      if (revisionChanged && action.kind === 'switchBranch' && action.create) {
+        observedVersion = -1;
+        return;
+      }
+      if (action.kind === 'status' || revisionChanged) {
         updateStatus(null, version);
         preview = null;
       }
@@ -232,16 +394,29 @@
       queuedDiff = null;
       readingDiff = null;
       operation = null;
+      refreshing = false;
+      runningSync = null;
       operating = false;
       cancelling = false;
       pending = null;
-      if (next && !disposed && !stale) void perform(next, next === reloadDiff);
+      if (!disposed && creatingBranch && action.kind === 'switchBranch' && action.create && error) {
+        branchInput?.focus();
+      }
+      if (next && !disposed && !stale) {
+        const keepReview = next === reloadDiff;
+        void perform(next, { keepDiff: keepReview, automatic: automatic && keepReview });
+      } else if (queuedStaging) {
+        const selection = queuedStaging;
+        queuedStaging = null;
+        if (!disposed && canChange && !error && selection.revision === status?.revision) applyStaging(selection);
+      }
     }
   }
 
   export async function cancel() {
     if (operation === null || cancelling) return;
     queuedDiff = null;
+    queuedStaging = null;
     cancelling = true;
     try { await api.cancelGit(operation); }
     catch { cancelling = false; error = 'Cancellation could not be requested. Try again.'; }
@@ -258,12 +433,17 @@
   }
 
   function setStaged(files: GitEntry[], checked: boolean) {
-    if (!status || !canChange) return;
+    if (!status || !canToggleStaging) return;
     const paths = files.filter(entry => !entry.blockedReason && !entry.conflict && isChecked(entry) !== checked)
       .map(entry => entry.path);
     if (!paths.length) return;
-    const action: GitAction = { kind: checked ? 'stagePaths' : 'unstage', paths, revision: status.revision };
-    if (checked && hasDraft(paths)) {
+    const action: StagingAction = { kind: checked ? 'stagePaths' : 'unstage', paths, revision: status.revision };
+    if (readingDiff) queuedStaging = action;
+    else applyStaging(action);
+  }
+
+  function applyStaging(action: StagingAction) {
+    if (action.kind === 'stagePaths' && hasDraft(action.paths)) {
       confirmation = { action, text: 'Some files to stage have unsaved drafts. Switch to the editor to save them, or stage the saved versions and keep your drafts.' };
     } else void perform(action);
   }
@@ -311,19 +491,58 @@
 
 {#snippet stageCheckbox(id: string, label: string, title: string, reason: string | null,
   checked: () => boolean, toggle: (value: boolean) => void, mixed: () => boolean)}
-  <Tooltip.Trigger tether={checkboxTooltip} payload={reason ?? ''} disabled={!reason}>
+  <Tooltip.Trigger tether={gitTooltip} payload={reason ?? ''} disabled={!reason}>
     {#snippet child({ props })}
       <Checkbox {...props} disabled={false} class="git-stage-check after:-inset-x-1"
         aria-label={label}
-        aria-disabled={reason ? true : undefined}
+        aria-disabled={reason || !canToggleStaging ? true : undefined}
+        data-blocked={reason ? '' : undefined}
         aria-describedby={reason ? id : undefined}
         title={reason ? undefined : title}
         bind:checked={checked, toggle}
         bind:indeterminate={mixed, () => {}}
-        readonly={!canChange || !!reason} />
+        readonly={!canToggleStaging || !!reason} />
     {/snippet}
   </Tooltip.Trigger>
   {#if reason}<span {id} hidden>{reason}</span>{/if}
+{/snippet}
+
+{#snippet branchMenuAction(label: string, Icon: typeof Plus, reason: string | null, select: () => void, variant: 'default' | 'destructive' = 'default')}
+  <!-- A disabled tooltip must never dim or block its menu action. -->
+  <Tooltip.Trigger tether={gitTooltip} payload={reason ?? ''} disabled={!reason}>
+    {#snippet child({ props: { disabled: _tooltipDisabled, 'data-disabled': _tooltipDataDisabled, ...tooltipProps } })}
+      <DropdownMenu.Item {...tooltipProps} {variant} class="aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
+        onSelect={(event) => { if (reason) event.preventDefault(); else select(); }}>
+        {#snippet child({ props })}
+          <div {...props} aria-disabled={reason ? true : undefined}>
+            <Icon size={14} aria-hidden="true" />{label}
+          </div>
+        {/snippet}
+      </DropdownMenu.Item>
+    {/snippet}
+  </Tooltip.Trigger>
+{/snippet}
+
+{#snippet remoteAction(kind: 'fetch' | 'push', destinations: string[], reason: string | null)}
+  {@const label = kind === 'fetch' ? 'Fetch' : 'Push'}
+  {@const Icon = kind === 'fetch' ? CloudDownload : ArrowUp}
+  {#if destinations.length > 1 && !reason}
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger id={listId + '-' + kind} class="git-icon-trigger" aria-label={label} title={label} disabled={gitBusy}><Icon size={15} aria-hidden="true" /></DropdownMenu.Trigger>
+      <DropdownMenu.Content class="w-[min(240px,80vw)]" align="end"
+        onCloseAutoFocus={(event) => { if (kind === 'push' && pushConfirmation) event.preventDefault(); }}>
+        <DropdownMenu.Label>{label} {kind === 'fetch' ? 'from' : 'to'}</DropdownMenu.Label>
+        {#each destinations as remote (remote)}
+          <DropdownMenu.Item onSelect={() => synchronize({ kind, remote })}>{remote}</DropdownMenu.Item>
+        {/each}
+      </DropdownMenu.Content>
+    </DropdownMenu.Root>
+  {:else}
+    {@const destination = destinations[0]}
+    <Button id={listId + '-' + kind} variant="ghost" size="icon-sm" aria-label={label} aria-disabled={!!reason || gitBusy || undefined}
+      title={reason ?? (destination ? label + (kind === 'fetch' ? ' from ' : ' to ') + destination : label)}
+      onclick={() => destination && synchronize({ kind, remote: destination })}><Icon aria-hidden="true" /></Button>
+  {/if}
 {/snippet}
 
 <section {id} {hidden} class="git-changes" aria-labelledby={listId + '-title'}
@@ -331,46 +550,129 @@
   <Tooltip.Provider delayDuration={350}>
   <header class="git-header">
     <div class="git-title">
-      <GitCompareArrows size={16} aria-hidden="true" />
+      <GitCompareArrows size={14} aria-hidden="true" />
       <div class="git-heading">
         <div class="git-heading-line">
-          <h2 id={listId + '-title'} tabindex="-1">Git changes</h2>
-          <span class="git-collection" title={collection.name}>{collection.name}</span>
+          <h2 id={listId + '-title'} tabindex="-1">Git Changes</h2>
+          <span class="git-collection" title={status ? collection.name + '\n' + status.repoRoot : collection.name}>{collection.name}</span>
         </div>
-        {#if status}<code class="git-location" title={status.repoRoot}>{status.repoRoot}</code>{/if}
+        <div class="git-secondary">
+          {#if feedback}
+            <span class="git-feedback" class:git-feedback-error={!!error && !creatingBranch} title={feedbackDetail} aria-hidden="true">{feedback}</span>
+          {:else if status}
+            <code class="git-location" title={status.repoRoot}>{status.repoRoot}</code>
+          {/if}
+        </div>
+        <span class="sr-only" role="status">{error && !creatingBranch ? warnings.join(' ') : feedbackDetail}</span>
+        <span class="sr-only" role="alert">{creatingBranch ? '' : error}</span>
       </div>
     </div>
     <div class="git-tools">
       {#if status}
-        <span class="git-branch" title={(status.branch ?? 'Detached HEAD') + (status.branch && !status.headOid ? ' · No commits yet' : '')}>
-          <GitBranch size={13} aria-hidden="true" />
-          <strong>{status.branch ?? 'Detached HEAD'}</strong>
+        <span class="git-branch-wrap" title={branchBlock ?? undefined}>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger bind:ref={branchTrigger} class="git-branch" aria-label={'Branch: ' + (status.branch ?? 'Detached HEAD')}
+              disabled={gitBusy || creatingBranch || !!status.sync?.worktreeBlock}>
+              <GitBranch size={13} aria-hidden="true" /><strong>{status.branch ?? 'Detached HEAD'}</strong><ChevronDown size={12} aria-hidden="true" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content class="w-[min(265px,80vw)]" align="end" onCloseAutoFocus={(event) => { if (creatingBranch || deleteConfirmation) event.preventDefault(); }}>
+              <DropdownMenu.Label>Branches</DropdownMenu.Label>
+              {#each status.sync?.branches ?? [] as branch (branch.name)}
+                {@const deleteBlock = deleteBranchBlock(branch)}
+                {@const unavailable = switchBlock ?? (branch.checkedOut && branch.name !== status.branch ? 'This branch is already checked out in another worktree.' : null)}
+                <div class="git-branch-row" role="presentation">
+                  <DropdownMenu.Item class="min-w-0 flex-1 data-disabled:pointer-events-auto" disabled={!!unavailable || branch.name === status.branch}
+                    title={unavailable ?? branch.name} textValue={branch.name}
+                    onSelect={() => synchronize({ kind: 'switchBranch', branch: branch.name, create: false })}>
+                    <span class="git-branch-label">
+                      <span class="git-menu-name">{branch.name}</span>
+                      {#if branch.upstreamGone}<span class="git-branch-note">Upstream deleted{branch.merged ? '' : ' · Needs review'}</span>{/if}
+                    </span>
+                    {#if branch.name === status.branch}<Check size={13} aria-label="Current branch" />{/if}
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Sub>
+                    <DropdownMenu.SubTrigger class="git-branch-actions [&>svg:last-child]:hidden"
+                      aria-label={'Actions for ' + branch.name} title={'Actions for ' + branch.name}>
+                      <Ellipsis size={14} aria-hidden="true" />
+                    </DropdownMenu.SubTrigger>
+                    <DropdownMenu.SubContent class="w-[min(215px,80vw)]">
+                      {@render branchMenuAction('Delete branch', Trash2, deleteBlock ?? (gitBusy ? 'Wait for Git to finish.' : null),
+                        () => reviewBranchDeletion(branch), 'destructive')}
+                    </DropdownMenu.SubContent>
+                  </DropdownMenu.Sub>
+                </div>
+              {/each}
+              <DropdownMenu.Separator />
+              {@render branchMenuAction('New branch', Plus, branchBlock, showBranchForm)}
+              {#if status.sync?.remoteBranches?.length}
+                <DropdownMenu.Separator />
+                <DropdownMenu.Label>Remote branches</DropdownMenu.Label>
+                {#each status.sync.remoteBranches as { remote, branches } (remote)}
+                  <DropdownMenu.Group>
+                    <DropdownMenu.GroupHeading class="flex items-center gap-1.5" title={remote}>
+                      <Cloud size={13} aria-hidden="true" class="shrink-0" /><span class="git-menu-name">{remote}</span>
+                    </DropdownMenu.GroupHeading>
+                    {#each branches as branch (branch)}
+                      <DropdownMenu.Item class="pl-5 text-xs text-muted-foreground" textValue={branch}
+                        title={remote + '/' + branch} onSelect={(event) => event.preventDefault()}>
+                        {#snippet child({ props })}
+                          <div {...props} aria-disabled="true" aria-label={remote + '/' + branch}>
+                            <GitBranch aria-hidden="true" /><span class="git-menu-name">{branch}</span>
+                          </div>
+                        {/snippet}
+                      </DropdownMenu.Item>
+                    {/each}
+                  </DropdownMenu.Group>
+                {/each}
+              {:else if status.sync?.remoteBranches === null && remotes.length}
+                <DropdownMenu.Separator />
+                <DropdownMenu.Label>Remote branches unavailable</DropdownMenu.Label>
+              {/if}
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
         </span>
+        {#if upstreamGone}
+          <span class="git-tracking" title={status.upstream ?? 'Upstream deleted'}>Upstream deleted</span>
+        {:else if upstream}
+          {@const tracking = 'Tracks ' + upstream.remote + '/' + upstream.branch}
+          <span class="git-tracking" title={tracking + ' · ' + status.ahead + ' ahead · ' + status.behind + ' behind'}
+            aria-label={tracking + ', ' + status.ahead + ' commits ahead, ' + status.behind + ' commits behind'}>
+            <span><ArrowUp size={11} aria-hidden="true" />{status.ahead}</span><span><ArrowDown size={11} aria-hidden="true" />{status.behind}</span>
+          </span>
+        {/if}
+        <span class="git-fetch-split">
+          {@render remoteAction('fetch', remotes, remoteBlock)}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger class="git-icon-trigger git-fetch-options" aria-label="Fetch options"
+              title={remoteBlock ?? 'Fetch options'} disabled={gitBusy || !!remoteBlock || !remotes.length}>
+              <ChevronDown size={12} aria-hidden="true" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content class="w-max min-w-0 max-w-[min(210px,80vw)]" align="end">
+              {#if remotes.length > 1}<DropdownMenu.Label>Fetch &amp; prune from</DropdownMenu.Label>{/if}
+              {#each remotes as remote (remote)}
+                <DropdownMenu.Item title={remotes.length > 1 ? remote : undefined}
+                  onSelect={() => synchronize({ kind: 'fetch', remote, prune: true })}>
+                  <span class="truncate">{remotes.length > 1 ? remote : 'Fetch & prune'}</span>
+                </DropdownMenu.Item>
+              {/each}
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
+        </span>
+        <Button variant="ghost" size="icon-sm" aria-label="Pull fast-forward only" aria-disabled={!!pullBlock || gitBusy || undefined}
+          title={pullBlock ?? 'Pull (fast-forward only)'} onclick={() => synchronize({ kind: 'pull' })}><ArrowDown aria-hidden="true" /></Button>
+        {@render remoteAction('push', pushRemotes, pushBlock)}
       {/if}
-      {#if operation !== null && !readingDiff}
+      {#if operation !== null && !readingDiff && !refreshing}
         <Button variant="ghost" size="icon-sm" aria-label={cancelling ? 'Cancelling Git operation' : 'Cancel Git operation'} title="Cancel Git operation" onclick={cancel} disabled={cancelling}>
           <Square aria-hidden="true" />
         </Button>
       {:else}
-        <Button variant="ghost" size="icon-sm" aria-label="Refresh Git status" title="Refresh Git status" onclick={() => perform({ kind: 'status' })} disabled={blocked} aria-disabled={!!readingDiff || undefined}>
-          <RefreshCw aria-hidden="true" />
+        <Button variant="ghost" size="icon-sm" aria-label={refreshing ? 'Refreshing Git status' : 'Refresh Git status'} title="Refresh Git status" onclick={() => perform({ kind: 'status' })} disabled={blocked} aria-disabled={!!readingDiff || refreshing || undefined}>
+          <RefreshCw class={refreshing ? 'animate-spin motion-reduce:animate-none' : undefined} aria-hidden="true" />
         </Button>
       {/if}
     </div>
   </header>
-  {#if error || notice || (!status && operation !== null) || stale || status?.mutationBlock || status?.commitBlock || status?.outsideStagedCount || unsupportedStaged}
-    <div class="git-banners">
-      {#if error}<p role="alert" class="error">{error}</p>{/if}
-      {#if notice}<p role="status">{notice}</p>{/if}
-      {#if !status && operation !== null}<p role="status">Reading Git status…</p>{/if}
-      {#if stale}<p role="status">Files changed outside this panel. Refresh to review the new state.</p>{/if}
-      {#if status?.mutationBlock || status?.commitBlock}<p>{(status.mutationBlock ?? status.commitBlock)?.message}</p>{/if}
-      {#if status?.outsideStagedCount}
-        <p>{status.outsideStagedCount} staged {status.outsideStagedCount === 1 ? 'file is' : 'files are'} outside this collection. Resolve them in Git before committing here.</p>
-      {/if}
-      {#if unsupportedStaged}<p>Some staged files are unsupported here. Review them in Git before committing.</p>{/if}
-    </div>
-  {/if}
   {#if status}
     <div class="git-body" bind:clientWidth={bodyWidth} bind:clientHeight={bodyHeight}>
     <div class="git-workbench" class:compact style:--git-file-size={bodyWidth ? filesSize.value + 'px' : '30%'}>
@@ -379,21 +681,23 @@
           {@render stageCheckbox(listId + '-all-blocked', 'Stage or unstage all eligible changes',
             allChecked ? 'Unstage all eligible changes' : 'Stage all eligible changes', allBlocked,
             () => allChecked, checked => setStaged(selectable, checked), () => !allChecked && checkedCount > 0)}
-          <h3 id={listId + '-files-title'}>Changes</h3>
-          <span class="git-count">{status.entries.length}</span>
+          <h3 id={listId + '-files-title'}>Changed files</h3>
+          {#if status.entries.length}<span class="section-count git-count">{status.entries.length}</span>{/if}
         </div>
         {#if status.entries.length}
           <ul class="git-files-scroll" role="list">
             {#each entries as entry, index (entry.path)}
               {@const change = fileState(entry)}
               {@const stateId = listId + '-state-' + index}
-              {@const operationLabel = isChecked(entry) ? 'Unstage' : 'Stage'}
+              {@const checked = isChecked(entry)}
+              {@const partiallyStaged = checked && entry.index !== '.' && entry.worktree !== '.'}
+              {@const operationLabel = checked ? 'Unstage' : 'Stage'}
               {@const blocked = entry.conflict ? 'Resolve this file’s Git conflict before staging it.' : entry.blockedReason ?? stagingBlock}
               {@const reviewed = entry.path === (queuedDiff?.path ?? preview?.path)}
               <li class="git-file-row" class:reviewed>
                 {@render stageCheckbox(stateId + '-blocked', operationLabel + ' ' + entry.path, operationLabel + ' file',
                   blocked, () => isChecked(entry), checked => setStaged([entry], checked), () => false)}
-                <button type="button" class="git-file-name" title={entry.path}
+                <button type="button" class="git-file-name" title={partiallyStaged ? entry.path + ' · Partially staged' : entry.path}
                   aria-label={'Review ' + entry.path}
                   aria-describedby={stateId}
                   aria-current={reviewed ? 'true' : undefined}
@@ -405,8 +709,9 @@
                     {:else}?{/if}
                   </span>
                   <span class="git-file-path">{entry.path}</span>
+                  {#if partiallyStaged}<span class="git-partial-state" aria-hidden="true" title="Partially staged"></span>{/if}
                 </button>
-                <span id={stateId} hidden>{change.label}{entry.blockedReason ? ' · ' + entry.blockedReason : ''}</span>
+                <span id={stateId} hidden>{change.label}{partiallyStaged ? ' · Partially staged' : ''}{entry.blockedReason ? ' · ' + entry.blockedReason : ''}</span>
               </li>
             {/each}
           </ul>
@@ -422,10 +727,10 @@
                 <button type="button" aria-pressed={preview.side === 'index'} aria-disabled={!canReview}
                   onclick={() => current && read(current, 'index')}>Staged</button>
                 <button type="button" aria-pressed={preview.side === 'worktree'} aria-disabled={!canReview}
-                  onclick={() => current && read(current, 'worktree')}>Worktree</button>
+                  onclick={() => current && read(current, 'worktree')}>Working tree</button>
               </div>
             {:else}<span class="git-side">{preview.side === 'index' ? 'Staged diff' : 'Working tree diff'}</span>{/if}
-            {#if readingDiff}
+            {#if readingDiff && !refreshing}
               <Button variant="ghost" size="icon-sm" aria-label={cancelling ? 'Cancelling Git operation' : 'Cancel Git operation'} title="Cancel reading diff" onclick={cancel} disabled={cancelling}>
                 <Square aria-hidden="true" />
               </Button>
@@ -450,12 +755,12 @@
         {/if}
       </section>
     </div>
-    {#if status.entries.length}
+    {#if showCommit}
       {@render paneHandle('commitHeight', 'Resize commit panel', listId + '-commit', commitSize)}
       <footer id={listId + '-commit'} class="git-footer" style:height={(bodyHeight ? commitSize.value : commitDefault) + 'px'}>
         {#if confirmation}
           <div class="git-confirmation" bind:offsetHeight={confirmationHeight}>
-            <p role="alert">{confirmation.text}</p>
+            <p role="alert">{stale ? 'Files changed on disk. Go back to review the changes.' : confirmation.text}</p>
             <div class="save-actions">
               <Button size="sm" onclick={() => confirmation && perform(confirmation.action)} disabled={stale || blocked}>{confirmation.action.kind === 'commit' ? 'Commit staged versions' : 'Stage disk version'}</Button>
               <Button size="sm" variant="outline" onclick={() => confirmation = null}>Go back</Button>
@@ -464,13 +769,14 @@
         {/if}
         <form class="git-commit" onsubmit={(event) => { event.preventDefault(); commit(); }}>
           <label class="sr-only" for={listId + '-commit-message'}>Commit message</label>
-          <Textarea id={listId + '-commit-message'} class="git-message" rows={2} placeholder="Commit message" bind:value={message} disabled={(operation !== null && !readingDiff) || !!confirmation} />
+          <Textarea id={listId + '-commit-message'} class="git-message" rows={2} placeholder="Commit message" bind:value={message} disabled={(operation !== null && !readingDiff && !refreshing) || !!confirmation} />
           <div class="git-commit-actions">
             <Button type="submit" disabled={!commitReady || (operation !== null && !readingDiff)} aria-disabled={!canCommit || undefined}>{status.branch ? 'Commit to ' + status.branch : 'Commit'}</Button>
             <span role="status">
-              {#if pending}{pending.staged ? 'Staging files…' : 'Unstaging files…'}
+              {#if staging !== null}{staging ? 'Staging files…' : 'Unstaging files…'}
+              {:else if eligibleToCommit && !hasCommitMessage && operation === null}Enter a commit message
               {:else if staged.length}{staged.length} {staged.length === 1 ? 'file staged' : 'files staged'}
-              {:else}Check a file to stage it{/if}
+              {/if}
             </span>
           </div>
         </form>
@@ -478,15 +784,95 @@
     {/if}
     </div>
   {/if}
-  <Tooltip.Root tether={checkboxTooltip} disableCloseOnTriggerClick>
+  <Tooltip.Root tether={gitTooltip} disableCloseOnTriggerClick>
     {#snippet children({ payload })}
-      <Tooltip.Content class="git-stage-tooltip" side="right" sideOffset={8} collisionPadding={8} hideWhenDetached>
+      <Tooltip.Content class="git-tooltip" side="right" sideOffset={8} collisionPadding={8} hideWhenDetached>
         {payload}
       </Tooltip.Content>
     {/snippet}
   </Tooltip.Root>
   </Tooltip.Provider>
 </section>
+
+<Popover.Root open={creatingBranch && !hidden} onOpenChange={(open) => { if (!open && operation === null) creatingBranch = false; }}>
+  <Popover.Portal>
+    <Popover.Content customAnchor={branchTrigger} align="end" sideOffset={6} collisionPadding={8}
+      class="tree-menu git-branch-popover" role="dialog" aria-labelledby={listId + '-new-branch-title'}
+      onOpenAutoFocus={(event) => { event.preventDefault(); branchInput?.focus(); }}
+      onCloseAutoFocus={async (event) => {
+        event.preventDefault();
+        await tick();
+        if (!hidden) (branchTrigger?.disabled === false ? branchTrigger : document.getElementById(listId + '-title'))?.focus();
+      }}
+      onEscapeKeydown={(event) => { if (operation !== null) event.preventDefault(); }}
+      onInteractOutside={(event) => { if (operation !== null) event.preventDefault(); }}>
+      <form class="git-branch-form" onsubmit={(event) => { event.preventDefault(); if (branchName.trim()) synchronize({ kind: 'switchBranch', branch: branchName.trim(), create: true }); }}>
+        <h3 id={listId + '-new-branch-title'}>New branch</h3>
+        <Input bind:ref={branchInput} bind:value={branchName} aria-label="New branch name" placeholder="Branch name"
+          maxlength={250} readonly={operation !== null && !refreshing} oninput={() => error = ''}
+          aria-invalid={!!error || undefined} aria-describedby={branchFormIssue ? listId + '-branch-issue' : undefined} />
+        {#if branchFormIssue}<p id={listId + '-branch-issue'} role="alert">{branchFormIssue}</p>{/if}
+        <div class="creation-actions">
+          <Button size="sm" type="button" variant="ghost" disabled={operation !== null} onclick={() => creatingBranch = false}>Cancel</Button>
+          <Button size="sm" type="submit" disabled={gitBusy || !!branchBlock || !branchName.trim()}>Create branch</Button>
+        </div>
+      </form>
+    </Popover.Content>
+  </Popover.Portal>
+</Popover.Root>
+
+{#if pushConfirmation}
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open) pushConfirmation = null; }}>
+    <Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false}
+      onInteractOutside={(event) => event.preventDefault()}
+      onOpenAutoFocus={(event) => { event.preventDefault(); document.getElementById(listId + '-cancel-push')?.focus(); }}
+      onCloseAutoFocus={async (event) => {
+        event.preventDefault();
+        await tick();
+        const trigger = document.getElementById(listId + '-push');
+        (trigger?.matches(':enabled') ? trigger : document.getElementById(listId + '-title'))?.focus();
+      }}>
+      <Dialog.Header heading="Push branch" onclose={() => pushConfirmation = null}>
+        <Dialog.Description>
+          Push <code class="break-all text-foreground">{pushConfirmation.branch}</code> to
+          <code class="break-all text-foreground">{pushConfirmation.action.remote}/{pushConfirmation.action.destination}</code>.
+        </Dialog.Description>
+      </Dialog.Header>
+      {#if pushReviewStale}<p class="error" role="alert">Git changed. Close this confirmation and review the destination again.</p>{/if}
+      <div class="creation-actions">
+        <Button id={listId + '-cancel-push'} variant="ghost" onclick={() => pushConfirmation = null}>Cancel</Button>
+        <Button onclick={confirmPush} disabled={pushReviewStale || gitBusy || !!pushBlock}><ArrowUp aria-hidden="true" />Push</Button>
+      </div>
+    </Dialog.Content>
+  </Dialog.Root>
+{/if}
+
+{#if deleteConfirmation}
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open) deleteConfirmation = null; }}>
+    <Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false}
+      onInteractOutside={(event) => event.preventDefault()}
+      onOpenAutoFocus={(event) => { event.preventDefault(); document.getElementById(listId + '-cancel-delete-branch')?.focus(); }}
+      onCloseAutoFocus={async (event) => {
+        event.preventDefault();
+        await tick();
+        (branchTrigger?.disabled === false ? branchTrigger : document.getElementById(listId + '-title'))?.focus();
+      }}>
+      <Dialog.Header heading="Delete local branch?" onclose={() => deleteConfirmation = null}>
+        <Dialog.Description>
+          <code class="break-all text-foreground">{deleteConfirmation.action.branch}</code> is merged into
+          <code class="break-all text-foreground">{deleteConfirmation.base}</code>.
+        </Dialog.Description>
+      </Dialog.Header>
+      {#if deleteReviewStale}<p class="error" role="alert">Git changed. Close this confirmation and review the branch again.</p>{/if}
+      <div class="creation-actions">
+        <Button id={listId + '-cancel-delete-branch'} variant="ghost" onclick={() => deleteConfirmation = null}>Cancel</Button>
+        <Button variant="destructive" onclick={confirmBranchDeletion} disabled={deleteReviewStale || gitBusy}>
+          <Trash2 aria-hidden="true" />Delete branch
+        </Button>
+      </div>
+    </Dialog.Content>
+  </Dialog.Root>
+{/if}
 
 <style>
   .git-changes {
@@ -499,41 +885,45 @@
     padding: 0;
   }
   .git-changes[hidden] { display: none; }
-  .git-header, .git-title, .git-heading-line, .git-tools, .git-branch, .git-pane-heading, .git-diff-name {
+  .git-header, .git-title, .git-heading-line, .git-tools, .git-pane-heading, .git-diff-name {
     display: flex;
     align-items: center;
   }
   .git-header {
     justify-content: space-between;
     gap: 12px;
-    min-height: 51px;
-    padding: 5px 12px 5px 14px;
+    min-height: 44px;
+    padding: 5px 12px;
     border-bottom: 1px solid var(--border);
-    background: var(--workbench-tabs);
   }
-  .git-title { min-width: 0; gap: 9px; }
-  .git-title :global(svg) { flex: none; color: var(--brand-text); }
-  .git-heading { min-width: 0; }
+  .git-title { flex: 1; min-width: 0; gap: 9px; }
+  .git-title :global(svg) { flex: none; }
+  .git-heading { flex: 1; min-width: 0; }
   .git-heading-line { gap: 8px; }
-  .git-title h2 { flex: none; margin: 0; font-size: 13px; line-height: 1.4; }
+  .git-title h2 { flex: none; margin: 0; font-size: 13px; font-weight: 500; line-height: 1.4; }
   .git-title h2:focus { outline: none; }
-  .git-collection, .git-location, .git-branch strong, .git-diff-name h3, .git-file-path {
+  .git-collection, .git-location, .git-feedback, .git-branch-wrap strong, .git-diff-name h3, .git-file-path, .git-menu-name {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .git-collection { padding-inline-start: 8px; border-inline-start: 1px solid var(--border); }
-  .git-location { display: block; font-size: 11px; line-height: 1.4; }
-  .git-collection, .git-location, .git-count, .git-side, .git-commit-actions span {
+  .git-secondary { height: 16px; font-size: 11px; line-height: 16px; }
+  .git-location, .git-feedback { display: block; }
+  .git-collection, .git-location, .git-feedback, .git-side, .git-commit-actions span {
     color: var(--text-secondary);
   }
-  .git-collection, .git-count, .git-side { font-size: 12px; }
-  .git-tools { gap: 2px; flex: 0 0 auto; max-width: 48%; }
-  .git-branch {
+  .git-feedback.git-feedback-error { color: var(--danger); }
+  .git-collection, .git-side { font-size: 12px; }
+  .git-tools { gap: 2px; flex: 0 0 auto; max-width: 68%; }
+  .git-branch-wrap { display: flex; min-width: 0; }
+  .git-branch-wrap :global(.git-branch) {
+    display: flex;
+    align-items: center;
     gap: 5px;
     min-width: 0;
-    margin-inline-end: 5px;
+    max-width: 160px;
     padding: 3px 7px;
     border: 1px solid var(--border);
     border-radius: 5px;
@@ -541,11 +931,34 @@
     color: var(--text-secondary);
     font-size: 11px;
   }
-  .git-branch strong { font-weight: 600; }
-  .git-branch :global(svg), .git-diff-name :global(svg) { flex: none; }
-  .git-banners { padding: 4px 16px; border-bottom: 1px solid var(--border); }
+  .git-branch-wrap strong { font-weight: 600; }
+  .git-branch-wrap :global(svg), .git-diff-name :global(svg) { flex: none; }
+  .git-branch-wrap :global(.git-branch:not(:disabled):hover),
+  .git-tools :global(.git-icon-trigger:not(:disabled):hover) { background: var(--hover); color: var(--text); }
+  .git-branch-wrap :global(.git-branch:focus-visible),
+  .git-tools :global(.git-icon-trigger:focus-visible) { outline: 1px solid var(--text-muted); outline-offset: 1px; }
+  .git-tools :global(.git-icon-trigger) {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 5px;
+  }
+  .git-fetch-split { display: inline-flex; align-items: center; }
+  .git-tools :global(.git-fetch-options) { width: 17px; }
+  .git-branch-row { display: flex; align-items: center; gap: 2px; }
+  .git-branch-row :global(.git-branch-actions) { flex: none; box-sizing: border-box; width: 24px; justify-content: center; }
+  .git-branch-label { display: grid; min-width: 0; }
+  .git-branch-note { color: var(--text-secondary); font-size: 11px; }
+  .git-tools :global(button[aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
+  .git-tracking, .git-tracking span { display: flex; align-items: center; gap: 2px; }
+  .git-tracking { padding-inline: 3px; gap: 5px; color: var(--text-secondary); font-size: 11px; }
+  :global(.tree-menu.git-branch-popover) { width: min(300px, calc(100vw - 24px)); padding: 12px; }
+  .git-branch-form { display: grid; gap: 8px; }
+  .git-branch-form h3 { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
+  .git-branch-form p { margin: 0; color: var(--danger); font-size: 12px; line-height: 1.4; }
+  .git-branch-form .creation-actions { margin: 0; }
   .git-changes p { margin: 4px 0; color: var(--text-secondary); font-size: 11px; line-height: 1.6; }
-  .git-banners p.error { color: var(--danger); }
   .git-body { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
   .git-workbench {
     display: grid;
@@ -598,7 +1011,7 @@
   }
   .git-pane-heading h3 { margin: 0; font-size: 12px; font-weight: 600; }
   .git-files-heading { gap: 7px; padding-inline-start: 12px; }
-  .git-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+  .git-count { margin-inline-start: auto; }
   .git-diff-name { flex: 1; min-width: 0; gap: 7px; }
   .git-diff-name :global(svg) { color: var(--text-muted); }
   .git-side { flex: none; white-space: nowrap; }
@@ -636,12 +1049,13 @@
     background: var(--workbench);
   }
   .git-files :global(.git-stage-check[aria-checked="true"]) {
-    border-color: var(--brand);
-    background: var(--brand);
-    color: var(--on-accent);
+    border-color: var(--success-fill);
+    background: var(--success-fill);
+    color: var(--on-success);
   }
   .git-files :global(.git-stage-check[aria-checked="mixed"]) { color: var(--text); }
-  .git-files :global(.git-stage-check[aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
+  .git-files :global(.git-stage-check[aria-disabled="true"]) { cursor: default; }
+  .git-files :global(.git-stage-check[data-blocked]) { opacity: .5; cursor: not-allowed; }
   .git-files :global(.git-stage-check:focus-visible) {
     box-shadow: none;
     outline: 1px solid var(--text-muted);
@@ -657,7 +1071,8 @@
     text-align: left;
     font-size: 12px;
   }
-  .git-changes :global(.git-stage-tooltip) {
+  .git-changes :global(.git-tooltip) {
+    z-index: 60;
     max-width: min(260px, calc(100vw - 40px));
     padding: 6px 8px;
     border: 1px solid var(--border);
@@ -669,6 +1084,17 @@
     line-height: 1.4;
   }
   .git-file-name:disabled { color: var(--text-muted); }
+  .git-partial-state {
+    flex: none;
+    width: 12px;
+    height: 12px;
+    margin-inline-start: auto;
+    margin-inline-end: 6px;
+    border: 1px solid currentColor;
+    border-radius: 50%;
+    background: linear-gradient(to right, currentColor 50%, transparent 50%);
+    color: var(--text-secondary);
+  }
   .git-file-name:focus-visible, .git-diff-source button:focus-visible {
     outline: 1px solid var(--text-muted);
     outline-offset: -1px;
@@ -715,6 +1141,6 @@
     color: inherit;
     font-size: 12px;
   }
-  .git-commit-actions { display: grid; align-self: end; justify-items: end; gap: 4px; flex: 0 0 auto; }
-  .git-commit-actions span { font-size: 11px; }
+  .git-commit-actions { display: grid; align-self: end; justify-items: end; gap: 4px; flex: 0 0 auto; min-width: 132px; }
+  .git-commit-actions span { min-height: 16px; font-size: 11px; }
 </style>

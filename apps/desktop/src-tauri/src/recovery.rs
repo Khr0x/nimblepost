@@ -142,7 +142,7 @@ impl RecoveryStore {
         let mut bytes = Vec::new();
         fs::File::open(path)
             .and_then(|file| file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.kind().to_string())?;
         if bytes.len() > MAX_BYTES {
             return Err("Recovery data exceeds 16 MiB".into());
         }
@@ -172,26 +172,26 @@ impl RecoveryStore {
             self.check_revision()?;
             if self.original.as_ref() != Some(&bytes) {
                 let parent = path.parent().ok_or("Invalid recovery storage location")?;
-                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                let mut temporary =
-                    tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+                fs::create_dir_all(parent).map_err(|error| error.kind().to_string())?;
+                let mut temporary = tempfile::NamedTempFile::new_in(parent)
+                    .map_err(|error| error.kind().to_string())?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     temporary
                         .as_file()
                         .set_permissions(fs::Permissions::from_mode(0o600))
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| error.kind().to_string())?;
                 }
                 temporary
                     .write_all(&bytes)
                     .and_then(|_| temporary.as_file().sync_all())
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.kind().to_string())?;
                 self.check_revision()?;
                 // ponytail: serialized app writes and byte checks, like workspaces; OS locking if multiple app instances must cooperate.
                 temporary
                     .persist(path)
-                    .map_err(|error| error.error.to_string())?;
+                    .map_err(|error| error.error.kind().to_string())?;
                 self.original = Some(bytes);
             }
         }
