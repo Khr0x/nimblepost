@@ -125,10 +125,10 @@
         <label>Collection JSON<input type="file" accept=".json,application/json" bind:this={collectionInput} bind:files={collection} disabled={reading} required /></label>
         <label>Environment JSON (optional)<input type="file" accept=".json,application/json" bind:files={environment} disabled={reading} /></label>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
-        <footer>
+        <div class="import-actions">
           <Button variant="outline" size="sm" onclick={close}>Cancel</Button>
           <Button type="submit" size="sm" disabled={reading || !collection?.length}>{reading ? 'Preparing…' : 'Review import'}</Button>
-        </footer>
+        </div>
       </form>
     {:else}
       <form class="import-form" onsubmit={publish}>
@@ -193,11 +193,11 @@
           <label class="confirm"><Checkbox bind:checked={reviewed} aria-label="I reviewed the source files for sensitive data" disabled={publishing} /><span>I reviewed the source files for sensitive data.</span></label>
         </div>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
-        <footer>
+        <div class="import-actions">
           <Button variant="outline" size="sm" onclick={back} disabled={publishing}>Back</Button>
           <Button variant="outline" size="sm" onclick={close} disabled={stopping}>{stopping ? 'Cancelling…' : 'Cancel'}</Button>
           <Button type="submit" size="sm" disabled={!ready || publishing}>{publishing ? 'Importing…' : 'Choose location and import'}</Button>
-        </footer>
+        </div>
       </form>
     {/if}
   </Dialog.Content>
@@ -219,7 +219,7 @@
   label { display: grid; gap: 6px; color: var(--text-secondary); }
   input[type=file] { min-width: 0; color: var(--text); padding: 6px; border: 1px solid var(--border); border-radius: 4px; }
   input[type=file]::file-selector-button { margin-inline-end: 8px; color: var(--text); background: var(--hover); border: 0; border-radius: 4px; padding: 4px 8px; }
-  .preview-heading, footer { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+  .preview-heading, .import-actions { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
   .preview-heading h3 { font-size: 13px; margin: 0; outline: none; }
   .preview-heading span, code, small, .detail-list span { color: var(--text-secondary); }
   .preview-list, .detail-list { border: 1px solid var(--border); border-radius: 5px; }
@@ -233,5 +233,5 @@
   details summary { cursor: pointer; }
   .detail-list { margin: 6px 0 0; padding: 6px 10px 6px 24px; overflow-wrap: anywhere; }
   .confirm { display: flex; align-items: flex-start; gap: 8px; color: var(--text); }
-  footer { flex-shrink: 0; justify-content: flex-end; flex-wrap: wrap; }
+  .import-actions { flex-shrink: 0; justify-content: flex-end; flex-wrap: wrap; }
 </style>
