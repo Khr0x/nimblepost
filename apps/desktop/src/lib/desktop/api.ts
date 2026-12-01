@@ -28,7 +28,7 @@ export interface CurlImport {
 }
 export interface CollectionImportPreview {
   name: string; folder: string; environment: string | null; requestCount: number; folderCount: number;
-  items: { id: number; name: string; path: string; kind: 'folder' | 'request'; method: string | null; blocked: string | null }[];
+  items: { id: number; name: string; path: string; kind: 'folder' | 'request'; method: string | null; blocked: string | null; secretNames?: string[] }[];
   variables: { location: string; name: string; secret: boolean; disabled: boolean }[];
   diagnostics: { location: string; severity: 'warning' | 'blocked'; message: string }[];
 }

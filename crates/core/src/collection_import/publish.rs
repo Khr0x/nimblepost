@@ -9,7 +9,7 @@ use crate::{
     storage::{WRITER, validate_new_name},
 };
 
-use super::{CollectionImportPlan, ImportError, ImportResult, check_cancel};
+use super::{CollectionImportPlan, ImportError, ImportResult, check_cancel, openapi};
 
 impl CollectionImportPlan {
     pub fn publish(
@@ -45,6 +45,8 @@ impl CollectionImportPlan {
         {
             return Err(invalid_selection());
         }
+        let environment =
+            openapi::prepare_environment(chosen.iter().map(|id| &self.preview.items[*id]), 0)?;
         validate_new_name(parent, &self.preview.name, folder).map_err(|_| ImportError::new("invalid-path", "Destination", "Use a folder name with 1–64 ASCII letters, digits, hyphens or underscores, excluding reserved names."))?;
         let _writer = WRITER.lock().unwrap();
         let parent = fs::canonicalize(parent).map_err(destination_io)?;
@@ -73,7 +75,7 @@ impl CollectionImportPlan {
             .map_err(destination_io)?;
         let collection = stage.path().join("collection");
         fs::create_dir(&collection).map_err(destination_io)?;
-        for file in &self.files {
+        for file in self.files.iter().chain(environment.iter()) {
             check_cancel(cancel)?;
             if file.request_id.is_some_and(|id| !chosen.contains(&id)) {
                 continue;

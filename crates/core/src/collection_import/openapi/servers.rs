@@ -5,6 +5,8 @@ use serde_json::Value;
 use super::super::{ImportError, credential_key};
 use super::refs::{Converted, Issue};
 
+const MAX_URL_BYTES: usize = 2048;
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Server {
@@ -51,7 +53,7 @@ pub(super) fn fallback() -> Vec<Server> {
 fn parse(doc: &Value) -> Converted<Server> {
     let mut source = doc["url"]
         .as_str()
-        .filter(|value| !value.is_empty() && value.len() <= 2048)
+        .filter(|value| !value.is_empty() && value.len() <= MAX_URL_BYTES)
         .ok_or("The server URL is missing or too long.")?;
     let mut url = String::new();
     while let Some((before, rest)) = source.split_once('{') {
@@ -74,12 +76,15 @@ fn parse(doc: &Value) -> Converted<Server> {
         {
             return Err("A server variable default is not in its allowed values.".into());
         }
+        if url.len() + before.len() + default.len() > MAX_URL_BYTES {
+            return Err(invalid());
+        }
         url.push_str(before);
         url.push_str(default);
         source = tail;
     }
     url.push_str(source);
-    if url.len() > 2048
+    if url.len() > MAX_URL_BYTES
         || url.starts_with("//")
         || url.contains(['{', '}', '?', '#', '\\', '@'])
         || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())

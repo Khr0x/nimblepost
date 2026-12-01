@@ -40,6 +40,14 @@
   let operation = 0;
   let closed = false;
   const eligible = $derived(preview?.items.filter(item => item.kind === 'request' && !item.blocked) ?? []);
+  const variables = $derived.by(() => {
+    if (!preview) return [];
+    if (format === 'Postman') return preview.variables;
+    return preview.items.flatMap(item => item.secretNames && selected.has(item.id)
+      ? item.secretNames.map(name => ({ name, location: 'Environment', secret: true, disabled: false }))
+      : []);
+  });
+  const previewEnvironment = $derived(format === 'OpenAPI' && !variables.length ? null : preview?.environment);
   const ready = $derived(!!preview && /^[a-zA-Z0-9_-]{1,64}$/.test(folder.trim())
     && (preview.requestCount === 0 || selected.size > 0) && reviewed && (!preview.diagnostics.length || acceptOmissions));
 
@@ -223,11 +231,11 @@
               </nav>
             {/if}
           {/if}
-          {#if preview.environment || preview.variables.length}
+          {#if previewEnvironment || variables.length}
             <details>
-              <summary>{preview.environment ? `Environment · ${preview.environment}` : 'Variables'} ({preview.variables.length})</summary>
+              <summary>{previewEnvironment ? `Environment · ${previewEnvironment}` : 'Variables'} ({variables.length})</summary>
               <ul class="detail-list">
-                {#each preview.variables as variable}
+                {#each variables as variable}
                   <li><code>{variable.name}</code> <span>{variable.location}{variable.secret ? ' · Secret' : ''}{variable.disabled ? ' · Disabled' : ''}</span></li>
                 {/each}
               </ul>

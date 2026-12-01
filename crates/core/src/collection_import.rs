@@ -20,6 +20,7 @@ const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ITEMS: usize = 10_000;
 const GENERATED_SECRET_PREFIX: &str = "__np_import_";
+const IMPORTED_SECRETS: &str = "Imported secrets";
 const SCHEMA: &str = "schema.getpostman.com/json/collection/v2.1.0/collection.json";
 type ImportResult<T> = Result<T, ImportError>;
 
@@ -58,6 +59,8 @@ struct ItemPreview {
     kind: &'static str,
     method: Option<String>,
     blocked: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    secret_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -80,6 +83,29 @@ pub struct CollectionImportPreview {
     items: Vec<ItemPreview>,
     variables: Vec<VariablePreview>,
     diagnostics: Vec<Diagnostic>,
+}
+
+impl CollectionImportPreview {
+    fn new(name: &str, fallback: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            folder: slug(name, fallback),
+            environment: None,
+            request_count: 0,
+            folder_count: 0,
+            items: vec![],
+            variables: vec![],
+            diagnostics: vec![],
+        }
+    }
+
+    fn notice(&mut self, location: &str, message: &'static str) {
+        self.diagnostics.push(Diagnostic {
+            location: location.into(),
+            severity: "warning",
+            message,
+        });
+    }
 }
 
 pub struct CollectionImportPlan {
@@ -141,12 +167,13 @@ pub fn preview_postman_import(
             "The collection must contain an item list.",
         )
     })?;
-    let mut scan = Converter::new(
-        name,
-        "postman-collection",
-        "environments/postman.yml",
+    let mut scan = Converter {
+        preview: CollectionImportPreview::new(name, "postman-collection"),
+        candidates: vec![],
+        secrets: BTreeSet::new(),
+        referenced_secrets: BTreeSet::new(),
         cancel,
-    );
+    };
     if ["description", "version"]
         .iter()
         .any(|k| nonempty(&info[*k]))
@@ -205,42 +232,12 @@ struct Converter<'a> {
     candidates: Vec<Candidate>,
     secrets: BTreeSet<String>,
     referenced_secrets: BTreeSet<String>,
-    secret_environment_path: &'static str,
     cancel: &'a CancellationToken,
 }
 
-impl<'a> Converter<'a> {
-    fn new(
-        name: &str,
-        fallback: &str,
-        secret_environment_path: &'static str,
-        cancel: &'a CancellationToken,
-    ) -> Self {
-        Self {
-            preview: CollectionImportPreview {
-                name: name.to_owned(),
-                folder: slug(name, fallback),
-                environment: None,
-                request_count: 0,
-                folder_count: 0,
-                items: vec![],
-                variables: vec![],
-                diagnostics: vec![],
-            },
-            candidates: vec![],
-            secrets: BTreeSet::new(),
-            referenced_secrets: BTreeSet::new(),
-            secret_environment_path,
-            cancel,
-        }
-    }
-
+impl Converter<'_> {
     fn notice(&mut self, location: &str, message: &'static str) {
-        self.preview.diagnostics.push(Diagnostic {
-            location: location.into(),
-            severity: "warning",
-            message,
-        });
+        self.preview.notice(location, message);
     }
 
     fn variables(&mut self, input: &Value, location: &str) -> (Vec<Value>, Option<&'static str>) {
@@ -352,6 +349,7 @@ impl<'a> Converter<'a> {
                     kind: "folder",
                     method: None,
                     blocked: None,
+                    secret_names: vec![],
                 });
                 self.candidates.push(Candidate {
                     path: format!("{path}/folder.yml"), location: location.clone(), kind: DocumentKind::Folder,
@@ -380,6 +378,7 @@ impl<'a> Converter<'a> {
                     kind: "request",
                     method: None,
                     blocked: None,
+                    secret_names: vec![],
                 };
                 match value {
                     Ok(value) => {
@@ -455,12 +454,12 @@ impl<'a> Converter<'a> {
                 "Secret declarations are stored in the environment without values.",
             );
             if self.preview.environment.is_none() {
-                self.preview.environment = Some("Imported secrets".into());
+                self.preview.environment = Some(IMPORTED_SECRETS.into());
                 self.candidates.push(Candidate {
-                    path: self.secret_environment_path.into(),
+                    path: "environments/postman.yml".into(),
                     location: "Environment".into(),
                     kind: DocumentKind::Environment,
-                    value: json!({"name":"Imported secrets", "variables":[]}),
+                    value: json!({"name":IMPORTED_SECRETS, "variables":[]}),
                     request_id: None,
                 });
             }
@@ -488,42 +487,59 @@ impl<'a> Converter<'a> {
         let mut bytes = 0;
         for candidate in self.candidates {
             check_cancel(self.cancel)?;
-            let mut source = String::new();
-            render_yaml(&candidate.value, 0, &mut source);
-            bytes += source.len();
-            if source.len() > MAX_FILE_BYTES || bytes > MAX_OUTPUT_BYTES {
-                return Err(ImportError::new(
-                    "limit",
-                    "Preview",
-                    "The generated collection exceeds the per-file or 32 MiB total output limit.",
-                ));
-            }
-            let invalid = |_| {
-                ImportError::new(
-                    "unsupported-feature",
-                    "Preview",
-                    "An item cannot be stored as an OpenCollection document.",
-                )
-            };
-            let document =
-                Document::from_yaml(PathBuf::from(&candidate.path), source).map_err(invalid)?;
-            document.validate(candidate.kind).map_err(invalid)?;
-            if document.value() != &candidate.value {
-                return Err(ImportError::new(
-                    "unsupported-feature",
-                    "Preview",
-                    "An item cannot be stored without changing its values.",
-                ));
-            }
-            files.push(PlanFile {
-                path: candidate.path,
-                source: document.original().to_owned(),
-                request_id: candidate.request_id,
-            });
+            files.push(PlanFile::prepare(
+                candidate.path,
+                candidate.kind,
+                &candidate.value,
+                candidate.request_id,
+                &mut bytes,
+            )?);
         }
         Ok(CollectionImportPlan {
             preview: self.preview,
             files,
+        })
+    }
+}
+
+impl PlanFile {
+    fn prepare(
+        path: String,
+        kind: DocumentKind,
+        value: &Value,
+        request_id: Option<usize>,
+        bytes: &mut usize,
+    ) -> ImportResult<Self> {
+        let mut source = String::new();
+        render_yaml(value, 0, &mut source);
+        *bytes += source.len();
+        if source.len() > MAX_FILE_BYTES || *bytes > MAX_OUTPUT_BYTES {
+            return Err(ImportError::new(
+                "limit",
+                "Preview",
+                "The generated collection exceeds the per-file or 32 MiB total output limit.",
+            ));
+        }
+        let invalid = |_| {
+            ImportError::new(
+                "unsupported-feature",
+                "Preview",
+                "An item cannot be stored as an OpenCollection document.",
+            )
+        };
+        let document = Document::from_yaml(PathBuf::from(&path), source).map_err(invalid)?;
+        document.validate(kind).map_err(invalid)?;
+        if document.value() != value {
+            return Err(ImportError::new(
+                "unsupported-feature",
+                "Preview",
+                "An item cannot be stored without changing its values.",
+            ));
+        }
+        Ok(Self {
+            path,
+            source: document.original().to_owned(),
+            request_id,
         })
     }
 }

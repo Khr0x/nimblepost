@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::super::{GENERATED_SECRET_PREFIX, check_cancel, credential_key};
 use super::{
     OpenApiSource, Operation,
+    privacy::{self, secret_schema},
     refs::{Converted, Documents, Node},
 };
 use crate::CancellationToken;
@@ -348,7 +349,7 @@ impl Parts {
             let Some(data) = example(documents, &node, &schema, cancel)? else {
                 continue;
             };
-            privacy(documents, &schema, &data, cancel, 0)?;
+            privacy::check(documents, &schema, &data, cancel)?;
             let data = if kind == "json" {
                 data.to_string()
             } else {
@@ -423,48 +424,6 @@ fn example(
         return Ok(values.first().cloned());
     }
     Ok(None)
-}
-
-fn privacy(
-    documents: &mut Documents,
-    schema: &Node,
-    data: &Value,
-    cancel: &CancellationToken,
-    depth: usize,
-) -> Converted<()> {
-    check_cancel(cancel)?;
-    if depth >= 64 {
-        return Err("A request body example is too deeply nested.".into());
-    }
-    if secret_schema(&schema.value) {
-        return Err("The request body example contains a declared secret.".into());
-    }
-    for key in ["allOf", "anyOf", "oneOf"] {
-        for branch in schema.value[key].as_array().into_iter().flatten() {
-            let node = documents.resolve(&schema.file, branch, cancel)?;
-            privacy(documents, &node, data, cancel, depth + 1)?;
-        }
-    }
-    if let Some(fields) = data.as_object() {
-        for (key, data) in fields {
-            if credential_key(key) {
-                return Err("The request body example contains credential fields.".into());
-            }
-            let node = documents.resolve(&schema.file, &schema.value["properties"][key], cancel)?;
-            privacy(documents, &node, data, cancel, depth + 1)?;
-        }
-    }
-    if let Some(items) = data.as_array() {
-        let node = documents.resolve(&schema.file, &schema.value["items"], cancel)?;
-        for data in items {
-            privacy(documents, &node, data, cancel, depth + 1)?;
-        }
-    }
-    Ok(())
-}
-
-fn secret_schema(schema: &Value) -> bool {
-    schema["format"] == "password" || schema["writeOnly"] == true || schema["x-secret"] == true
 }
 
 fn media_kind(media: &str) -> Option<&'static str> {

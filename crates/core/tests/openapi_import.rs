@@ -219,6 +219,142 @@ fn server_id(source: &OpenApiSource) -> usize {
 }
 
 #[test]
+fn openapi_checks_body_schema_rules_before_saving_examples() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let mut paths = serde_json::Map::new();
+    for (path, schema, example) in [
+        (
+            "/tuple",
+            json!({"type":"array","prefixItems":[{"$ref":"#/components/schemas/Secret"}]}),
+            json!(["synthetic-tuple-value"]),
+        ),
+        (
+            "/additional",
+            json!({
+                "type":"object",
+                "additionalProperties":{"allOf":[{"x-secret":true}]}
+            }),
+            json!({"label":"synthetic-additional-value"}),
+        ),
+        (
+            "/pattern",
+            json!({"type":"object","patternProperties":{".*":{"format":"password"}}}),
+            json!({"label":"synthetic-pattern-value"}),
+        ),
+        (
+            "/safe",
+            json!({"type":"array","prefixItems":[{"type":"string"}],"items":{"type":"integer"}}),
+            json!(["public-label", 42]),
+        ),
+    ] {
+        paths.insert(
+            path.to_owned(),
+            json!({
+                "post": {
+                    "requestBody":{"content":{"application/json":{"schema":schema,"example":example}}},
+                    "responses":{"200":{"description":"OK"}}
+                }
+            }),
+        );
+    }
+    let source = json!({
+        "openapi":"3.1.1","info":{"title":"Body schema fixtures","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":paths,
+        "components":{"schemas":{"Secret":{"type":"string","format":"password"}}}
+    });
+    let source = OpenApiSource::open(
+        &file(dir.path(), "body-schemas.json", &source.to_string()),
+        &cancel,
+    )
+    .unwrap();
+    let plan = source.preview(0, None, &cancel).unwrap();
+    let preview = serde_json::to_value(plan.preview()).unwrap();
+    let items = preview["items"].as_array().unwrap();
+    for (name, reason) in [
+        ("POST /tuple", "contains a declared secret"),
+        ("POST /additional", "contains a declared secret"),
+        ("POST /pattern", "cannot be checked for credentials"),
+    ] {
+        let item = items.iter().find(|item| item["name"] == name).unwrap();
+        assert!(item["blocked"].as_str().unwrap().contains(reason));
+    }
+    assert!(!preview.to_string().contains("synthetic-"));
+    let selection = ids(&plan);
+    assert_eq!(selection.len(), 1);
+    let root = plan
+        .publish(dir.path(), "eligible-only", &selection, true, true, &cancel)
+        .unwrap();
+    let request =
+        fs::read_to_string(root.join(items[selection[0]]["path"].as_str().unwrap())).unwrap();
+    assert!(request.contains("public-label"));
+    assert!(!request.contains("synthetic-"));
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn openapi_publishes_only_secrets_required_by_selected_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let source_file = file(dir.path(), "catalog.yaml", YAML);
+    file(dir.path(), "support/shared.yaml", SHARED);
+    let source = OpenApiSource::open(&source_file, &cancel).unwrap();
+    let plan = source
+        .preview(
+            server(&source, "https://staging.example.test/v1"),
+            None,
+            &cancel,
+        )
+        .unwrap();
+    let preview = serde_json::to_value(plan.preview()).unwrap();
+    let items = preview["items"].as_array().unwrap();
+    let find = |name: &str| items.iter().find(|item| item["name"] == name).unwrap();
+    let id = |item: &Value| item["id"].as_u64().unwrap() as usize;
+    let bearer = find("Find item");
+    let keyed = find("XML patch");
+    let public = find("Publish payload");
+    let bearer_name = bearer["secretNames"][0].as_str().unwrap();
+    let keyed_name = keyed["secretNames"][0].as_str().unwrap();
+    assert_ne!(bearer_name, keyed_name);
+    assert!(public.get("secretNames").is_none());
+    let selected = plan
+        .publish(
+            dir.path(),
+            "one-secret",
+            &[id(bearer), id(public)],
+            true,
+            true,
+            &cancel,
+        )
+        .unwrap();
+    let environment = load_environment(&selected, "Imported secrets")
+        .await
+        .unwrap();
+    assert_eq!(
+        environment.value()["variables"],
+        json!([{"name":bearer_name,"secret":true,"type":"string"}])
+    );
+    let public_only = plan
+        .publish(
+            dir.path(),
+            "public-only",
+            &[id(public)],
+            true,
+            true,
+            &cancel,
+        )
+        .unwrap();
+    assert!(
+        collection_index(&public_only)
+            .await
+            .unwrap()
+            .environments
+            .is_empty()
+    );
+    assert!(!public_only.join("environments").exists());
+}
+
+#[test]
 fn openapi_blocks_unrepresentable_operations_and_unsafe_references() {
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();

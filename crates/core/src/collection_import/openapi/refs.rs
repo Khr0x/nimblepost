@@ -161,7 +161,7 @@ fn limit(message: &'static str) -> ImportError {
     ImportError::new("limit", "OpenAPI", message)
 }
 
-fn reference(value: &Value) -> Converted<Option<&str>> {
+pub(super) fn reference(value: &Value) -> Converted<Option<&str>> {
     if ["$id", "$dynamicRef", "$recursiveRef"]
         .iter()
         .any(|key| value.get(*key).is_some())

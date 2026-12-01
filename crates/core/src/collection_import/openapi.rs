@@ -1,4 +1,5 @@
 mod operation;
+mod privacy;
 mod refs;
 mod servers;
 
@@ -12,8 +13,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Candidate, CollectionImportPlan, Converter, Diagnostic, ImportError, ImportResult, ItemPreview,
-    check_cancel, check_count, display_name, slug,
+    CollectionImportPlan, CollectionImportPreview, Diagnostic, IMPORTED_SECRETS, ImportError,
+    ImportResult, ItemPreview, PlanFile, check_cancel, check_count, display_name, secret_variable,
+    slug,
 };
 use crate::{CancellationToken, DocumentKind, collection::nonempty};
 use refs::{Documents, Issue, Node};
@@ -44,7 +46,7 @@ struct Operation {
     route: String,
     method: String,
     name: String,
-    servers: Vec<Server>,
+    servers: Arc<[Server]>,
     node: Option<Node>,
     inherited_parameters: Arc<Value>,
     issue: Option<&'static str>,
@@ -81,8 +83,11 @@ impl OpenApiSource {
             )
         })?;
         let (root_servers, root_issue) = match servers::servers(root.get("servers")) {
-            Ok(servers) => (servers.unwrap_or_else(servers::fallback), None),
-            Err(Issue::Blocked(message)) => (vec![], Some(message)),
+            Ok(servers) => (
+                Arc::<[Server]>::from(servers.unwrap_or_else(servers::fallback)),
+                None,
+            ),
+            Err(Issue::Blocked(message)) => (Arc::from([]), Some(message)),
             Err(Issue::Fatal(error)) => return Err(error),
         };
         let mut operations = Vec::new();
@@ -112,6 +117,7 @@ impl OpenApiSource {
             let (path_servers, path_issue) =
                 scope_servers(&path_item.value, &root_servers, root_issue)?;
             let parameters = Arc::new(path_item.value["parameters"].clone());
+            let mut path_servers_listed = Arc::ptr_eq(&path_servers, &root_servers);
             for method in METHODS
                 .iter()
                 .filter(|method| path_item.value.get(**method).is_some())
@@ -119,7 +125,14 @@ impl OpenApiSource {
                 let raw = &path_item.value[*method];
                 let method = method.to_ascii_uppercase();
                 let (effective, issue) = scope_servers(raw, &path_servers, path_issue)?;
-                all_servers.extend(effective.iter().cloned());
+                if Arc::ptr_eq(&effective, &path_servers) {
+                    if !path_servers_listed {
+                        all_servers.extend(effective.iter().cloned());
+                        path_servers_listed = true;
+                    }
+                } else {
+                    all_servers.extend(effective.iter().cloned());
+                }
                 if all_servers.len() > 128 {
                     return Err(ImportError::new(
                         "limit",
@@ -202,18 +215,21 @@ impl OpenApiSource {
             Issue::Blocked(message) => ImportError::new("invalid-server", "Server", message),
             Issue::Fatal(error) => error,
         })?;
-        let mut plan = Converter::new(
-            &self.catalog.name,
-            "openapi-collection",
-            "environments/openapi.yml",
-            cancel,
-        );
-        plan.candidates.push(Candidate {
-            path:"opencollection.yml".into(),location:"Collection".into(),kind:DocumentKind::Collection,
-            value:json!({"opencollection":"1.0.0","bundled":false,"info":{"name":&self.catalog.name}}),request_id:None,
-        });
+        let mut preview = CollectionImportPreview::new(&self.catalog.name, "openapi-collection");
+        let mut bytes = 0;
+        let mut files = vec![PlanFile::prepare(
+            "opencollection.yml".into(),
+            DocumentKind::Collection,
+            &json!({
+                "opencollection": "1.0.0",
+                "bundled": false,
+                "info": { "name": &self.catalog.name },
+            }),
+            None,
+            &mut bytes,
+        )?];
         if self.omits_metadata {
-            plan.notice(
+            preview.notice(
                 "Collection",
                 "Documentation, responses, callbacks and webhooks are omitted.",
             );
@@ -230,6 +246,7 @@ impl OpenApiSource {
                 kind: "request",
                 method: (!operation.method.is_empty()).then(|| operation.method.clone()),
                 blocked: None,
+                secret_names: vec![],
             };
             let converted = if let Some(issue) = operation.issue {
                 Err(issue.into())
@@ -241,20 +258,20 @@ impl OpenApiSource {
             match converted {
                 Ok(request) => {
                     for warning in request.warnings {
-                        plan.notice(&location, warning);
+                        preview.notice(&location, warning);
                     }
-                    plan.referenced_secrets.extend(request.secrets);
-                    plan.candidates.push(Candidate {
+                    item.secret_names = request.secrets;
+                    files.push(PlanFile::prepare(
                         path,
-                        location,
-                        kind: DocumentKind::HttpRequest,
-                        value: request.document,
-                        request_id: Some(id),
-                    });
+                        DocumentKind::HttpRequest,
+                        &request.document,
+                        Some(id),
+                        &mut bytes,
+                    )?);
                 }
                 Err(Issue::Blocked(message)) => {
                     item.blocked = Some(message);
-                    plan.preview.diagnostics.push(Diagnostic {
+                    preview.diagnostics.push(Diagnostic {
                         location,
                         severity: "blocked",
                         message,
@@ -262,22 +279,48 @@ impl OpenApiSource {
                 }
                 Err(Issue::Fatal(error)) => return Err(error),
             }
-            plan.preview.items.push(item);
-            plan.preview.request_count += 1;
+            preview.items.push(item);
+            preview.request_count += 1;
         }
-        plan.finish()
+        // Budget the full environment at preview time. Publish writes only the selected subset.
+        if prepare_environment(&preview.items, bytes)?.is_some() {
+            preview.environment = Some(IMPORTED_SECRETS.into());
+        }
+        Ok(CollectionImportPlan { preview, files })
     }
+}
+
+pub(super) fn prepare_environment<'a>(
+    items: impl IntoIterator<Item = &'a ItemPreview>,
+    mut bytes: usize,
+) -> ImportResult<Option<PlanFile>> {
+    let variables: Vec<_> = items
+        .into_iter()
+        .flat_map(|item| &item.secret_names)
+        .map(|name| secret_variable(name))
+        .collect();
+    if variables.is_empty() {
+        return Ok(None);
+    }
+    PlanFile::prepare(
+        "environments/openapi.yml".into(),
+        DocumentKind::Environment,
+        &json!({ "name": IMPORTED_SECRETS, "variables": variables }),
+        None,
+        &mut bytes,
+    )
+    .map(Some)
 }
 
 fn scope_servers(
     value: &Value,
-    inherited: &[Server],
+    inherited: &Arc<[Server]>,
     issue: Option<&'static str>,
-) -> ImportResult<(Vec<Server>, Option<&'static str>)> {
+) -> ImportResult<(Arc<[Server]>, Option<&'static str>)> {
     match servers::servers(value.get("servers")) {
-        Ok(Some(servers)) => Ok((servers, None)),
-        Ok(None) => Ok((inherited.to_vec(), issue)),
-        Err(Issue::Blocked(message)) => Ok((vec![], Some(message))),
+        Ok(Some(servers)) => Ok((Arc::from(servers), None)),
+        Ok(None) => Ok((Arc::clone(inherited), issue)),
+        Err(Issue::Blocked(message)) => Ok((Arc::from([]), Some(message))),
         Err(Issue::Fatal(error)) => Err(error),
     }
 }
@@ -287,9 +330,32 @@ fn blocked_path(index: usize, issue: &'static str) -> Operation {
         route: String::new(),
         method: String::new(),
         name: format!("Path {}", index + 1),
-        servers: vec![],
+        servers: Arc::from([]),
         node: None,
         inherited_parameters: Arc::new(Value::Null),
         issue: Some(issue),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_server_scopes_share_the_same_list() {
+        let root = Arc::from(servers::fallback());
+        let (inherited_path, _) = scope_servers(&json!({}), &root, None).unwrap();
+        let (inherited_operation, _) = scope_servers(&json!({}), &inherited_path, None).unwrap();
+        assert!(Arc::ptr_eq(&root, &inherited_operation));
+
+        let (overridden_path, _) = scope_servers(
+            &json!({"servers":[{"url":"https://example.test/v1"}]}),
+            &root,
+            None,
+        )
+        .unwrap();
+        let (inherited_override, _) = scope_servers(&json!({}), &overridden_path, None).unwrap();
+        assert!(Arc::ptr_eq(&overridden_path, &inherited_override));
+        assert!(!Arc::ptr_eq(&root, &inherited_override));
     }
 }
