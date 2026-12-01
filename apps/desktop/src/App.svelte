@@ -9,6 +9,7 @@
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
   import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
   import { fileTree, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
+  import PostmanImport from '$lib/features/collections/PostmanImport.svelte';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
   import { recordStage } from '$lib/desktop/native-profile';
   import { draftFrom, editDraft, type Draft, type Config } from '$lib/features/requests/draft';
@@ -32,7 +33,7 @@
   import * as Select from '$lib/components/ui/select';
   import * as ContextMenu from '$lib/components/ui/context-menu';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-  import { Check, ChevronDown, ClipboardPaste, Copy, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Sun, Trash2, X } from '@lucide/svelte';
+  import { Check, ChevronDown, ClipboardPaste, Copy, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Sun, Trash2, X } from '@lucide/svelte';
 
   let { initialAppearance, systemTheme }: { initialAppearance: Appearance; systemTheme: MediaQueryList } = $props();
   let appearance = $state(untrack(() => initialAppearance));
@@ -194,16 +195,19 @@
       if (import.meta.env.VITE_NATIVE_VALIDATION === '1') recordStage('summaries-load', started, completed);
     }
   }
-  const treeCache = new Map<string, { requests: string[]; folders: string[]; nodes: TreeNode[] }>();
+  const treeCache = new Map<string, { requests: string[]; folders: string[]; folderNames: Record<string, string>; nodes: TreeNode[] }>();
   const samePaths = (next: string[], previous: string[]) => next.length === previous.length && next.every((path, index) => path === previous[index]);
   let treeView = $state<CollectionTree | null>(null);
   const collectionTrees = $derived((workspace?.collections ?? []).map(owner => ({ owner, nodes: collectionTree(owner) })));
   function collectionTree(owner: Collection) {
     const cached = treeCache.get(owner.root);
-    if (cached && samePaths(owner.requests, cached.requests) && samePaths(owner.folders, cached.folders)) return cached.nodes;
+    const folderNames = owner.folderNames ?? {};
+    const labels = Object.entries(folderNames);
+    if (cached && samePaths(owner.requests, cached.requests) && samePaths(owner.folders, cached.folders)
+      && labels.length === Object.keys(cached.folderNames).length && labels.every(([path, name]) => cached.folderNames[path] === name)) return cached.nodes;
     const started = import.meta.env.VITE_NATIVE_VALIDATION === '1' ? performance.now() : 0;
-    const nodes = fileTree(owner.requests, owner.folders);
-    treeCache.set(owner.root, { requests: [...owner.requests], folders: [...owner.folders], nodes });
+    const nodes = fileTree(owner.requests, owner.folders, folderNames);
+    treeCache.set(owner.root, { requests: [...owner.requests], folders: [...owner.folders], folderNames: { ...folderNames }, nodes });
     if (import.meta.env.VITE_NATIVE_VALIDATION === '1') recordStage('tree-build', started, owner.requests.length + owner.folders.length);
     return nodes;
   }
@@ -1242,14 +1246,32 @@
       if (!await restoreTreeFocus(menuInvoker)) document.querySelector<HTMLElement>('[aria-label="New collection"]')?.focus();
     }
   }
-  async function useCollection(result: Collection, example = false, path?: string) {
+  async function useCollection(result: Collection, example = false, path?: string, preferredEnvironment?: string) {
     activeToolId = null;
     requestTabs = []; activeRequestTab = 0;
     home = false; updateCollection(result); selected = ''; response = null; body = ''; baseUrl = ''; draft = null; secrets = {}; notice = '';
-    environment = result.environments.includes('local') ? 'local' : '';
+    environment = preferredEnvironment ?? (result.environments.includes('local') ? 'local' : '');
     await environmentChanged();
     if (result.requests.length) await select(path ?? (example ? (result.requests.find(path => path.endsWith('/list.yml')) ?? result.requests[0]) : result.requests[0]), true);
   }
+  let postmanImportOpen = $state(false);
+  let postmanImportTrigger = $state<HTMLElement | null>(null);
+  function beginPostmanImport(event: MouseEvent) {
+    if (workspaceBusy || !canLeave()) return;
+    postmanImportTrigger = event.currentTarget as HTMLElement;
+    postmanImportOpen = true;
+  }
+  async function closePostmanImport() {
+    postmanImportOpen = false;
+    await tick(); postmanImportTrigger?.focus();
+  }
+  async function usePostmanImport(result: Collection) {
+    postmanImportOpen = false;
+    try { await useCollection(result, false, undefined, result.environments[0]); manageWorkspacesOpen = false; notice = 'Collection imported.'; }
+    catch (issue) { error = String(issue); }
+    await tick(); postmanImportTrigger?.focus();
+  }
+
   async function create() {
     if (creation === 'untitled-request') { await newUntitled(); return; }
     if (!creation || busy || loading || (creation !== 'save-request' && !creatingSaveCollection && !canLeave())) return;
@@ -1379,7 +1401,7 @@
 
   async function cancel() { try { await api.cancel(); } catch (e) { error = String(e); } }
   function shortcut(e: KeyboardEvent) {
-    if (gitOperating || creation || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
+    if (gitOperating || creation || postmanImportOpen || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
       || closingRequestTab !== null || closingTool || clearingHistory) return;
     if (!(e.metaKey || e.ctrlKey)) return;
     if (e.key === 'Enter' && !activeToolId) { e.preventDefault(); void send(); }
@@ -1412,7 +1434,7 @@
   {#if recoveryWarning || watchWarning}<div>{#if recoveryWarning}<div class="error recovery-warning" role="alert">{recoveryWarning}</div>{/if}{#if watchWarning}<div class="error recovery-warning" role="alert">{watchWarning}</div>{/if}</div>{/if}
   <div class="workspace" class:resizing-sidebar={resizingSidebar} style:--sidebar-width={`${visibleSidebarWidth}px`}>
     <aside id="collection-sidebar">
-      <div class="aside-heading"><span class="aside-title"><Folder size={14} aria-hidden="true" />Collections</span><div class="collection-actions"><Button variant="ghost" size="icon-sm" aria-label="Refresh collections" title="Refresh collections from disk" onclick={() => queueExternalRefresh()} disabled={workspaceBusy}><RotateCcw aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="New collection" title="New collection" onclick={() => beginCreate('collection')} disabled={workspaceBusy}><FolderPlus aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="Open collection" title="Open collection" onclick={() => open()} disabled={workspaceBusy}><FolderOpen aria-hidden="true" /></Button></div></div>
+      <div class="aside-heading"><span class="aside-title"><Folder size={14} aria-hidden="true" />Collections</span><div class="collection-actions"><Button variant="ghost" size="icon-sm" aria-label="Refresh collections" title="Refresh collections from disk" onclick={() => queueExternalRefresh()} disabled={workspaceBusy}><RotateCcw aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="New collection" title="New collection" onclick={() => beginCreate('collection')} disabled={workspaceBusy}><FolderPlus aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="Open collection" title="Open collection" onclick={() => open()} disabled={workspaceBusy}><FolderOpen aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="Import Postman" title="Import Postman" onclick={beginPostmanImport} disabled={workspaceBusy}><FileInput aria-hidden="true" /></Button></div></div>
       <span class="sr-only" role="status">{busy ? 'Request in progress. Collections are temporarily unavailable.' : loading ? 'Loading. Collections are temporarily unavailable.' : ''}</span>
       {#if workspace?.warning}<p class="workspace-warning" role="alert">{workspace.warning}</p>{/if}
       {#if workspace?.collections.length}
@@ -1736,3 +1758,5 @@
     </Dialog.Content>
   </Dialog.Root>
 {/if}
+
+{#if postmanImportOpen}<PostmanImport onclose={closePostmanImport} onimport={usePostmanImport} />{/if}

@@ -410,7 +410,7 @@ fn write_new_with_permissions(doc: &Document, permissions: Option<fs::Permission
     Ok(())
 }
 
-fn validate_new_name(root: &Path, name: &str, file_name: &str) -> Result<()> {
+pub(crate) fn validate_new_name(root: &Path, name: &str, file_name: &str) -> Result<()> {
     if name.trim().is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
         return Err(Error::config(
             root,

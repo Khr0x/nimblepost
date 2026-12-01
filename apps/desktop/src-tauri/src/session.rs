@@ -51,6 +51,8 @@ pub struct CollectionView {
     root: String,
     requests: Vec<String>,
     folders: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    folder_names: BTreeMap<String, String>,
     environments: Vec<String>,
     read_only: bool,
     warning: Option<String>,
@@ -188,6 +190,7 @@ impl CollectionView {
             root: index.root.to_string_lossy().into(),
             requests: index.requests,
             folders: index.folders,
+            folder_names: index.folder_names,
             environments: index.environments,
             read_only,
             warning: None,
@@ -320,6 +323,7 @@ impl Session {
                     read_only: reference.read_only,
                     requests: vec![],
                     folders: vec![],
+                    folder_names: BTreeMap::new(),
                     environments: vec![],
                     warning: Some(error.to_string()),
                 },
@@ -660,6 +664,35 @@ impl Session {
         let index = collection_index(root).await.map_err(|e| e.to_string())?;
         let created_path = index.root.display().to_string();
         self.adopt_collection(index, false).await.map_err(|error| format!("Collection created at {created_path}, but could not be added to the workspace: {error}"))
+    }
+
+    pub async fn import_collection(
+        &self,
+        publish: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) -> Result<CollectionView, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        self.ensure_idle()?;
+        if let Some(warning) = self.workspace_warning.lock().unwrap().clone() {
+            return Err(warning);
+        }
+        let root = tokio::task::spawn_blocking(publish)
+            .await
+            .map_err(|_| "The collection could not be imported")??;
+        let attach_error = |error: String| {
+            format!(
+                "Collection created at {}, but could not be added to the workspace: {error}",
+                root.display()
+            )
+        };
+        let index = collection_index(&root)
+            .await
+            .map_err(|error| attach_error(error.to_string()))?;
+        self.adopt_collection(index, false)
+            .await
+            .map_err(attach_error)
     }
 
     pub async fn create_request(&self, input: CreateRequestInput) -> Result<RequestUpdate, String> {

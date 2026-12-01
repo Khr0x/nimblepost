@@ -1,0 +1,10 @@
+{
+  "name":"Development",
+  "values":[
+    {"key":"region", "value":"environment", "type":"default", "enabled":true},
+    {"key":"session", "value":"private-inherited-bearer", "type":"default", "enabled":true},
+    {"key":"declared", "value":"private-marked", "type":"secret", "enabled":true},
+    {"key":"disabledValue", "value":"keep-disabled", "enabled":false}
+  ],
+  "_postman_variable_scope":"environment"
+}

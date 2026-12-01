@@ -3,7 +3,7 @@ use crate::{
     collection::{read_collection, read_within},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -12,6 +12,7 @@ pub struct CollectionIndex {
     pub name: String,
     pub requests: Vec<String>,
     pub folders: Vec<String>,
+    pub folder_names: BTreeMap<String, String>,
     pub environments: Vec<String>,
 }
 
@@ -54,6 +55,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
     let collection = read_collection(&root).await?;
     let mut requests = Vec::new();
     let mut directories = Vec::new();
+    let mut folder_names = BTreeMap::new();
     let mut environments = BTreeSet::new();
     let mut folders = vec![(root.clone(), 0)];
     while let Some((folder, depth)) = folders.pop() {
@@ -118,6 +120,22 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                     }
                     folders.push((path, depth + 1));
                 }
+            } else if file_type.is_file() && name == "folder.yml" && folder != root {
+                // Labels are optional. Index the path even if its metadata is large or invalid.
+                if entry
+                    .metadata()
+                    .await
+                    .is_ok_and(|metadata| metadata.len() <= 64 * 1024)
+                    && let Ok(doc) = read_within(&root, path.strip_prefix(&root).unwrap()).await
+                    && let Some(label) = doc.value()["info"]["name"].as_str().filter(|label| {
+                        !label.trim().is_empty() && !label.chars().any(char::is_control)
+                    })
+                {
+                    let relative = relative_path(&root, &folder)?;
+                    if Some(label) != relative.rsplit('/').next() {
+                        folder_names.insert(relative, label.into());
+                    }
+                }
             } else if file_type.is_file()
                 && is_yaml(&path)
                 && !["opencollection.yml", "folder.yml"].contains(&name.as_str())
@@ -140,6 +158,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
         root,
         requests,
         folders: directories,
+        folder_names,
         environments: environments.into_iter().collect(),
     })
 }

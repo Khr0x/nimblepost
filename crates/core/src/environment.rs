@@ -218,7 +218,7 @@ impl Variables {
     }
 }
 
-fn validate_name(name: &str) -> std::result::Result<(), ()> {
+pub(crate) fn validate_name(name: &str) -> std::result::Result<(), ()> {
     if !name.is_empty()
         && name
             .bytes()

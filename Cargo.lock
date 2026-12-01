@@ -2268,11 +2268,13 @@ dependencies = [
  "base64 0.22.1",
  "jsonschema",
  "reqwest 0.12.28",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
  "yaml-edit",
  "yaml-rust2",
 ]

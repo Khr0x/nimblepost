@@ -11,7 +11,7 @@ const invoke = import.meta.env.VITE_NATIVE_VALIDATION === '1'
     finally { performance.measure(`native-ipc:${command}`, { start, end: performance.now() }); }
   } : tauriInvoke;
 
-export interface Collection { name: string; root: string; requests: string[]; folders: string[]; environments: string[]; readOnly: boolean; warning?: string | null }
+export interface Collection { name: string; root: string; requests: string[]; folders: string[]; folderNames?: Record<string, string>; environments: string[]; readOnly: boolean; warning?: string | null }
 export interface WorkspaceView { workspaces: { id: number; name: string }[]; activeWorkspaceId: number; collections: Collection[]; activeCollection: string | null; warning: string | null; watchWarning?: string | null; validationPlan?: { url: string; responses?: boolean; responseDiagnostics?: boolean; fineProfile?: boolean; heapProfile?: boolean; profileReady?: boolean; treeOnly?: boolean; responseOnly?: boolean; heapInspector?: boolean; hideResponseView?: boolean } | null }
 export interface CollectionChange { roots: string[]; warning: string | null }
 export interface RequestInspection { request: RequestInfo; changed: boolean | null }
@@ -26,6 +26,15 @@ export interface CurlImport {
   };
   omittedCredentials: number[];
 }
+export interface PostmanPreview {
+  name: string; folder: string; environment: string | null; requestCount: number; folderCount: number;
+  items: { id: number; name: string; path: string; kind: 'folder' | 'request'; method: string | null; blocked: string | null }[];
+  variables: { location: string; name: string; secret: boolean; disabled: boolean }[];
+  diagnostics: { location: string; severity: 'warning' | 'blocked'; message: string }[];
+}
+interface PostmanSelection { folder: string; requestIds: number[]; reviewed: boolean; acceptOmissions: boolean }
+let postmanImportId = 0;
+export function nextPostmanImportId() { return ++postmanImportId; }
 export interface DefaultsSource { path: string; headers: { name: string; disabled: boolean }[]; variables: { name: string; disabled: boolean }[]; auth: string | null }
 export interface DefaultsView { path: string; document: RequestInfo; ancestors: DefaultsSource[]; missing: boolean }
 export interface VariablePreview { name: string; value: string | null; scope: string; path: string; secret: boolean }
@@ -76,6 +85,9 @@ let gitOperationId = 0;
 export function nextGitOperationId() { return ++gitOperationId; }
 
 export const api = {
+  previewPostman: (id: number, collection: string, environment: string | null) => invoke<PostmanPreview>('preview_postman', { id, collection, environment }),
+  cancelPostman: (id: number) => invoke<void>('cancel_postman', { id }),
+  importPostman: (id: number, selection: PostmanSelection) => invoke<Collection | null>('import_postman', { id, selection }),
   previewCurlImport: (source: string) => invoke<CurlImport>('preview_curl_import', { source }),
   git: (root: string, operationId: number, action: GitAction) => invoke<GitReply>('git_operation', { input: { root, operationId, action } }),
   cancelGit: (operationId: number) => invoke<void>('git_cancel', { operationId }),
