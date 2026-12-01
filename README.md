@@ -141,7 +141,7 @@ cURL command into an editable draft. Review the method, URL, headers and body
 before opening it. Recognized credentials require confirmation to leave them
 out. The command is parsed locally and the draft uses the usual **Save** flow.
 
-Choose **Import → Postman** in the **Collections** toolbar to migrate a local
+Choose **Collections → ⋯ → Import → Postman** to migrate a local
 Postman Collection v2.1 JSON file and an optional environment export. Review
 which requests can be imported and select a location for a new collection.
 Unsupported active scripts and settings block the affected requests. Recognized

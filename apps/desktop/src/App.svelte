@@ -33,7 +33,7 @@
   import * as Select from '$lib/components/ui/select';
   import * as ContextMenu from '$lib/components/ui/context-menu';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-  import { Check, ChevronDown, ClipboardPaste, Copy, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Sun, Trash2, X } from '@lucide/svelte';
+  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Sun, Trash2, X } from '@lucide/svelte';
 
   let { initialAppearance, systemTheme }: { initialAppearance: Appearance; systemTheme: MediaQueryList } = $props();
   let appearance = $state(untrack(() => initialAppearance));
@@ -1244,7 +1244,7 @@
     finally {
       loading = false;
       await tick();
-      if (!await restoreTreeFocus(menuInvoker)) document.querySelector<HTMLElement>('[aria-label="New collection"]')?.focus();
+      if (!await restoreTreeFocus(menuInvoker)) collectionActionsTrigger?.focus();
     }
   }
   async function useCollection(result: Collection, example = false, path?: string, preferredEnvironment?: string) {
@@ -1256,25 +1256,25 @@
     if (result.requests.length) await select(path ?? (example ? (result.requests.find(path => path.endsWith('/list.yml')) ?? result.requests[0]) : result.requests[0]), true);
   }
   let postmanImportOpen = $state(false);
-  let importMenuTrigger = $state<HTMLButtonElement | null>(null);
+  let collectionActionsTrigger = $state<HTMLButtonElement | null>(null);
   function beginPostmanImport() {
     if (workspaceBusy || !canLeave()) return;
     postmanImportOpen = true;
   }
   function beginCurlImport() {
     if (workspaceBusy || chunkLoading) return;
-    beginCreate('untitled-request', '', importMenuTrigger ?? undefined);
+    beginCreate('untitled-request', '', collectionActionsTrigger ?? undefined);
     curlImportOpen = 'menu';
   }
   async function closePostmanImport() {
     postmanImportOpen = false;
-    await tick(); importMenuTrigger?.focus();
+    await tick(); collectionActionsTrigger?.focus();
   }
   async function usePostmanImport(result: Collection) {
     postmanImportOpen = false;
     try { await useCollection(result, false, undefined, result.environments[0]); manageWorkspacesOpen = false; notice = 'Collection imported.'; }
     catch (issue) { error = String(issue); }
-    await tick(); importMenuTrigger?.focus();
+    await tick(); collectionActionsTrigger?.focus();
   }
 
   async function create() {
@@ -1442,17 +1442,23 @@
       <div class="aside-heading">
         <span class="aside-title"><Folder size={14} aria-hidden="true" />Collections</span>
         <div class="collection-actions">
-          <Button variant="ghost" size="icon-sm" aria-label="Refresh collections" title="Refresh collections from disk" onclick={() => queueExternalRefresh()} disabled={workspaceBusy}><RotateCcw aria-hidden="true" /></Button>
-          <Button variant="ghost" size="icon-sm" aria-label="New collection" title="New collection" onclick={() => beginCreate('collection')} disabled={workspaceBusy}><FolderPlus aria-hidden="true" /></Button>
-          <Button variant="ghost" size="icon-sm" aria-label="Open collection" title="Open collection" onclick={() => open()} disabled={workspaceBusy}><FolderOpen aria-hidden="true" /></Button>
           <DropdownMenu.Root>
-            <DropdownMenu.Trigger bind:ref={importMenuTrigger} class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} aria-label="Import" title="Import" disabled={workspaceBusy || chunkLoading}>
-              <FileInput aria-hidden="true" />
+            <DropdownMenu.Trigger bind:ref={collectionActionsTrigger} class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} aria-label="Collection actions" title="Collection actions" disabled={workspaceBusy || chunkLoading}>
+              <Ellipsis aria-hidden="true" />
             </DropdownMenu.Trigger>
-            <DropdownMenu.Content class="tree-menu min-w-[126px] motion-reduce:animate-none" align="end" sideOffset={6}
-              onCloseAutoFocus={(event) => { if (postmanImportOpen || curlImportOpen) event.preventDefault(); }}>
-              <DropdownMenu.Item class="tree-menu-item" onSelect={beginPostmanImport}><FolderOpen size={14} aria-hidden="true" />Postman</DropdownMenu.Item>
-              <DropdownMenu.Item class="tree-menu-item" onSelect={beginCurlImport}><ClipboardPaste size={14} aria-hidden="true" />cURL</DropdownMenu.Item>
+            <DropdownMenu.Content class="tree-menu motion-reduce:animate-none" align="end" sideOffset={6}
+              onCloseAutoFocus={(event) => { if (creation || postmanImportOpen || loading) event.preventDefault(); }}>
+              <DropdownMenu.Item class="tree-menu-item" onSelect={() => beginCreate('collection', '', collectionActionsTrigger ?? undefined)}><FolderPlus size={14} aria-hidden="true" />New collection</DropdownMenu.Item>
+              <DropdownMenu.Item class="tree-menu-item" onSelect={async () => { await open(); await tick(); collectionActionsTrigger?.focus(); }}><FolderOpen size={14} aria-hidden="true" />Open collection</DropdownMenu.Item>
+              <DropdownMenu.Sub>
+                <DropdownMenu.SubTrigger class="tree-menu-item"><FileInput size={14} aria-hidden="true" />Import</DropdownMenu.SubTrigger>
+                <DropdownMenu.SubContent class="tree-menu motion-reduce:animate-none" sideOffset={6}>
+                  <DropdownMenu.Item class="tree-menu-item" onSelect={beginPostmanImport}><FolderOpen size={14} aria-hidden="true" />Postman</DropdownMenu.Item>
+                  <DropdownMenu.Item class="tree-menu-item" onSelect={beginCurlImport}><ClipboardPaste size={14} aria-hidden="true" />cURL</DropdownMenu.Item>
+                </DropdownMenu.SubContent>
+              </DropdownMenu.Sub>
+              <DropdownMenu.Separator class="tree-menu-separator" />
+              <DropdownMenu.Item class="tree-menu-item" onSelect={() => queueExternalRefresh()}><RotateCcw size={14} aria-hidden="true" />Refresh collections</DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Root>
         </div>
@@ -1737,7 +1743,7 @@
 {/if}
 
 {#if deletingRequest}
-  <Dialog.Root open={true} onOpenChange={(open) => { if (!open && !loading) deletingRequest = null; }}><Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false} aria-label="Delete request" onInteractOutside={(event) => event.preventDefault()} onEscapeKeydown={(event) => { if (loading) event.preventDefault(); }} onOpenAutoFocus={(event) => { event.preventDefault(); document.querySelector<HTMLElement>('.shadcn-modal [autofocus]')?.focus(); }} onCloseAutoFocus={async (event) => { event.preventDefault(); await tick(); if (!await restoreTreeFocus(creationReturnFocus)) (document.querySelector<HTMLElement>('.file.active') ?? document.querySelector<HTMLElement>('[aria-label="New collection"]'))?.focus(); }}>
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open && !loading) deletingRequest = null; }}><Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false} aria-label="Delete request" onInteractOutside={(event) => event.preventDefault()} onEscapeKeydown={(event) => { if (loading) event.preventDefault(); }} onOpenAutoFocus={(event) => { event.preventDefault(); document.querySelector<HTMLElement>('.shadcn-modal [autofocus]')?.focus(); }} onCloseAutoFocus={async (event) => { event.preventDefault(); await tick(); if (!await restoreTreeFocus(creationReturnFocus)) (document.querySelector<HTMLElement>('.file.active') ?? collectionActionsTrigger)?.focus(); }}>
     <Dialog.Header heading="Delete request" onclose={() => deletingRequest = null} closeDisabled={loading}>
       <Dialog.Description>Delete “{deletingRequest.name}” from {collection?.name}{deletingRequest.path.includes('/') ? ` / ${deletingRequest.path.split('/').slice(0, -1).join('/')}` : ''}? The file {deletingRequest.path} will be permanently deleted.{deletingRequestEdited ? ' Its unsaved changes will also be discarded.' : ''}</Dialog.Description>
     </Dialog.Header>
