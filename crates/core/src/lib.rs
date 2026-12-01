@@ -2,12 +2,12 @@
 #![doc = include_str!("../README.md")]
 
 mod collection;
+mod collection_import;
 mod curl_import;
 mod environment;
 mod error;
 mod history;
 mod http;
-mod postman_import;
 mod storage;
 mod workspace;
 
@@ -15,14 +15,19 @@ pub use collection::{
     DefaultsDocument, Document, DocumentKind, LoadedRequest, load_defaults, load_environment,
     load_request, read_within,
 };
+pub use collection_import::{
+    CollectionImportPlan as PostmanPlan, CollectionImportPreview as PostmanPreview,
+    ImportError as PostmanImportError,
+};
+pub use collection_import::{
+    CollectionImportPlan, CollectionImportPreview, ImportError as CollectionImportError,
+    OpenApiCatalog, OpenApiSource, preview_postman_import,
+};
 pub use curl_import::{CurlImport, CurlImportError, preview_curl_import};
 pub use environment::{ExecutionContext, VariableOrigin, VariablePreview, inherited_variables};
 pub use error::{Error, NetworkError, Result};
 pub use history::{History, HistoryEntry};
 pub use http::{HttpResponse, PreparedRequest, ResponseHeader, execute, prepare};
-pub use postman_import::{
-    ImportError as PostmanImportError, PostmanPlan, PostmanPreview, preview_postman_import,
-};
 pub use storage::{
     FieldEdit, create_collection, create_environment, create_folder, create_folder_defaults,
     create_request, create_request_from_draft, create_request_with_edits, delete_request,

@@ -1,6 +1,6 @@
+mod collection_import;
 mod commands;
 mod git;
-mod postman;
 mod recovery;
 mod session;
 #[cfg(feature = "native-validation")]
@@ -33,7 +33,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Session::default())
-        .manage(postman::PendingPostman::default())
+        .manage(collection_import::PendingCollectionImport::default())
         .setup(move |app| {
             #[cfg(not(feature = "native-validation"))]
             let data = app.path().app_data_dir()?;
@@ -53,9 +53,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::preview_curl_import,
-            postman::preview_postman,
-            postman::cancel_postman,
-            postman::import_postman,
+            collection_import::preview_postman,
+            collection_import::choose_openapi,
+            collection_import::preview_openapi,
+            collection_import::cancel_collection_import,
+            collection_import::import_collection,
             commands::read_workspace,
             commands::refresh_collections,
             commands::inspect_request,

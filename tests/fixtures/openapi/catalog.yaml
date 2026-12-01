@@ -1,0 +1,84 @@
+openapi: 3.0.4
+info:
+  title: Catalog API
+  version: '1'
+servers:
+  - url: https://{stage}.example.test/v1
+    variables:
+      stage:
+        default: staging
+        enum: [staging]
+security:
+  - BearerToken: []
+paths:
+  /items/{item}:
+    parameters:
+      - $ref: './support/shared.yaml#/ItemId'
+      - name: detail
+        in: query
+        schema: {type: string}
+        example: compact
+    get:
+      summary: Find item
+      parameters:
+        - name: detail
+          in: query
+          schema: {type: string}
+          example: expanded
+        - name: X-Region
+          in: header
+          schema: {type: string}
+          example: EU
+      responses:
+        '200': {description: Found}
+  /payload:
+    post:
+      operationId: Publish payload
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/Payload'
+  /plain:
+    put:
+      summary: Plain replacement
+      servers: [{url: /sandbox}]
+      security: []
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            example: "some words"
+  /tenant:
+    servers: [{url: /tenant-api}]
+    head:
+      summary: Tenant status
+      security: []
+  /xml:
+    patch:
+      summary: XML patch
+      security:
+        - QueryKey: []
+      requestBody:
+        required: true
+        content:
+          application/xml:
+            example: '<order enabled="true"/>'
+  /missing/{value}:
+    get:
+      operationId: Missing example
+      parameters:
+        - name: value
+          in: path
+          required: true
+          schema: {type: string}
+components:
+  securitySchemes:
+    BearerToken: {type: http, scheme: bearer}
+    QueryKey: {type: apiKey, in: query, name: access_token}
+  requestBodies:
+    Payload:
+      required: true
+      content:
+        application/example+json:
+          examples:
+            one:
+              $ref: './support/shared.yaml#/PayloadExample'

@@ -148,6 +148,12 @@ Unsupported active scripts and settings block the affected requests. Recognized
 credentials become empty secret declarations in an environment. Review the
 source files for other sensitive data before confirming the import.
 
+Choose **Collections → ⋯ → Import → OpenAPI** to review a local OpenAPI 3.0 or
+3.1 document in JSON or YAML. Select a server and the compatible operations to
+create a new collection. Relative servers require an HTTP(S) origin. Supported
+security schemes use empty secret declarations. Local reference files can be
+read from the source folder.
+
 To compile the native executable without creating an installer:
 
 ```sh

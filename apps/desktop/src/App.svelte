@@ -9,7 +9,7 @@
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
   import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
   import { fileTree, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
-  import PostmanImport from '$lib/features/collections/PostmanImport.svelte';
+  import CollectionImport from '$lib/features/collections/CollectionImport.svelte';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
   import { recordStage } from '$lib/desktop/native-profile';
   import { draftFrom, editDraft, type Draft, type Config } from '$lib/features/requests/draft';
@@ -1255,23 +1255,23 @@
     await environmentChanged();
     if (result.requests.length) await select(path ?? (example ? (result.requests.find(path => path.endsWith('/list.yml')) ?? result.requests[0]) : result.requests[0]), true);
   }
-  let postmanImportOpen = $state(false);
+  let collectionImportFormat = $state<'Postman' | 'OpenAPI' | null>(null);
   let collectionActionsTrigger = $state<HTMLButtonElement | null>(null);
-  function beginPostmanImport() {
+  function beginCollectionImport(format: 'Postman' | 'OpenAPI') {
     if (workspaceBusy || !canLeave()) return;
-    postmanImportOpen = true;
+    collectionImportFormat = format;
   }
   function beginCurlImport() {
     if (workspaceBusy || chunkLoading) return;
     beginCreate('untitled-request', '', collectionActionsTrigger ?? undefined);
     curlImportOpen = 'menu';
   }
-  async function closePostmanImport() {
-    postmanImportOpen = false;
+  async function closeCollectionImport() {
+    collectionImportFormat = null;
     await tick(); collectionActionsTrigger?.focus();
   }
-  async function usePostmanImport(result: Collection) {
-    postmanImportOpen = false;
+  async function useCollectionImport(result: Collection) {
+    collectionImportFormat = null;
     try { await useCollection(result, false, undefined, result.environments[0]); manageWorkspacesOpen = false; notice = 'Collection imported.'; }
     catch (issue) { error = String(issue); }
     await tick(); collectionActionsTrigger?.focus();
@@ -1412,7 +1412,7 @@
 
   async function cancel() { try { await api.cancel(); } catch (e) { error = String(e); } }
   function shortcut(e: KeyboardEvent) {
-    if (gitOperating || creation || postmanImportOpen || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
+    if (gitOperating || creation || collectionImportFormat || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
       || closingRequestTab !== null || closingTool || clearingHistory) return;
     if (!(e.metaKey || e.ctrlKey)) return;
     if (e.key === 'Enter' && !activeToolId) { e.preventDefault(); void send(); }
@@ -1457,13 +1457,14 @@
               <Ellipsis aria-hidden="true" />
             </DropdownMenu.Trigger>
             <DropdownMenu.Content class="tree-menu motion-reduce:animate-none" align="end" sideOffset={6}
-              onCloseAutoFocus={(event) => { if (creation || postmanImportOpen || loading) event.preventDefault(); }}>
+              onCloseAutoFocus={(event) => { if (creation || collectionImportFormat || loading) event.preventDefault(); }}>
               <DropdownMenu.Item class="tree-menu-item" onSelect={() => beginCreate('collection', '', collectionActionsTrigger ?? undefined)}><FolderPlus size={14} aria-hidden="true" />New collection</DropdownMenu.Item>
               <DropdownMenu.Item class="tree-menu-item" onSelect={() => openCollectionFrom(collectionActionsTrigger)}><FolderOpen size={14} aria-hidden="true" />Open collection</DropdownMenu.Item>
               <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger class="tree-menu-item"><FileInput size={14} aria-hidden="true" />Import</DropdownMenu.SubTrigger>
                 <DropdownMenu.SubContent class="tree-menu motion-reduce:animate-none" sideOffset={6}>
-                  <DropdownMenu.Item class="tree-menu-item" onSelect={beginPostmanImport}><FolderOpen size={14} aria-hidden="true" />Postman</DropdownMenu.Item>
+                  <DropdownMenu.Item class="tree-menu-item" onSelect={() => beginCollectionImport('Postman')}><FolderOpen size={14} aria-hidden="true" />Postman</DropdownMenu.Item>
+                  <DropdownMenu.Item class="tree-menu-item" onSelect={() => beginCollectionImport('OpenAPI')}><FileInput size={14} aria-hidden="true" />OpenAPI</DropdownMenu.Item>
                   <DropdownMenu.Item class="tree-menu-item" onSelect={beginCurlImport}><ClipboardPaste size={14} aria-hidden="true" />cURL</DropdownMenu.Item>
                 </DropdownMenu.SubContent>
               </DropdownMenu.Sub>
@@ -1797,4 +1798,4 @@
   </Dialog.Root>
 {/if}
 
-{#if postmanImportOpen}<PostmanImport onclose={closePostmanImport} onimport={usePostmanImport} />{/if}
+{#if collectionImportFormat}<CollectionImport format={collectionImportFormat} onclose={closeCollectionImport} onimport={useCollectionImport} />{/if}

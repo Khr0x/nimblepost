@@ -26,15 +26,16 @@ export interface CurlImport {
   };
   omittedCredentials: number[];
 }
-export interface PostmanPreview {
+export interface CollectionImportPreview {
   name: string; folder: string; environment: string | null; requestCount: number; folderCount: number;
   items: { id: number; name: string; path: string; kind: 'folder' | 'request'; method: string | null; blocked: string | null }[];
   variables: { location: string; name: string; secret: boolean; disabled: boolean }[];
   diagnostics: { location: string; severity: 'warning' | 'blocked'; message: string }[];
 }
-interface PostmanSelection { folder: string; requestIds: number[]; reviewed: boolean; acceptOmissions: boolean }
-let postmanImportId = 0;
-export function nextPostmanImportId() { return ++postmanImportId; }
+export interface OpenApiCatalog { name: string; fileName: string; servers: { url: string; relative: boolean }[] }
+interface CollectionImportSelection { folder: string; requestIds: number[]; reviewed: boolean; acceptOmissions: boolean }
+let collectionImportId = 0;
+export function nextCollectionImportId() { return ++collectionImportId; }
 export interface DefaultsSource { path: string; headers: { name: string; disabled: boolean }[]; variables: { name: string; disabled: boolean }[]; auth: string | null }
 export interface DefaultsView { path: string; document: RequestInfo; ancestors: DefaultsSource[]; missing: boolean }
 export interface VariablePreview { name: string; value: string | null; scope: string; path: string; secret: boolean }
@@ -85,9 +86,11 @@ let gitOperationId = 0;
 export function nextGitOperationId() { return ++gitOperationId; }
 
 export const api = {
-  previewPostman: (id: number, collection: string, environment: string | null) => invoke<PostmanPreview>('preview_postman', { id, collection, environment }),
-  cancelPostman: (id: number) => invoke<void>('cancel_postman', { id }),
-  importPostman: (id: number, selection: PostmanSelection) => invoke<Collection | null>('import_postman', { id, selection }),
+  previewPostman: (id: number, collection: string, environment: string | null) => invoke<CollectionImportPreview>('preview_postman', { id, collection, environment }),
+  chooseOpenApi: (id: number) => invoke<OpenApiCatalog | null>('choose_openapi', { id }),
+  previewOpenApi: (id: number, server: number, origin: string | null) => invoke<CollectionImportPreview>('preview_openapi', { id, server, origin }),
+  cancelCollectionImport: (id: number) => invoke<void>('cancel_collection_import', { id }),
+  importCollection: (id: number, selection: CollectionImportSelection) => invoke<Collection | null>('import_collection', { id, selection }),
   previewCurlImport: (source: string) => invoke<CurlImport>('preview_curl_import', { source }),
   git: (root: string, operationId: number, action: GitAction) => invoke<GitReply>('git_operation', { input: { root, operationId, action } }),
   cancelGit: (operationId: number) => invoke<void>('git_cancel', { operationId }),

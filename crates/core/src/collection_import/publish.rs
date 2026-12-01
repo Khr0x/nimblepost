@@ -9,9 +9,9 @@ use crate::{
     storage::{WRITER, validate_new_name},
 };
 
-use super::{ImportError, ImportResult, PostmanPlan, check_cancel};
+use super::{CollectionImportPlan, ImportError, ImportResult, check_cancel};
 
-impl PostmanPlan {
+impl CollectionImportPlan {
     pub fn publish(
         &self,
         parent: &Path,

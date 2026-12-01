@@ -1,4 +1,6 @@
 mod json;
+mod openapi;
+pub use openapi::{OpenApiCatalog, OpenApiSource};
 mod publish;
 mod request;
 
@@ -69,7 +71,7 @@ struct VariablePreview {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PostmanPreview {
+pub struct CollectionImportPreview {
     name: String,
     folder: String,
     environment: Option<String>,
@@ -80,8 +82,8 @@ pub struct PostmanPreview {
     diagnostics: Vec<Diagnostic>,
 }
 
-pub struct PostmanPlan {
-    preview: PostmanPreview,
+pub struct CollectionImportPlan {
+    preview: CollectionImportPreview,
     files: Vec<PlanFile>,
 }
 
@@ -99,8 +101,8 @@ struct Candidate {
     request_id: Option<usize>,
 }
 
-impl PostmanPlan {
-    pub fn preview(&self) -> &PostmanPreview {
+impl CollectionImportPlan {
+    pub fn preview(&self) -> &CollectionImportPreview {
         &self.preview
     }
 }
@@ -109,7 +111,7 @@ pub fn preview_postman_import(
     collection: &str,
     environment: Option<&str>,
     cancel: &CancellationToken,
-) -> ImportResult<PostmanPlan> {
+) -> ImportResult<CollectionImportPlan> {
     check_cancel(cancel)?;
     let collection = json::parse(collection, "Collection", cancel)?;
     let info = &collection["info"];
@@ -139,22 +141,12 @@ pub fn preview_postman_import(
             "The collection must contain an item list.",
         )
     })?;
-    let mut scan = Converter {
-        preview: PostmanPreview {
-            name: name.to_owned(),
-            folder: slug(name, "postman-collection"),
-            environment: None,
-            request_count: 0,
-            folder_count: 0,
-            items: vec![],
-            variables: vec![],
-            diagnostics: vec![],
-        },
-        candidates: vec![],
-        secrets: BTreeSet::new(),
-        referenced_secrets: BTreeSet::new(),
+    let mut scan = Converter::new(
+        name,
+        "postman-collection",
+        "environments/postman.yml",
         cancel,
-    };
+    );
     if ["description", "version"]
         .iter()
         .any(|k| nonempty(&info[*k]))
@@ -209,14 +201,40 @@ fn bad_environment() -> ImportError {
 }
 
 struct Converter<'a> {
-    preview: PostmanPreview,
+    preview: CollectionImportPreview,
     candidates: Vec<Candidate>,
     secrets: BTreeSet<String>,
     referenced_secrets: BTreeSet<String>,
+    secret_environment_path: &'static str,
     cancel: &'a CancellationToken,
 }
 
-impl Converter<'_> {
+impl<'a> Converter<'a> {
+    fn new(
+        name: &str,
+        fallback: &str,
+        secret_environment_path: &'static str,
+        cancel: &'a CancellationToken,
+    ) -> Self {
+        Self {
+            preview: CollectionImportPreview {
+                name: name.to_owned(),
+                folder: slug(name, fallback),
+                environment: None,
+                request_count: 0,
+                folder_count: 0,
+                items: vec![],
+                variables: vec![],
+                diagnostics: vec![],
+            },
+            candidates: vec![],
+            secrets: BTreeSet::new(),
+            referenced_secrets: BTreeSet::new(),
+            secret_environment_path,
+            cancel,
+        }
+    }
+
     fn notice(&mut self, location: &str, message: &'static str) {
         self.preview.diagnostics.push(Diagnostic {
             location: location.into(),
@@ -395,7 +413,7 @@ impl Converter<'_> {
         Ok(())
     }
 
-    fn finish(mut self) -> ImportResult<PostmanPlan> {
+    fn finish(mut self) -> ImportResult<CollectionImportPlan> {
         let mut secrets: BTreeMap<_, _> = self
             .referenced_secrets
             .iter()
@@ -439,7 +457,7 @@ impl Converter<'_> {
             if self.preview.environment.is_none() {
                 self.preview.environment = Some("Imported secrets".into());
                 self.candidates.push(Candidate {
-                    path: "environments/postman.yml".into(),
+                    path: self.secret_environment_path.into(),
                     location: "Environment".into(),
                     kind: DocumentKind::Environment,
                     value: json!({"name":"Imported secrets", "variables":[]}),
@@ -503,7 +521,7 @@ impl Converter<'_> {
                 request_id: candidate.request_id,
             });
         }
-        Ok(PostmanPlan {
+        Ok(CollectionImportPlan {
             preview: self.preview,
             files,
         })

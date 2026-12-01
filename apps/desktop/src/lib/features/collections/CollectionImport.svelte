@@ -5,17 +5,26 @@
   import * as Dialog from '$lib/components/ui/dialog';
   import { Button } from '$lib/components/ui/button';
   import { Checkbox } from '$lib/components/ui/checkbox';
+  import * as Select from '$lib/components/ui/select';
   import { Input } from '$lib/components/ui/input';
-  import { api, nextPostmanImportId, type Collection, type PostmanPreview } from '$lib/desktop/api';
+  import { api, nextCollectionImportId, type Collection, type CollectionImportPreview, type OpenApiCatalog } from '$lib/desktop/api';
 
   const ITEMS_PER_PAGE = 12;
 
-  let { onclose, onimport }: { onclose: () => void; onimport: (result: Collection) => Promise<void> } = $props();
+  let { format, onclose, onimport }: { format: 'Postman' | 'OpenAPI'; onclose: () => void; onimport: (result: Collection) => Promise<void> } = $props();
+  const title = $derived(`Import ${format}`);
+  let chosenApi = $state<OpenApiCatalog | null>(null);
+  let server = $state('');
+  let origin = $state('');
+  let picker = $state<HTMLElement | null>(null);
+  const chosenServer = $derived(server === '' ? undefined : chosenApi?.servers[Number(server)]);
+  const serverOptions = $derived(chosenApi?.servers.map((option, index) => ({ value: String(index), label: option.url })) ?? []);
   let collection = $state<FileList>();
   let environment = $state<FileList>();
+  const canReview = $derived(format === 'Postman' ? !!collection?.length : !!chosenServer && (!chosenServer.relative || !!origin.trim()));
   let collectionInput = $state<HTMLInputElement | null>(null);
   let heading = $state<HTMLHeadingElement | null>(null);
-  let preview = $state<PostmanPreview | null>(null);
+  let preview = $state<CollectionImportPreview | null>(null);
   let folder = $state('');
   let page = $state(0);
   const itemCount = $derived(preview?.items.length ?? 0);
@@ -35,7 +44,7 @@
     && (preview.requestCount === 0 || selected.size > 0) && reviewed && (!preview.diagnostics.length || acceptOmissions));
 
   function release() {
-    if (operation) void api.cancelPostman(operation).catch(() => {});
+    if (operation) void api.cancelCollectionImport(operation).catch(() => {});
     operation = 0;
   }
   onDestroy(() => { closed = true; release(); });
@@ -52,7 +61,7 @@
     if (issue && typeof issue === 'object' && 'message' in issue && typeof issue.message === 'string') {
       return 'location' in issue && typeof issue.location === 'string' ? `${issue.location}. ${issue.message}` : issue.message;
     }
-    return 'The Postman import could not be completed.';
+    return 'The import could not be completed.';
   }
 
   async function readFile(file: File) {
@@ -62,18 +71,41 @@
     catch { throw new Error('Choose a UTF-8 JSON export.'); }
   }
 
+  async function chooseOpenApi() {
+    if (reading) return;
+    release();
+    const id = nextCollectionImportId();
+    operation = id; chosenApi = null; server = ''; origin = ''; error = ''; reading = true;
+    try {
+      const result = await api.chooseOpenApi(id);
+      if (operation !== id || closed) { void api.cancelCollectionImport(id).catch(() => {}); return; }
+      chosenApi = result;
+    } catch (issue) { if (operation === id && !closed) error = describe(issue); }
+    finally {
+      if (operation === id && !closed) {
+        reading = false;
+        await tick();
+        const field = picker?.closest('form')?.querySelector<HTMLElement>('[aria-label="OpenAPI server"]');
+        (field ?? picker)?.focus();
+      }
+    }
+  }
+
   async function review(event: SubmitEvent) {
     event.preventDefault();
-    if (!collection?.[0] || reading) return;
-    release();
-    const id = nextPostmanImportId();
-    operation = id;
+    if (!canReview || reading) return;
+    if (format === 'Postman') { release(); operation = nextCollectionImportId(); }
+    const id = operation;
     error = ''; reading = true;
     try {
-      const [source, env] = await Promise.all([readFile(collection[0]), environment?.[0] ? readFile(environment[0]) : null]);
-      if (operation !== id || closed) return;
-      const result = await api.previewPostman(id, source, env);
-      if (operation !== id || closed) { void api.cancelPostman(id).catch(() => {}); return; }
+      let result: CollectionImportPreview;
+      if (format === 'OpenAPI') result = await api.previewOpenApi(id, Number(server), origin.trim() || null);
+      else {
+        const [source, env] = await Promise.all([readFile(collection![0]), environment?.[0] ? readFile(environment[0]) : null]);
+        if (operation !== id || closed) return;
+        result = await api.previewPostman(id, source, env);
+      }
+      if (operation !== id || closed) { void api.cancelCollectionImport(id).catch(() => {}); return; }
       preview = result; folder = result.folder; reviewed = false; acceptOmissions = false; page = 0;
       selected.clear();
       for (const item of result.items) if (item.kind === 'request' && !item.blocked) selected.add(item.id);
@@ -83,8 +115,9 @@
   }
 
   async function back() {
-    release(); preview = null; error = '';
-    await tick(); collectionInput?.focus();
+    if (format === 'Postman' || !operation) { release(); chosenApi = null; server = ''; }
+    preview = null; error = '';
+    await tick(); (collectionInput ?? picker)?.focus();
   }
 
   async function changePage(next: number) {
@@ -97,7 +130,7 @@
     if (!ready || publishing || !operation) return;
     error = ''; publishing = true;
     try {
-      const collection = await api.importPostman(operation, {
+      const collection = await api.importCollection(operation, {
         folder: folder.trim(), requestIds: [...selected], reviewed, acceptOmissions,
       });
       if (collection) await onimport(collection);
@@ -113,21 +146,42 @@
 </script>
 
 <Dialog.Root open={true} onOpenChange={(open) => { if (!open) close(); }}>
-  <Dialog.Content class="shadcn-modal postman-modal motion-reduce:animate-none" showCloseButton={false}
-    aria-label="Import Postman" onInteractOutside={(event) => event.preventDefault()}
+  <Dialog.Content class="shadcn-modal collection-import-modal motion-reduce:animate-none" showCloseButton={false}
+    aria-label={title} onInteractOutside={(event) => event.preventDefault()}
     onEscapeKeydown={(event) => { event.preventDefault(); close(); }}
-    onOpenAutoFocus={(event) => { event.preventDefault(); collectionInput?.focus(); }}>
-    <Dialog.Header heading="Import Postman" onclose={close}>
-      <Dialog.Description>{preview ? preview.name : 'Choose a Postman Collection v2.1 export and an optional environment.'}</Dialog.Description>
+    onOpenAutoFocus={(event) => { event.preventDefault(); (collectionInput ?? picker)?.focus(); }}>
+    <Dialog.Header heading={title} onclose={close}>
+      <Dialog.Description>{preview ? preview.name : format === 'Postman' ? 'Choose a Postman Collection v2.1 export and an optional environment.' : 'Choose an OpenAPI document. Local references are read from its folder.'}</Dialog.Description>
     </Dialog.Header>
     {#if !preview}
       <form class="import-form" onsubmit={review}>
-        <label>Collection JSON<input type="file" accept=".json,application/json" bind:this={collectionInput} bind:files={collection} disabled={reading} required /></label>
-        <label>Environment JSON (optional)<input type="file" accept=".json,application/json" bind:files={environment} disabled={reading} /></label>
+        {#if format === 'Postman'}
+          <label>Collection JSON<input type="file" accept=".json,application/json" bind:this={collectionInput} bind:files={collection} disabled={reading} required /></label>
+          <label>Environment JSON (optional)<input type="file" accept=".json,application/json" bind:files={environment} disabled={reading} /></label>
+        {:else}
+          <div class="openapi-file">
+            <Button type="button" variant="outline" size="sm" bind:ref={picker} onclick={chooseOpenApi} disabled={reading}>Choose OpenAPI file</Button>
+            {#if chosenApi}<span>{chosenApi.fileName}</span>{/if}
+          </div>
+          {#if chosenApi}
+            <div class="server-field">
+              <label for="openapi-server">Server</label>
+              <Select.Root type="single" bind:value={server} items={serverOptions} disabled={reading} allowDeselect={false}>
+                <Select.Trigger id="openapi-server" aria-label="OpenAPI server" class="w-full"><Select.Value placeholder="Choose a server" /></Select.Trigger>
+                <Select.Content class="z-[60] max-h-[min(40dvh,var(--bits-select-content-available-height))]">
+                  {#each serverOptions as option (option.value)}
+                    <Select.Item value={option.value} label={option.label} title={option.label}>{option.label}</Select.Item>
+                  {/each}
+                </Select.Content>
+              </Select.Root>
+            </div>
+            {#if chosenServer?.relative}<label>Server origin<Input bind:value={origin} disabled={reading} placeholder="https://api.example.com" /></label>{/if}
+          {/if}
+        {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         <div class="import-actions">
           <Button variant="outline" size="sm" onclick={close}>Cancel</Button>
-          <Button type="submit" size="sm" disabled={reading || !collection?.length}>{reading ? 'Preparing…' : 'Review import'}</Button>
+          <Button type="submit" size="sm" disabled={reading || !canReview}>{reading ? 'Preparing…' : 'Review import'}</Button>
         </div>
       </form>
     {:else}
@@ -138,6 +192,7 @@
             <h3 bind:this={heading} tabindex="-1">Import preview</h3>
             <span>{preview.requestCount} {preview.requestCount === 1 ? 'request' : 'requests'} · {preview.folderCount} {preview.folderCount === 1 ? 'folder' : 'folders'}</span>
           </div>
+          {#if format === 'OpenAPI' && chosenServer}<p class="preview-server">{chosenServer.relative ? origin.trim().replace(/\/$/, '') + chosenServer.url : chosenServer.url}</p>{/if}
           {#if preview.items.length}
             <div class="preview-list" role="region" aria-label="Collection items">
               {#if eligible.length}
@@ -204,7 +259,7 @@
 </Dialog.Root>
 
 <style>
-  :global(.shadcn-modal.postman-modal) {
+  :global(.shadcn-modal.collection-import-modal) {
     width: min(680px, 90vw);
     max-height: min(90dvh, calc(100% - 32px));
     display: flex;
@@ -214,6 +269,10 @@
   .import-form { display: flex; flex-direction: column; gap: 12px; min-height: 0; margin-top: 16px; font-size: 12px; }
   .preview-body { display: grid; align-content: start; gap: 12px; overflow: auto; overscroll-behavior: contain; padding: 1px 2px; }
   .preview-body:focus-visible { outline: 1px solid var(--text-muted); outline-offset: -1px; }
+  .openapi-file { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .openapi-file span { overflow-wrap: anywhere; color: var(--text-secondary); }
+  .server-field { display: grid; gap: 6px; }
+  .preview-server { margin: 0; overflow-wrap: anywhere; color: var(--text-secondary); }
   .preview-pages { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); }
   .preview-pages span { margin-inline-end: auto; }
   label { display: grid; gap: 6px; color: var(--text-secondary); }
