@@ -1442,14 +1442,16 @@
       <div class="aside-heading">
         <span class="aside-title"><Folder size={14} aria-hidden="true" />Collections</span>
         <div class="collection-actions">
+          <Button variant="ghost" size="icon-sm" aria-label="New collection" title="New collection" disabled={workspaceBusy || chunkLoading}
+            onclick={(event) => beginCreate('collection', '', event.currentTarget)}><FolderPlus aria-hidden="true" /></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="Open collection" title="Open collection" disabled={workspaceBusy || chunkLoading}
+            onclick={async (event) => { const trigger = event.currentTarget; await open(); await tick(); trigger.focus(); }}><FolderOpen aria-hidden="true" /></Button>
           <DropdownMenu.Root>
             <DropdownMenu.Trigger bind:ref={collectionActionsTrigger} class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} aria-label="Collection actions" title="Collection actions" disabled={workspaceBusy || chunkLoading}>
               <Ellipsis aria-hidden="true" />
             </DropdownMenu.Trigger>
             <DropdownMenu.Content class="tree-menu motion-reduce:animate-none" align="end" sideOffset={6}
-              onCloseAutoFocus={(event) => { if (creation || postmanImportOpen || loading) event.preventDefault(); }}>
-              <DropdownMenu.Item class="tree-menu-item" onSelect={() => beginCreate('collection', '', collectionActionsTrigger ?? undefined)}><FolderPlus size={14} aria-hidden="true" />New collection</DropdownMenu.Item>
-              <DropdownMenu.Item class="tree-menu-item" onSelect={async () => { await open(); await tick(); collectionActionsTrigger?.focus(); }}><FolderOpen size={14} aria-hidden="true" />Open collection</DropdownMenu.Item>
+              onCloseAutoFocus={(event) => { if (creation || postmanImportOpen) event.preventDefault(); }}>
               <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger class="tree-menu-item"><FileInput size={14} aria-hidden="true" />Import</DropdownMenu.SubTrigger>
                 <DropdownMenu.SubContent class="tree-menu motion-reduce:animate-none" sideOffset={6}>
