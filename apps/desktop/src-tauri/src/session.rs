@@ -438,7 +438,7 @@ impl Session {
         }
         if tokio::fs::canonicalize(&root)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("Could not access the collection folder ({})", error.kind()))?
             != root
         {
             return Err("Collection folder now points to a different location".into());
@@ -1288,7 +1288,7 @@ impl Session {
                     load_request(root.unwrap(), &input.path, input.environment.as_deref()).await?
                 };
                 if let Some(revision) = input.revision.filter(|_|!transient) {
-                    let (_, original, edited) = self.draft(revision, &input.edits).map_err(|_| nimblepost_core::Error::Config { path: loaded.request.path().into(), field: "draft".into(), message: "El borrador no admite ejecución; guarda o recarga" })?;
+                    let (_, original, edited) = self.draft(revision, &input.edits).map_err(|_| nimblepost_core::Error::Config { path: loaded.request.path().into(), field: "draft".into(), message: "This draft cannot be sent. Save it or reload from disk." })?;
                     if loaded.request.path() != original.path() || loaded.request.original() != original.original() { return Err(nimblepost_core::Error::Conflict { path: original.path().into(), temporary: None }); }
                     loaded.request = edited;
                 }

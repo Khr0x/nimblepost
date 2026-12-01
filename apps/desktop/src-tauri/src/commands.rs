@@ -9,6 +9,19 @@ use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command]
+pub(crate) async fn preview_curl_import(
+    source: String,
+) -> Result<nimblepost_core::CurlImport, nimblepost_core::CurlImportError> {
+    tauri::async_runtime::spawn_blocking(move || nimblepost_core::preview_curl_import(&source))
+        .await
+        .map_err(|_| nimblepost_core::CurlImportError {
+            code: "internal",
+            argument: None,
+            message: "The import preview could not be prepared.",
+        })?
+}
+
+#[tauri::command]
 pub(crate) async fn git_operation(
     input: git::Request,
     session: State<'_, Session>,

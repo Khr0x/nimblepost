@@ -46,8 +46,8 @@ fn parse_variable(text: &str) -> std::result::Result<(String, String), String> {
 async fn main() -> ExitCode {
     match run(Args::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Error::Cancelled) => {
-            eprintln!("Petición cancelada");
+        Err(error @ Error::Cancelled) => {
+            eprintln!("{error}");
             ExitCode::from(130)
         }
         Err(error) => {
@@ -71,7 +71,7 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
             return Err(Error::Config {
                 path: request,
                 field: "--var".into(),
-                message: "Variable duplicada",
+                message: "Duplicate variable",
             });
         }
     }
@@ -80,13 +80,13 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
         let value = std::env::var(variable).map_err(|_| Error::Config {
             path: request.clone(),
             field: "--secret-env".into(),
-            message: "La variable de entorno indicada no contiene un string disponible",
+            message: "The specified environment variable is missing or is not valid Unicode",
         })?;
         if secrets.insert(name, value).is_some() {
             return Err(Error::Config {
                 path: request.clone(),
                 field: "--secret-env".into(),
-                message: "Secreto duplicado",
+                message: "Duplicate secret",
             });
         }
     }

@@ -41,5 +41,5 @@ export function editRequestUrl(draft: Draft, text: string) {
   params.push(...pending);
   const url = base + fragment;
   if (draft.value.http?.url !== url) editDraft(draft, ['http', 'url'], url);
-  if (JSON.stringify(rows) !== JSON.stringify(params)) editDraft(draft, ['http', 'params'], params);
+  if (JSON.stringify(rows) !== JSON.stringify(params)) editDraft(draft, ['http', 'params'], params.length ? params : null);
 }

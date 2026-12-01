@@ -70,10 +70,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, kind } => {
-                write!(f, "No se pudo acceder a {} ({kind:?})", path.display())
+                write!(f, "Could not access {} ({kind:?})", path.display())
             }
             Self::Yaml { path, line, column } => {
-                write!(f, "YAML inválido en {}:{line}:{column}", path.display())
+                write!(f, "Invalid YAML at {}:{line}:{column}", path.display())
             }
             Self::Config {
                 path,
@@ -81,34 +81,33 @@ impl fmt::Display for Error {
                 message,
             } => write!(f, "{} · {field}: {message}", path.display()),
             Self::MissingVariable { name, field } => {
-                write!(f, "Variable '{name}' ausente en {field}")
+                write!(f, "Variable '{name}' is missing in {field}")
             }
-            Self::Cancelled => f.write_str("Petición cancelada"),
+            Self::Cancelled => f.write_str("Request canceled"),
             Self::Timeout { timeout_ms } => {
-                write!(f, "La petición superó el timeout de {timeout_ms} ms")
+                write!(f, "Request timed out after {timeout_ms} ms")
             }
             Self::Network(NetworkError::Connect) => {
-                f.write_str("No se pudo conectar con el servidor (DNS, TCP o TLS)")
+                f.write_str("Could not connect to the server (DNS, TCP, or TLS)")
             }
             Self::Network(NetworkError::Redirect) => {
-                f.write_str("Redirección rechazada o límite de redirecciones superado")
+                f.write_str("Redirect rejected or redirect limit exceeded")
             }
             Self::Network(NetworkError::Response) => {
-                f.write_str("No se pudo completar la lectura de la respuesta")
+                f.write_str("Could not finish reading the response")
             }
-            Self::Network(NetworkError::Transport) => f.write_str("Falló el transporte HTTP"),
-            Self::BodyTooLarge { limit } => write!(
-                f,
-                "La respuesta supera el límite en memoria de {limit} bytes"
-            ),
+            Self::Network(NetworkError::Transport) => f.write_str("HTTP transport failed"),
+            Self::BodyTooLarge { limit } => {
+                write!(f, "Response exceeds the in-memory limit of {limit} bytes")
+            }
             Self::Conflict { path, temporary } => {
                 write!(
                     f,
-                    "Conflicto: {} cambió o fue eliminado. Recarga antes de guardar",
+                    "Conflict: {} changed or was deleted. Reload before saving.",
                     path.display()
                 )?;
                 if let Some(file) = temporary {
-                    write!(f, ". Borrador conservado en {}", file.display())?;
+                    write!(f, " Draft preserved at {}", file.display())?;
                 }
                 Ok(())
             }

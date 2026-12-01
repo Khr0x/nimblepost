@@ -2,16 +2,17 @@
   import { tick } from 'svelte';
   import { recordStage } from '../../desktop/native-profile';
   import { Button } from '$lib/components/ui/button';
-  import { ChevronLeft, ChevronRight, GitCompareArrows, Plus, X } from '@lucide/svelte';
+  import { ChevronLeft, ChevronRight, Database, GitCompareArrows, History, Plus, Settings2, X } from '@lucide/svelte';
   import type { Draft } from './draft';
   import type { RequestTab } from './request-tabs';
 
-  let { tabs, activeId, draft, gitTabs, activeGitRoot, disabled = false, visible = true,
-    onactivate, onclose, onnew, onactivategit, onclosegit }: {
+  const toolIcons = { git: GitCompareArrows, history: History, environments: Database, defaults: Settings2 };
+  let { tabs, activeId, draft, toolTabs, activeToolId, disabled = false, visible = true,
+    onactivate, onclose, onnew, onactivatetool, onclosetool }: {
     tabs: RequestTab[]; activeId: number; draft: Draft | null; disabled?: boolean; visible?: boolean;
-    gitTabs: { id: string; collection: { root: string; name: string } }[]; activeGitRoot: string | null;
-    onactivate: (id: number) => Promise<void>; onclose: (id: number) => Promise<void>; onnew: () => Promise<void>;
-    onactivategit: (root: string) => Promise<void>; onclosegit: (root: string) => Promise<void>;
+    toolTabs: { id: string; kind: keyof typeof toolIcons; label: string; title: string; dirty?: boolean }[]; activeToolId: string | null;
+    onactivate: (id: number) => Promise<void>; onclose: (id: number) => Promise<void>; onnew: (event: MouseEvent) => void;
+    onactivatetool: (id: string) => Promise<void>; onclosetool: (id: string) => Promise<void>;
   } = $props();
   const isEdited = $derived(!!draft?.edits.length);
   let requestTabsList = $state<HTMLDivElement | null>(null);
@@ -38,7 +39,7 @@
   }
   $effect(() => {
     const list = requestTabsList;
-    const id = activeGitRoot ? gitTabs.find(tab => tab.collection.root === activeGitRoot)?.id : activeId;
+    const id = activeToolId ?? activeId;
     if (!list || !visible) return;
     void (async () => {
       await tick();
@@ -63,25 +64,37 @@
       <legend class="sr-only">Open workspace tabs</legend>
       {#each tabs as item (item.id)}
         {@const current = item.id === activeId}
-        {@const active = current && activeGitRoot === null}
+        {@const active = current && activeToolId === null}
         {@const value = current ? draft?.value : item.draft.value}
         {@const name = value?.info?.name ?? 'Untitled'}
+        {@const dirty = current ? isEdited : !!item.draft.edits.length}
+        {@const status = dirty ? ' · Unsaved changes' : ''}
         <div class="request-document" class:active data-tab-id={item.id}>
-          <Button variant="ghost" class="request-tab-trigger" title={name} aria-label={`Open request tab ${item.id}: ${name}`} aria-pressed={active} onclick={() => onactivate(item.id)}><span class="http-method" data-method={value?.http?.method ?? 'GET'}>{value?.http?.method ?? 'GET'}</span><span class="request-tab-name">{name}</span>{#if current ? isEdited : item.draft.edits.length}<span class="request-dirty" aria-label="Unsaved changes"></span>{/if}</Button>
-          <Button variant="ghost" class="request-tab-close" aria-label={`Close request tab ${item.id}: ${name}`} title="Close tab" onclick={() => onclose(item.id)}><X size={12} aria-hidden="true" /></Button>
+          <Button variant="ghost" class="request-tab-trigger" title={name + status}
+            aria-label={`Open request tab ${item.id}: ${name}${status}`}
+            aria-pressed={active} onclick={() => onactivate(item.id)}>
+            <span class="http-method" data-method={value?.http?.method ?? 'GET'}>{value?.http?.method ?? 'GET'}</span>
+            <span class="request-tab-name">{name}</span>
+          </Button>
+          <Button variant="ghost" class="request-tab-close" data-dirty={dirty || undefined}
+            aria-label={`Close request tab ${item.id}: ${name}`} title={dirty ? 'Close tab · Unsaved changes' : 'Close tab'}
+            onclick={() => onclose(item.id)}><X size={12} aria-hidden="true" /></Button>
         </div>
       {/each}
-      {#each gitTabs as item (item.id)}
-        {@const active = item.collection.root === activeGitRoot}
+      {#each toolTabs as item (item.id)}
+        {@const active = item.id === activeToolId}
+        {@const Icon = toolIcons[item.kind]}
+        {@const status = item.dirty ? ' · Unsaved changes' : ''}
         <div class="request-document" class:active data-tab-id={item.id}>
           <Button variant="ghost" class="request-tab-trigger" id={item.id + '-tab'} aria-controls={item.id}
-            title={'Git Changes · ' + item.collection.name} aria-label={'Open Git Changes for ' + item.collection.name}
-            aria-pressed={active} onclick={() => onactivategit(item.collection.root)}>
-            <GitCompareArrows size={14} aria-hidden="true" />
-            <span class="request-tab-name">Git Changes{gitTabs.length > 1 ? ' · ' + item.collection.name : ''}</span>
+            title={item.title + status} aria-label={'Open ' + item.title + status}
+            aria-pressed={active} onclick={() => onactivatetool(item.id)}>
+            <Icon size={14} aria-hidden="true" />
+            <span class="request-tab-name">{item.label}</span>
           </Button>
-          <Button variant="ghost" class="request-tab-close" aria-label={'Close Git Changes for ' + item.collection.name}
-            title="Close tab" onclick={() => onclosegit(item.collection.root)}><X size={12} aria-hidden="true" /></Button>
+          <Button variant="ghost" class="request-tab-close" data-dirty={item.dirty || undefined}
+            aria-label={'Close ' + item.title} title={item.dirty ? 'Close tab · Unsaved changes' : 'Close tab'}
+            onclick={() => onclosetool(item.id)}><X size={12} aria-hidden="true" /></Button>
         </div>
       {/each}
     </fieldset>
@@ -92,5 +105,5 @@
       <Button variant="ghost" size="icon-sm" class="size-[28px] text-muted-foreground" aria-label="Scroll tabs right" title="Next tabs" disabled={!tabsCanScrollRight} onclick={() => scrollRequestTabs(1)}><ChevronRight aria-hidden="true" /></Button>
     </div>
   {/if}
-  <Button variant="ghost" size="icon-sm" class="size-[28px] shrink-0 text-muted-foreground" aria-label="New request" title="New untitled request" {disabled} onclick={onnew}><Plus aria-hidden="true" /></Button>
+  <Button variant="ghost" size="icon-sm" class="size-[28px] shrink-0 text-muted-foreground" aria-label="New request" title="New request" {disabled} onclick={onnew}><Plus aria-hidden="true" /></Button>
 </nav>

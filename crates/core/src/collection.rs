@@ -63,7 +63,7 @@ impl Document {
         let path = path.into();
         let source = source.into();
         if source.len() > MAX_YAML_BYTES {
-            return Err(Error::config(path, "yaml", "El archivo supera 8 MiB"));
+            return Err(Error::config(path, "yaml", "File exceeds 8 MiB"));
         }
         // Scan before allocating the tree: reject alias expansion and deep nesting.
         let mut scanner = Scanner::new(source.chars());
@@ -77,11 +77,11 @@ impl Document {
                     return Err(Error::config(
                         path,
                         "yaml",
-                        "Anchors, aliases y tags no están soportados",
+                        "YAML anchors, aliases, and tags are unsupported",
                     ));
                 }
                 TokenType::VersionDirective(major, minor) if (major, minor) != (1, 2) => {
-                    return Err(Error::config(path, "yaml", "Se requiere YAML 1.2"));
+                    return Err(Error::config(path, "yaml", "YAML 1.2 is required"));
                 }
                 TokenType::BlockMappingStart
                 | TokenType::BlockSequenceStart
@@ -89,7 +89,7 @@ impl Document {
                 | TokenType::FlowSequenceStart => {
                     depth += 1;
                     if depth > 64 {
-                        return Err(Error::config(path, "yaml", "La profundidad máxima es 64"));
+                        return Err(Error::config(path, "yaml", "Maximum depth is 64"));
                     }
                 }
                 TokenType::BlockEnd | TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => {
@@ -107,12 +107,12 @@ impl Document {
             return Err(Error::config(
                 path,
                 "yaml",
-                "Se requiere exactamente un documento YAML",
+                "Exactly one YAML document is required",
             ));
         }
         let value = json_value(docs.remove(0), &path)?;
         if !value.is_object() {
-            return Err(Error::config(path, "yaml", "La raíz debe ser un objeto"));
+            return Err(Error::config(path, "yaml", "The root must be an object"));
         }
         Ok(Self {
             path,
@@ -136,10 +136,10 @@ impl Document {
             .await
             .map_err(|error| Error::io(path, error))?;
         if bytes.len() > MAX_YAML_BYTES {
-            return Err(Error::config(path, "yaml", "El archivo supera 8 MiB"));
+            return Err(Error::config(path, "yaml", "File exceeds 8 MiB"));
         }
         let source = String::from_utf8(bytes)
-            .map_err(|_| Error::config(path, "yaml", "Se requiere UTF-8"))?;
+            .map_err(|_| Error::config(path, "yaml", "UTF-8 encoding is required"))?;
         Self::from_yaml(path, source)
     }
 
@@ -155,7 +155,7 @@ impl Document {
             Error::config(
                 &self.path,
                 error.instance_path().to_string(),
-                "Campo incompatible con el esquema OpenCollection 1.0.0",
+                "Field is incompatible with the OpenCollection 1.0.0 schema",
             )
         })
     }
@@ -169,7 +169,7 @@ impl Document {
             .iter_errors(&self.value)
             .map(|error| {
                 format!(
-                    "{}: campo incompatible con OpenCollection",
+                    "{}: Field is incompatible with OpenCollection 1.0.0",
                     error.instance_path()
                 )
             })
@@ -210,7 +210,9 @@ fn json_value(node: Yaml, path: &Path) -> Result<Value> {
                 .parse::<f64>()
                 .ok()
                 .and_then(serde_json::Number::from_f64)
-                .ok_or_else(|| Error::config(path, "yaml", "Número no representable como JSON"))?,
+                .ok_or_else(|| {
+                    Error::config(path, "yaml", "Number cannot be represented in JSON")
+                })?,
         ),
         Yaml::Array(values) => Value::Array(
             values
@@ -222,20 +224,20 @@ fn json_value(node: Yaml, path: &Path) -> Result<Value> {
             let mut map = Map::new();
             for (key, value) in values {
                 let Yaml::String(key) = key else {
-                    return Err(Error::config(path, "yaml", "Las keys deben ser strings"));
+                    return Err(Error::config(path, "yaml", "Keys must be strings"));
                 };
                 if key == "<<" {
                     return Err(Error::config(
                         path,
                         "yaml",
-                        "Merge keys no están soportadas",
+                        "YAML merge keys are unsupported",
                     ));
                 }
                 map.insert(key, json_value(value, path)?);
             }
             Value::Object(map)
         }
-        _ => return Err(Error::config(path, "yaml", "Nodo YAML no soportado")),
+        _ => return Err(Error::config(path, "yaml", "Unsupported YAML node")),
     })
 }
 
@@ -300,7 +302,7 @@ pub async fn load_request(
         return Err(Error::config(
             relative,
             "path",
-            "La petición debe ser una ruta relativa dentro de la colección",
+            "Request path must be relative to the collection root",
         ));
     }
     if relative.components().any(|c| {
@@ -315,7 +317,7 @@ pub async fn load_request(
         return Err(Error::config(
             relative,
             "path",
-            "Esta ruta no es un archivo de petición",
+            "This path does not point to a request file",
         ));
     }
     let collection = read_collection(&root).await?;
@@ -355,13 +357,13 @@ pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
     let collection = read_within(root, Path::new("opencollection.yml")).await?;
     collection.validate(DocumentKind::Collection)?;
     if collection.value["opencollection"] != "1.0.0" {
-        return Err(collection.error("opencollection", "Se requiere la versión string 1.0.0"));
+        return Err(collection.error("opencollection", "Version must be the string 1.0.0"));
     }
     if collection.value["info"]["name"]
         .as_str()
         .is_none_or(str::is_empty)
     {
-        return Err(collection.error("info.name", "El nombre de colección es obligatorio"));
+        return Err(collection.error("info.name", "Collection name is required"));
     }
     for key in collection.value.as_object().unwrap().keys() {
         if ![
@@ -376,7 +378,7 @@ pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
         ]
         .contains(&key.as_str())
         {
-            return Err(collection.error(key, "Campo raíz no soportado para ejecución"));
+            return Err(collection.error(key, "Root field is unsupported for execution"));
         }
     }
     if collection.value["bundled"] == true
@@ -385,7 +387,7 @@ pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
     {
         return Err(collection.error(
             "bundled/items",
-            "Esta API ejecuta colecciones filesystem; bundled y layouts mixtos están pendientes",
+            "Only filesystem collections can be executed. Bundled and mixed layouts are unsupported.",
         ));
     }
     reject_active(
@@ -405,7 +407,7 @@ pub async fn read_within(root: &Path, relative: &Path) -> Result<Document> {
         return Err(Error::config(
             path,
             "path",
-            "La ruta sale de la raíz abierta",
+            "Path is outside the open collection root",
         ));
     }
     Document::read(resolved).await
@@ -434,7 +436,7 @@ pub async fn load_defaults(root: &Path, folder: &Path) -> Result<DefaultsDocumen
         return Err(Error::config(
             folder,
             "folder",
-            "Carpeta relativa no autorizada",
+            "Relative folder path is not allowed",
         ));
     }
     let directory = tokio::fs::canonicalize(root.join(folder))
@@ -444,7 +446,7 @@ pub async fn load_defaults(root: &Path, folder: &Path) -> Result<DefaultsDocumen
         return Err(Error::config(
             folder,
             "folder",
-            "La carpeta sale de la raíz abierta",
+            "Folder is outside the open collection root",
         ));
     }
     let collection = read_within(&root, Path::new("opencollection.yml")).await?;
@@ -453,7 +455,10 @@ pub async fn load_defaults(root: &Path, folder: &Path) -> Result<DefaultsDocumen
         || nonempty(&collection.value["items"])
         || nonempty(&collection.value["config"]["environments"])
     {
-        return Err(collection.error("opencollection", "Se requieren defaults filesystem 1.0.0"));
+        return Err(collection.error(
+            "opencollection",
+            "OpenCollection 1.0.0 filesystem defaults are required",
+        ));
     }
     let mut documents = vec![collection];
     let mut relative = PathBuf::new();
@@ -504,13 +509,19 @@ pub async fn load_environment(root: &Path, name: &str) -> Result<Document> {
         doc.validate(DocumentKind::Environment)?;
         let doc_name = doc.value["name"].as_str().unwrap();
         if doc_name.is_empty() || !names.insert(doc_name.to_owned()) {
-            return Err(doc.error("name", "Nombre de environment vacío o duplicado"));
+            return Err(doc.error("name", "Environment name is empty or already used"));
         }
         if doc_name == name {
             selected = Some(doc);
         }
     }
-    selected.ok_or_else(|| Error::config(dir, "environment", "El environment solicitado no existe"))
+    selected.ok_or_else(|| {
+        Error::config(
+            dir,
+            "environment",
+            "The requested environment does not exist",
+        )
+    })
 }
 
 pub(crate) fn nonempty(value: &Value) -> bool {
@@ -531,7 +542,7 @@ pub(crate) fn reject_active(doc: &Document, value: &Value, keys: &[&str]) -> Res
             nonempty(field)
         };
         if active {
-            return Err(doc.error(key, "Configuración activa aún no soportada"));
+            return Err(doc.error(key, "Enabled setting is unsupported"));
         }
     }
     Ok(())

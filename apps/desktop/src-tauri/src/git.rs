@@ -105,6 +105,39 @@ pub(crate) enum Action {
         message: String,
         revision: String,
     },
+    SwitchBranch {
+        branch: String,
+        create: bool,
+        revision: String,
+    },
+    DeleteBranch {
+        branch: String,
+        oid: String,
+        revision: String,
+    },
+    Fetch {
+        remote: String,
+        #[serde(default)]
+        prune: bool,
+        revision: String,
+    },
+    Pull {
+        revision: String,
+    },
+    Push {
+        remote: String,
+        destination: String,
+        revision: String,
+    },
+}
+
+impl Action {
+    fn uses_remote(&self) -> bool {
+        matches!(
+            self,
+            Self::Fetch { .. } | Self::Pull { .. } | Self::Push { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -121,13 +154,52 @@ pub(crate) struct Status {
     branch: Option<String>,
     head_oid: Option<String>,
     revision: String,
+    sync_revision: String,
     entries: Vec<Entry>,
     outside_staged_count: usize,
     mutation_block: Option<Error>,
     commit_block: Option<Error>,
+    upstream: Option<String>,
+    ahead: usize,
+    behind: usize,
+    sync: Option<SyncState>,
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncState {
+    branches: Vec<LocalBranch>,
+    remotes: Vec<String>,
+    remote_branches: Option<Vec<RemoteBranchGroup>>,
+    upstream: Option<UpstreamBranch>,
+    upstream_block: Option<Error>,
+    worktree_block: Option<Error>,
+    remote_block: Option<Error>,
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteBranchGroup {
+    remote: String,
+    branches: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalBranch {
+    name: String,
+    oid: String,
+    upstream_gone: bool,
+    checked_out: bool,
+    merged: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct UpstreamBranch {
+    remote: String,
+    branch: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
     path: String,
@@ -160,6 +232,11 @@ pub(crate) enum Reply {
         issue: Option<Error>,
         selection_stable: bool,
     },
+    Sync {
+        status: Option<Status>,
+        issue: Option<Error>,
+        worktree_changed: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -187,11 +264,13 @@ async fn run(
 ) -> Result<Reply> {
     let directory = repository::find(root)?;
     let hooks = tempfile::tempdir().map_err(|_| Error::io())?;
-    let duration = Duration::from_secs(if matches!(action, Action::Commit { .. }) {
-        60
-    } else {
-        10
-    });
+    let duration = Duration::from_secs(
+        if action.uses_remote() || matches!(action, Action::Commit { .. }) {
+            60
+        } else {
+            10
+        },
+    );
     let git = process::Git::new(executable, &directory, hooks.path(), token, duration);
     repository::Repo::new(root, &git)?.execute(action).await
 }

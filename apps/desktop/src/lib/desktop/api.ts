@@ -18,6 +18,14 @@ export interface RequestInspection { request: RequestInfo; changed: boolean | nu
 export interface FieldEdit { path: string[]; value: unknown }
 export interface RequestInfo { name: string; method: string; url: string; revision: number; document: Record<string, any>; diagnostics: string[] }
 export interface RequestSummary { name: string; method: string }
+export interface CurlImport {
+  document: {
+    info: { name: string; type: 'http' };
+    http: { method: string; url: string; headers?: { name: string; value: string }[]; body?: { type: 'text' | 'json' | 'xml'; data: string } };
+    settings: { followRedirects: false };
+  };
+  omittedCredentials: number[];
+}
 export interface DefaultsSource { path: string; headers: { name: string; disabled: boolean }[]; variables: { name: string; disabled: boolean }[]; auth: string | null }
 export interface DefaultsView { path: string; document: RequestInfo; ancestors: DefaultsSource[]; missing: boolean }
 export interface VariablePreview { name: string; value: string | null; scope: string; path: string; secret: boolean }
@@ -33,9 +41,17 @@ export interface RenameRequestInput { revision: number; name: string; fileName: 
 export interface RequestUpdate { collection: Collection; path: string; request: RequestInfo }
 export interface GitIssue { code: string; message: string }
 export interface GitEntry { path: string; index: string; worktree: string; conflict: boolean; blockedReason: string | null }
+export interface GitLocalBranch { name: string; oid: string; upstreamGone: boolean; checkedOut: boolean; merged: boolean }
 export interface GitStatus {
-  repoRoot: string; branch: string | null; headOid: string | null; revision: string;
+  repoRoot: string; branch: string | null; headOid: string | null; revision: string; syncRevision: string;
   entries: GitEntry[]; outsideStagedCount: number; mutationBlock: GitIssue | null; commitBlock: GitIssue | null;
+  upstream: string | null; ahead: number; behind: number;
+  sync: {
+    branches: GitLocalBranch[]; remotes: string[]; upstream: { remote: string; branch: string } | null;
+    remoteBranches: { remote: string; branches: string[] }[] | null;
+    upstreamBlock: GitIssue | null;
+    worktreeBlock: GitIssue | null; remoteBlock: GitIssue | null;
+  } | null;
 }
 export type GitSide = 'index' | 'worktree';
 export type GitAction =
@@ -44,16 +60,23 @@ export type GitAction =
   | { kind: 'stage'; path: string; revision: string; fileRevision: string; replacePartial: boolean }
   | { kind: 'stagePaths'; paths: string[]; revision: string }
   | { kind: 'unstage'; paths: string[]; revision: string }
-  | { kind: 'commit'; paths: string[]; message: string; revision: string };
+  | { kind: 'commit'; paths: string[]; message: string; revision: string }
+  | { kind: 'switchBranch'; branch: string; create: boolean; revision: string }
+  | { kind: 'deleteBranch'; branch: string; oid: string; revision: string }
+  | { kind: 'fetch'; remote: string; prune?: boolean; revision: string }
+  | { kind: 'pull'; revision: string }
+  | { kind: 'push'; remote: string; destination: string; revision: string };
 export type GitReply =
   | { kind: 'status'; status: GitStatus }
   | { kind: 'diff'; text: string | null; binary: boolean; fileRevision: string | null }
-  | { kind: 'mutation'; status: GitStatus | null; effect: 'applied' | 'notApplied' | 'unknown'; oid: string | null; branch: string | null; issue: GitIssue | null; selectionStable: boolean };
+  | { kind: 'mutation'; status: GitStatus | null; effect: 'applied' | 'notApplied' | 'unknown'; oid: string | null; branch: string | null; issue: GitIssue | null; selectionStable: boolean }
+  | { kind: 'sync'; status: GitStatus | null; issue: GitIssue | null; worktreeChanged: boolean };
 
 let gitOperationId = 0;
 export function nextGitOperationId() { return ++gitOperationId; }
 
 export const api = {
+  previewCurlImport: (source: string) => invoke<CurlImport>('preview_curl_import', { source }),
   git: (root: string, operationId: number, action: GitAction) => invoke<GitReply>('git_operation', { input: { root, operationId, action } }),
   cancelGit: (operationId: number) => invoke<void>('git_cancel', { operationId }),
   recovery: () => invoke<RecoveryView>('read_recovery'),

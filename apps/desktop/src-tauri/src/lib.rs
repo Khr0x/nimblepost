@@ -50,6 +50,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::preview_curl_import,
             commands::read_workspace,
             commands::refresh_collections,
             commands::inspect_request,

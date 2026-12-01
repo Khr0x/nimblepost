@@ -61,11 +61,8 @@ impl Variables {
             context,
         )?;
         for (name, value) in &context.overrides {
-            validate_name(name).map_err(|_| {
-                loaded
-                    .request
-                    .error("overrides", "Nombre de variable inválido")
-            })?;
+            validate_name(name)
+                .map_err(|_| loaded.request.error("overrides", "Invalid variable name"))?;
             let secret = resolver.values.get(name).is_some_and(|v| v.origin.secret)
                 || context.secrets.contains_key(name);
             resolver.values.insert(
@@ -125,21 +122,19 @@ impl Variables {
             }
             let name = item["name"]
                 .as_str()
-                .ok_or_else(|| doc.error("variables.name", "Nombre de variable obligatorio"))?;
+                .ok_or_else(|| doc.error("variables.name", "Variable name is required"))?;
             validate_name(name)
-                .map_err(|_| doc.error("variables.name", "Nombre de variable inválido"))?;
+                .map_err(|_| doc.error("variables.name", "Invalid variable name"))?;
             if !seen.insert(name) {
                 return Err(doc.error(
                     "variables.name",
-                    "Variable activa duplicada en el mismo scope",
+                    "Duplicate enabled variable in the same scope",
                 ));
             }
             let secret = item["secret"] == true;
             let value = if secret {
                 if item["type"] != "string" {
-                    return Err(
-                        doc.error("variables.type", "Solo secretos string están soportados")
-                    );
+                    return Err(doc.error("variables.type", "Only string secrets are supported"));
                 }
                 context.secrets.get(name).cloned()
             } else if let Some(value) = item["value"].as_str() {
@@ -148,13 +143,13 @@ impl Variables {
                 Some(
                     item["value"]["data"]
                         .as_str()
-                        .ok_or_else(|| doc.error("variables.value.data", "Se requiere string"))?
+                        .ok_or_else(|| doc.error("variables.value.data", "A string is required"))?
                         .to_owned(),
                 )
             } else {
                 return Err(doc.error(
                     "variables.value",
-                    "Solo valores string sin variantes están soportados",
+                    "Only string values without variants are supported",
                 ));
             };
             self.values.insert(
@@ -173,11 +168,13 @@ impl Variables {
     }
 
     pub(crate) fn interpolate(&self, input: &str, field: &str) -> Result<String> {
+        // Adjacent closing braces are ordinary data in a body, including nested JSON.
+        let strict_closing_braces = field != "http.body.data";
         let mut rest = input;
         let mut output = String::new();
         while let Some(start) = rest.find("{{") {
             let prefix = &rest[..start];
-            if prefix.contains("}}") {
+            if strict_closing_braces && prefix.contains("}}") {
                 return Err(Error::config("", field, "Placeholder mal formado"));
             }
             output.push_str(prefix);
@@ -187,7 +184,7 @@ impl Variables {
                 .ok_or_else(|| Error::config("", field, "Placeholder sin cierre"))?;
             let name = tail[..end].trim();
             validate_name(name)
-                .map_err(|_| Error::config("", field, "Nombre de placeholder inválido"))?;
+                .map_err(|_| Error::config("", field, "Invalid placeholder name"))?;
             let value = self
                 .values
                 .get(name)
@@ -200,13 +197,13 @@ impl Variables {
                 return Err(Error::config(
                     "",
                     field,
-                    "Variables recursivas no están soportadas",
+                    "Recursive variables are unsupported",
                 ));
             }
             output.push_str(value);
             rest = &tail[end + 2..];
         }
-        if rest.contains("}}") {
+        if strict_closing_braces && rest.contains("}}") {
             return Err(Error::config("", field, "Placeholder mal formado"));
         }
         output.push_str(rest);

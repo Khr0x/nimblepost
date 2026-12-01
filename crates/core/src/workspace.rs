@@ -26,14 +26,14 @@ impl Document {
     pub fn request_info(&self) -> Result<RequestInfo> {
         self.validate(DocumentKind::HttpRequest)?;
         if self.value["info"]["type"] != "http" {
-            return Err(self.error("info.type", "Se requiere una petición HTTP"));
+            return Err(self.error("info.type", "An HTTP request is required"));
         }
         let required = |key: &str| {
             self.value["http"][key]
                 .as_str()
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| self.error(key, "Campo HTTP obligatorio"))
+                .ok_or_else(|| self.error(key, "Required HTTP field is missing"))
         };
         Ok(RequestInfo {
             name: self.value["info"]["name"]
@@ -58,7 +58,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
     let mut folders = vec![(root.clone(), 0)];
     while let Some((folder, depth)) = folders.pop() {
         if depth > 64 {
-            return Err(Error::config(folder, "tree", "La profundidad máxima es 64"));
+            return Err(Error::config(folder, "tree", "Maximum depth is 64"));
         }
         let mut entries = tokio::fs::read_dir(&folder)
             .await
@@ -103,7 +103,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                         let name = doc.value["name"].as_str().unwrap();
                         if name.is_empty() || !environments.insert(name.to_owned()) {
                             return Err(
-                                doc.error("name", "Nombre de environment vacío o duplicado")
+                                doc.error("name", "Environment name is empty or already used")
                             );
                         }
                     }
@@ -113,7 +113,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                         return Err(Error::config(
                             &root,
                             "tree",
-                            "Esta versión indexa hasta 10,000 carpetas",
+                            "This version indexes up to 10,000 folders",
                         ));
                     }
                     folders.push((path, depth + 1));
@@ -127,7 +127,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                     return Err(Error::config(
                         &root,
                         "tree",
-                        "Esta versión indexa hasta 10,000 archivos YAML",
+                        "This version indexes up to 10,000 YAML files",
                     ));
                 }
             }
@@ -149,7 +149,7 @@ fn relative_path(root: &Path, path: &Path) -> Result<String> {
         .strip_prefix(root)
         .unwrap()
         .to_str()
-        .ok_or_else(|| Error::config(path, "path", "Se requiere una ruta UTF-8"))?
+        .ok_or_else(|| Error::config(path, "path", "A UTF-8 path is required"))?
         .replace('\\', "/"))
 }
 
