@@ -771,12 +771,25 @@ fn wrapper(fixture: &Fixture, script: &str) -> PathBuf {
     fs::write(
         &path,
         format!(
-            "#!/bin/sh\nreal='{}'\n{script}\nexec \"$real\" \"$@\"\n",
+            "#!/bin/sh\n[ \"$1\" = --fixture-check ] && exit 0\nreal='{}'\n{script}\nexec \"$real\" \"$@\"\n",
             fixture.executable.display()
         ),
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(target_os = "linux")]
+    // A concurrent fork can briefly hold the script's writable descriptor after fs::write.
+    for attempt in 0..=100 {
+        match Command::new(&path).arg("--fixture-check").status() {
+            Ok(status) if status.success() => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 100 =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => panic!("Git fixture wrapper could not start: {result:?}"),
+        }
+    }
     path
 }
 
@@ -1517,6 +1530,7 @@ async fn sync_create_branch_on_initial_and_detached_head_and_block_ongoing_opera
 #[tokio::test]
 async fn sync_lists_fetched_branches_by_remote_without_aliases() {
     let fixture = SyncFixture::new();
+    let source = fixture.work.root.to_str().unwrap();
     let upstream = fixture._remotes.path().join("upstream");
     let upstream = upstream.to_str().unwrap();
     let origin = fixture.remote.to_str().unwrap();
@@ -1524,15 +1538,22 @@ async fn sync_lists_fetched_branches_by_remote_without_aliases() {
         .work
         .git(&["init", "--bare", "-b", "main", upstream]);
     fixture.work.git(&["remote", "add", "upstream", upstream]);
+    // Seed the bare remotes without creating tracking refs in the checkout.
     fixture.work.git(&[
-        "push",
+        "--git-dir",
         origin,
-        "main",
-        "main:refs/heads/review/example-page",
+        "fetch",
+        source,
+        "refs/heads/main:refs/heads/main",
+        "refs/heads/main:refs/heads/review/example-page",
     ]);
-    fixture
-        .work
-        .git(&["push", upstream, "main:refs/heads/docs"]);
+    fixture.work.git(&[
+        "--git-dir",
+        upstream,
+        "fetch",
+        source,
+        "refs/heads/main:refs/heads/docs",
+    ]);
     fixture
         .work
         .git(&["update-ref", "refs/remotes/unconfigured/stale", "HEAD"]);
