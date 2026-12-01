@@ -8,7 +8,7 @@
   import { SIDEBAR_MIN_WIDTH, sidebarMaxWidth, clampSidebarWidth, readSidebarWidth, saveSidebarWidth } from '$lib/layout/sidebar';
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
   import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
-  import { fileTree, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
+  import { fileTree, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
   import PostmanImport from '$lib/features/collections/PostmanImport.svelte';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
   import { recordStage } from '$lib/desktop/native-profile';
@@ -24,7 +24,7 @@
   import ResponseText from '$lib/features/responses/ResponseText.svelte';
   import brandLight from './assets/nimblepost-glyph-light.svg';
   import brandDark from './assets/nimblepost-glyph-dark.svg';
-  import { Button } from '$lib/components/ui/button';
+  import { Button, buttonVariants } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
   import * as Breadcrumb from '$lib/components/ui/breadcrumb';
   import * as Dialog from '$lib/components/ui/dialog';
@@ -401,7 +401,7 @@
   const creationMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map(value => ({ value, label: value }));
   let creationUrl = $state('');
   let creationError = $state('');
-  let curlImportOpen = $state(false);
+  let curlImportOpen = $state<false | 'request' | 'menu'>(false);
   let creationDialog = $state<HTMLDivElement | null>(null);
   $effect(() => {
     if (!recoveryReady || recoveryBlocked || !workspace || loading || closingWindow) return;
@@ -553,6 +553,7 @@
     if (item && draft) Object.assign(item, { draft, environment, baseUrl, response, body, offset, decoder: response?.text ? decoder : undefined });
   }
   async function closeCurlImport() {
+    if (curlImportOpen === 'menu') { cancelCreation(); return; }
     curlImportOpen = false;
     await tick();
     creationDialog?.querySelector<HTMLElement>('[data-curl-import]')?.focus();
@@ -1255,21 +1256,25 @@
     if (result.requests.length) await select(path ?? (example ? (result.requests.find(path => path.endsWith('/list.yml')) ?? result.requests[0]) : result.requests[0]), true);
   }
   let postmanImportOpen = $state(false);
-  let postmanImportTrigger = $state<HTMLElement | null>(null);
-  function beginPostmanImport(event: MouseEvent) {
+  let importMenuTrigger = $state<HTMLButtonElement | null>(null);
+  function beginPostmanImport() {
     if (workspaceBusy || !canLeave()) return;
-    postmanImportTrigger = event.currentTarget as HTMLElement;
     postmanImportOpen = true;
+  }
+  function beginCurlImport() {
+    if (workspaceBusy || chunkLoading) return;
+    beginCreate('untitled-request', '', importMenuTrigger ?? undefined);
+    curlImportOpen = 'menu';
   }
   async function closePostmanImport() {
     postmanImportOpen = false;
-    await tick(); postmanImportTrigger?.focus();
+    await tick(); importMenuTrigger?.focus();
   }
   async function usePostmanImport(result: Collection) {
     postmanImportOpen = false;
     try { await useCollection(result, false, undefined, result.environments[0]); manageWorkspacesOpen = false; notice = 'Collection imported.'; }
     catch (issue) { error = String(issue); }
-    await tick(); postmanImportTrigger?.focus();
+    await tick(); importMenuTrigger?.focus();
   }
 
   async function create() {
@@ -1434,7 +1439,24 @@
   {#if recoveryWarning || watchWarning}<div>{#if recoveryWarning}<div class="error recovery-warning" role="alert">{recoveryWarning}</div>{/if}{#if watchWarning}<div class="error recovery-warning" role="alert">{watchWarning}</div>{/if}</div>{/if}
   <div class="workspace" class:resizing-sidebar={resizingSidebar} style:--sidebar-width={`${visibleSidebarWidth}px`}>
     <aside id="collection-sidebar">
-      <div class="aside-heading"><span class="aside-title"><Folder size={14} aria-hidden="true" />Collections</span><div class="collection-actions"><Button variant="ghost" size="icon-sm" aria-label="Refresh collections" title="Refresh collections from disk" onclick={() => queueExternalRefresh()} disabled={workspaceBusy}><RotateCcw aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="New collection" title="New collection" onclick={() => beginCreate('collection')} disabled={workspaceBusy}><FolderPlus aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="Open collection" title="Open collection" onclick={() => open()} disabled={workspaceBusy}><FolderOpen aria-hidden="true" /></Button><Button variant="ghost" size="icon-sm" aria-label="Import Postman" title="Import Postman" onclick={beginPostmanImport} disabled={workspaceBusy}><FileInput aria-hidden="true" /></Button></div></div>
+      <div class="aside-heading">
+        <span class="aside-title"><Folder size={14} aria-hidden="true" />Collections</span>
+        <div class="collection-actions">
+          <Button variant="ghost" size="icon-sm" aria-label="Refresh collections" title="Refresh collections from disk" onclick={() => queueExternalRefresh()} disabled={workspaceBusy}><RotateCcw aria-hidden="true" /></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="New collection" title="New collection" onclick={() => beginCreate('collection')} disabled={workspaceBusy}><FolderPlus aria-hidden="true" /></Button>
+          <Button variant="ghost" size="icon-sm" aria-label="Open collection" title="Open collection" onclick={() => open()} disabled={workspaceBusy}><FolderOpen aria-hidden="true" /></Button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger bind:ref={importMenuTrigger} class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} aria-label="Import" title="Import" disabled={workspaceBusy || chunkLoading}>
+              <FileInput aria-hidden="true" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content class="tree-menu min-w-[126px] motion-reduce:animate-none" align="end" sideOffset={6}
+              onCloseAutoFocus={(event) => { if (postmanImportOpen || curlImportOpen) event.preventDefault(); }}>
+              <DropdownMenu.Item class="tree-menu-item" onSelect={beginPostmanImport}><FolderOpen size={14} aria-hidden="true" />Postman</DropdownMenu.Item>
+              <DropdownMenu.Item class="tree-menu-item" onSelect={beginCurlImport}><ClipboardPaste size={14} aria-hidden="true" />cURL</DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
+        </div>
+      </div>
       <span class="sr-only" role="status">{busy ? 'Request in progress. Collections are temporarily unavailable.' : loading ? 'Loading. Collections are temporarily unavailable.' : ''}</span>
       {#if workspace?.warning}<p class="workspace-warning" role="alert">{workspace.warning}</p>{/if}
       {#if workspace?.collections.length}
@@ -1496,7 +1518,7 @@
         <div class="request-content" hidden={!!activeToolId} bind:clientHeight={responseAreaHeight} class:resizing-response={resizingResponse}>
         <div class="request-inputs">
         <div class="request-heading">
-          <Breadcrumb.Root class="request-breadcrumb" aria-label="Request path"><Breadcrumb.List class="flex-nowrap">{#if !untitled && collection}<Breadcrumb.Item><span title={collection.name}>{collection.name}</span></Breadcrumb.Item>{#each selected.split('/').slice(0, -1) as folder}<Breadcrumb.Separator /><Breadcrumb.Item><span title={folder}>{folder}</span></Breadcrumb.Item>{/each}{:else}<Breadcrumb.Item><span>Draft</span></Breadcrumb.Item>{/if}<Breadcrumb.Separator /><Breadcrumb.Item aria-current="page">{#if requestNameEdit !== null}<Input class="request-name-input" aria-label="Edit request name" value={requestNameEdit} maxlength={128} oninput={(event) => requestNameEdit = event.currentTarget.value} onblur={finishRequestName} onkeydown={requestNameKey} />{:else}<h1 aria-label={requestName || 'Untitled'}><Button variant="ghost" class="request-name-trigger" title={`${requestName || 'Untitled'} · Double-click to rename`} aria-label="Edit request name" disabled={busy || loading || (!untitled && collection?.readOnly)} ondblclick={editRequestName} onkeydown={(event) => { if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); void editRequestName(); } }}>{requestName || 'Untitled'}</Button></h1>{/if}</Breadcrumb.Item></Breadcrumb.List></Breadcrumb.Root>
+          <Breadcrumb.Root class="request-breadcrumb" aria-label="Request path"><Breadcrumb.List class="flex-nowrap">{#if !untitled && collection}<Breadcrumb.Item><span title={collection.name}>{collection.name}</span></Breadcrumb.Item>{#each requestFolderLabels(selected, collection.folderNames) as folder}<Breadcrumb.Separator /><Breadcrumb.Item><span title={folder}>{folder}</span></Breadcrumb.Item>{/each}{:else}<Breadcrumb.Item><span>Draft</span></Breadcrumb.Item>{/if}<Breadcrumb.Separator /><Breadcrumb.Item aria-current="page">{#if requestNameEdit !== null}<Input class="request-name-input" aria-label="Edit request name" value={requestNameEdit} maxlength={128} oninput={(event) => requestNameEdit = event.currentTarget.value} onblur={finishRequestName} onkeydown={requestNameKey} />{:else}<h1 aria-label={requestName || 'Untitled'}><Button variant="ghost" class="request-name-trigger" title={`${requestName || 'Untitled'} · Double-click to rename`} aria-label="Edit request name" disabled={busy || loading || (!untitled && collection?.readOnly)} ondblclick={editRequestName} onkeydown={(event) => { if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); void editRequestName(); } }}>{requestName || 'Untitled'}</Button></h1>{/if}</Breadcrumb.Item></Breadcrumb.List></Breadcrumb.Root>
           <div class="save-actions">{#if notice && !environmentSaved}<span class="request-save-notice" class:sr-only={iconNotice} role="status" title={notice}>{notice}</span>{/if}{#if !untitled && collection?.readOnly}<span class="request-readonly">Read-only</span>{/if}<Button variant="ghost" size="sm" class="text-[12px] font-normal" title="Save request (⌘ / Ctrl + S)" disabled={busy || loading || !!activeExternalChange || !draft || (!untitled && ((!isEdited && !requestNameChanged) || collection?.readOnly))} onclick={saveRequest}>{#if requestSaved}<Check class="action-confirmation" aria-hidden="true" />{:else}<Save aria-hidden="true" />{/if}Save</Button>{#if isEdited || requestNameChanged || requestReloaded}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label="Discard changes" title="Discard changes" disabled={busy || loading || requestReloaded} onclick={discard}>{#if requestReloaded}<Check class="action-confirmation" aria-hidden="true" />{:else}<RotateCcw aria-hidden="true" />{/if}</Button>{/if}</div>
         </div>
         {#if activeExternalChange}<div class="error external-change" role="alert"><span>{activeExternalChange}</span><div class="save-actions"><Button variant="outline" size="sm" onclick={discard} disabled={busy || loading}>Reload from disk</Button><Button variant="outline" size="sm" onclick={saveExternalCopy} disabled={busy || loading}>Save copy</Button></div></div>{/if}
@@ -1660,7 +1682,7 @@
     <Dialog.Header heading={titles[creation]} onclose={cancelCreation} closeDisabled={loading}>
       {#snippet actions()}
         {#if requestCreation}
-          <Button variant="outline" size="sm" data-curl-import onclick={() => curlImportOpen = true} disabled={loading}>
+          <Button variant="outline" size="sm" data-curl-import onclick={() => curlImportOpen = 'request'} disabled={loading}>
             <ClipboardPaste aria-hidden="true" />Import cURL
           </Button>
         {/if}

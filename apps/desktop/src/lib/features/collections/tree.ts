@@ -34,6 +34,18 @@ export function treeWindow(length: number, scrollTop: number, height: number) {
   return { start: Math.max(0, Math.floor(top / TREE_ROW_HEIGHT) - TREE_OVERSCAN), end: Math.min(length, Math.ceil((top + height) / TREE_ROW_HEIGHT) + TREE_OVERSCAN) };
 }
 
+function folderLabel(path: string, folderNames: Record<string, string>) {
+  return Object.hasOwn(folderNames, path) ? folderNames[path] : path.slice(path.lastIndexOf('/') + 1);
+}
+
+export function requestFolderLabels(path: string, folderNames: Record<string, string> = {}) {
+  let folder = '';
+  return path.split('/').slice(0, -1).map(segment => {
+    folder = folder ? `${folder}/${segment}` : segment;
+    return folderLabel(folder, folderNames);
+  });
+}
+
 export function fileTree(paths: string[], folders: string[] = [], folderNames: Record<string, string> = {}): TreeNode[] {
   const roots: TreeNode[] = [];
   const index = new Map<string, TreeNode>();
@@ -49,7 +61,7 @@ export function fileTree(paths: string[], folders: string[] = [], folderNames: R
       if (i === parts.length - 1 && !path.endsWith('/')) node.path = path;
       else {
         node.folderPath = prefix;
-        node.name = Object.hasOwn(folderNames, prefix) ? folderNames[prefix] : name;
+        node.name = folderLabel(prefix, folderNames);
       }
       nodes = node.children;
     }

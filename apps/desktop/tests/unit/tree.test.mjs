@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fileTree, treeRows, treeKey, treeWindow, TREE_ROW_HEIGHT, TREE_OVERSCAN } from '../../src/lib/features/collections/tree.ts';
+import { fileTree, requestFolderLabels, treeRows, treeKey, treeWindow, TREE_ROW_HEIGHT, TREE_OVERSCAN } from '../../src/lib/features/collections/tree.ts';
 
 test('el árbol incluye carpetas vacías, agrupa rutas y ordena carpetas antes de archivos', () => {
   const tree = fileTree(['z.yml', 'users/list.yml', 'users/admin/create.yaml'], ['empty', 'users', 'users/admin']);
@@ -39,4 +39,17 @@ test('el índice distingue prefijos y nombres especiales, sin duplicar carpetas 
   assert.equal(tree[2].children[0].path, 'ab/b.yml');
   assert.equal(tree[0].children[0].path, '__proto__/list.yml');
   assert.equal(tree[3].folderPath, 'constructor');
+});
+
+
+test('request breadcrumb uses the same folder labels as the collection tree, with a path fallback', () => {
+  const path = '00001-orders/00002-events/archive/list.yml';
+  const folderNames = { '00001-orders': 'Orders', '00001-orders/00002-events': 'Events' };
+  const [orders] = fileTree([path], [], folderNames);
+  assert.deepEqual(requestFolderLabels(path, folderNames), ['Orders', 'Events', 'archive']);
+  assert.equal(orders.name, 'Orders');
+  assert.equal(orders.children[0].name, 'Events');
+  assert.equal(orders.children[0].children[0].children[0].path, path);
+  assert.deepEqual(requestFolderLabels('list.yml', folderNames), []);
+  assert.deepEqual(requestFolderLabels('__proto__/list.yml', folderNames), ['__proto__']);
 });
