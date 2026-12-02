@@ -319,11 +319,18 @@ pub(crate) async fn read_environment(
         .await
 }
 #[tauri::command]
+pub(crate) fn release_environment(revision: u64, session: State<'_, Session>) {
+    session.release_environment(revision);
+}
+#[tauri::command]
 pub(crate) async fn create_environment(
     name: String,
+    inspect_only: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<RequestView, String> {
-    session.create_environment(name).await
+    session
+        .create_environment(name, inspect_only.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 pub(crate) fn read_history(session: State<'_, Session>) -> HistoryView {

@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 
 use super::super::{GENERATED_SECRET_PREFIX, check_cancel, credential_key};
 use super::{
-    OpenApiSource, Operation,
-    privacy::{self, secret_schema},
+    OpenApiSource, Operation, privacy,
     refs::{Converted, Documents, Node},
 };
 use crate::CancellationToken;
@@ -207,7 +206,8 @@ impl Parts {
             return Err("Only scalar parameters can be imported.".into());
         }
         let example = example(documents, node, &schema, cancel)?;
-        let sensitive = credential_key(name) || secret_schema(&schema.value);
+        let schema_secret = privacy::parameter_is_secret(documents, &schema, cancel)?;
+        let sensitive = schema_secret || credential_key(name);
         if location == "path" && sensitive {
             return Err("Credentials in path parameters cannot be imported.".into());
         }
@@ -349,7 +349,7 @@ impl Parts {
             let Some(data) = example(documents, &node, &schema, cancel)? else {
                 continue;
             };
-            privacy::check(documents, &schema, &data, cancel)?;
+            privacy::check_body(documents, &schema, &data, cancel)?;
             let data = if kind == "json" {
                 data.to_string()
             } else {

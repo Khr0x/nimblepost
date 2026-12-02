@@ -243,6 +243,11 @@ fn openapi_checks_body_schema_rules_before_saving_examples() {
             json!({"label":"synthetic-pattern-value"}),
         ),
         (
+            "/private",
+            json!({"writeOnly":true,"allOf":[{"$ref":"unused.json"}]}),
+            json!("synthetic-private"),
+        ),
+        (
             "/safe",
             json!({"type":"array","prefixItems":[{"type":"string"}],"items":{"type":"integer"}}),
             json!(["public-label", 42]),
@@ -275,6 +280,7 @@ fn openapi_checks_body_schema_rules_before_saving_examples() {
         ("POST /tuple", "contains a declared secret"),
         ("POST /additional", "contains a declared secret"),
         ("POST /pattern", "cannot be checked for credentials"),
+        ("POST /private", "contains a declared secret"),
     ] {
         let item = items.iter().find(|item| item["name"] == name).unwrap();
         assert!(item["blocked"].as_str().unwrap().contains(reason));
@@ -290,6 +296,81 @@ fn openapi_checks_body_schema_rules_before_saving_examples() {
     assert!(request.contains("public-label"));
     assert!(!request.contains("synthetic-"));
     assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn openapi_classifies_composed_scalar_parameters_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let private = json!({"type":"string","allOf":[{"$ref":"rules.json#/label"}]});
+    file(
+        dir.path(),
+        "rules.json",
+        r#"{"label":{"anyOf":[{"oneOf":[{"format":"password"}]}]}}"#,
+    );
+    let spec = json!({
+        "openapi":"3.1.1","info":{"title":"Parameters"},"servers":[{"url":"https://example.test"}],
+        "paths":{
+            "/ok":{"get":{"parameters":[
+                {"in":"query","name":"label","required":true,"schema":private,"example":"fixture-private"},
+                {"in":"header","name":"X-Label","required":true,"schema":{"oneOf":[{"writeOnly":true}]}},
+                {"in":"query","name":"page","schema":{"allOf":[{"type":"string"}]},"example":"public"}
+            ]}},
+            "/{label}":{"get":{"parameters":[
+                {"in":"path","name":"label","required":true,"schema":private,"example":"fixture-private"}
+            ]}},
+            "/conditional":{"get":{"parameters":[
+                {"in":"query","name":"label","schema":{"anyOf":[{"if":{},"then":{"x-secret":true}}]},"example":"fixture-private"}
+            ]}}
+        }
+    });
+    let source =
+        OpenApiSource::open(&file(dir.path(), "api.json", &spec.to_string()), &cancel).unwrap();
+    let plan = source.preview(0, None, &cancel).unwrap();
+    let preview = serde_json::to_value(plan.preview()).unwrap();
+    let items = preview["items"].as_array().unwrap();
+    let item = |name| items.iter().find(|row| row["name"] == name).unwrap();
+    assert!(
+        item("GET /{label}")["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("Credentials in path")
+    );
+    assert!(
+        item("GET /conditional")["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be checked")
+    );
+    assert!(!preview.to_string().contains("fixture-private"));
+
+    let selection = ids(&plan);
+    assert_eq!(selection.len(), 1);
+    let root = plan
+        .publish(dir.path(), "out", &selection, true, true, &cancel)
+        .unwrap();
+    let ok = item("GET /ok");
+    let loaded = load_request(
+        &root,
+        ok["path"].as_str().unwrap(),
+        Some("Imported secrets"),
+    )
+    .await
+    .unwrap();
+    let names = ok["secretNames"].as_array().unwrap();
+    assert_eq!(names.len(), 2);
+    let environment = load_environment(&root, "Imported secrets").await.unwrap();
+    let variables = &environment.value()["variables"];
+    assert_eq!(variables.as_array().unwrap().len(), 2);
+    for (name, row) in names.iter().zip(variables.as_array().unwrap()) {
+        assert_eq!(row, &json!({"name":name,"type":"string","secret":true}));
+    }
+    let placeholder = |i: usize| format!("{{{{{}}}}}", names[i].as_str().unwrap());
+    let http = &loaded.request.value()["http"];
+    assert_eq!(http["params"][0]["value"], placeholder(0));
+    assert_eq!(http["headers"][0]["value"], placeholder(1));
+    assert_eq!(http["params"][1]["value"], "public");
+    assert!(!loaded.request.original().contains("fixture-private"));
 }
 
 #[tokio::test]

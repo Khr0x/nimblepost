@@ -657,6 +657,27 @@ fn curl_import_preserves_literal_http_fields_and_curl_defaults() {
 }
 
 #[test]
+fn curl_import_applies_shared_credential_rules_to_headers_and_query() {
+    use nimblepost_core::preview_curl_import;
+
+    let preview = preview_curl_import(
+        "curl 'https://example.test/?page=2' -H 'X-Refresh-Token: fixture' -H 'X-Label: public'",
+    )
+    .unwrap();
+    assert_eq!(preview.omitted_credentials, [3]);
+    assert_eq!(
+        preview.document["http"]["headers"],
+        serde_json::json!([{"name":"X-Label","value":"public"}])
+    );
+    assert!(!serde_json::to_string(&preview).unwrap().contains("fixture"));
+    let error = preview_curl_import("curl 'https://example.test/?client%5Fsecret=fixture'")
+        .err()
+        .expect("credential in URL must be rejected");
+    assert_eq!(error.code, "secret-decision");
+    assert!(!serde_json::to_string(&error).unwrap().contains("fixture"));
+}
+
+#[test]
 fn curl_import_sanitizes_credentials_and_blocks_ambiguous_or_active_inputs() {
     use nimblepost_core::preview_curl_import;
     let source = "curl https://example.test -H 'Authorization: Bearer redacted-token'         -H 'X-Api-Key: redacted-api-key' -H 'Cookie: secret=redacted-cookie' -u 'redacted-user:pass'         --cookie 'x=redacted-cookie-option' --oauth2-bearer=redacted-bearer";

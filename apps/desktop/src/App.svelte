@@ -268,6 +268,12 @@
   const isEdited = $derived(!!draft?.edits.length);
   let activeToolId = $state<string | null>(null);
   let envDraft = $state<Draft | null>(null);
+  $effect(() => {
+    const revision = envDraft?.revision;
+    if (revision) return () => {
+      void api.releaseEnvironment(revision).catch(e => console.warn('Environment revision could not be released.', e));
+    };
+  });
   let environmentTab = $state(false);
   const environmentOpen = $derived(activeToolId === 'environments');
   let managedEnvironment = $state('');
@@ -811,7 +817,7 @@
     if (workspaceBusy || !newEnvironment.trim() || !collection || collection.readOnly || collection.warning) return;
     loading = true; error = '';
     try {
-      const view = await api.createEnvironment(newEnvironment.trim());
+      const view = await api.createEnvironment(newEnvironment.trim(), !environmentOpen);
       collection.environments = [...collection.environments, view.name].sort();
       if (environmentOpen) {
         if (environmentSaved) notice = '';

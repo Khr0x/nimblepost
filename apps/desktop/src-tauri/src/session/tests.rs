@@ -397,7 +397,10 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
     assert!(session.delete_request(keep.revision).await.is_err());
     assert!(original.exists());
     assert!(session.draft(keep.revision, &[]).is_ok());
-    let environment = session.create_environment("local".into()).await.unwrap();
+    let environment = session
+        .create_environment("local".into(), false)
+        .await
+        .unwrap();
     assert!(
         session
             .delete_request(environment.revision)
@@ -946,7 +949,10 @@ async fn sends_untitled_in_memory_with_or_without_a_collection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         if with_collection {
-            let environment = session.create_environment("local".into()).await.unwrap();
+            let environment = session
+                .create_environment("local".into(), false)
+                .await
+                .unwrap();
             session.save(SaveInput {revision:environment.revision,edits:vec![FieldEdit {
                 path:vec!["variables".into()],value:Some(serde_json::json!([
                     {"name":"baseUrl","value":base_url},{"name":"token","secret":true,"type":"string"}
@@ -1497,7 +1503,12 @@ async fn included_examples_are_read_only() {
             .await
             .is_err()
     );
-    assert!(session.create_environment("new".into()).await.is_err());
+    assert!(
+        session
+            .create_environment("new".into(), false)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1673,4 +1684,57 @@ async fn inspecting_an_environment_preserves_the_editor_revision_and_disk_confli
             .contains("Conflict")
     );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), changed);
+}
+
+#[tokio::test]
+async fn active_environment_survives_request_cache_eviction_until_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let collection = session
+        .create_collection(dir.path().into(), "Demo".into(), "demo".into())
+        .await
+        .unwrap();
+    let root = Path::new(&collection.root);
+    let original = session
+        .create_environment("Local".into(), false)
+        .await
+        .unwrap();
+    let selected = session
+        .create_environment("Other".into(), true)
+        .await
+        .unwrap();
+    assert_eq!(selected.revision, 0);
+    let mut last_request = 0;
+    for index in 0..=MAX_SNAPSHOTS {
+        let path = format!("{index}.yml");
+        std::fs::write(
+            root.join(&path),
+            "info: {type: http, name: Demo}\nhttp: {method: GET, url: https://example.test}\n",
+        )
+        .unwrap();
+        last_request = session.read_request(&path).await.unwrap().revision;
+    }
+    assert_eq!(session.inner.lock().unwrap().snapshots.len(), MAX_SNAPSHOTS);
+    let saved = session
+        .save(SaveInput {
+            revision: original.revision,
+            edits: vec![FieldEdit {
+                path: vec!["name".into()],
+                value: Some(serde_json::json!("Renamed")),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        load_environment(root, "Renamed").await.unwrap().value()["name"],
+        "Renamed"
+    );
+    session.release_environment(original.revision);
+    assert!(session.draft(saved.revision, &[]).is_ok());
+    session.release_environment(last_request);
+    assert!(session.draft(last_request, &[]).is_ok());
+    let other = session.read_environment("Other", false).await.unwrap();
+    assert!(session.draft(saved.revision, &[]).is_err());
+    session.release_environment(other.revision);
+    assert!(session.draft(other.revision, &[]).is_err());
 }

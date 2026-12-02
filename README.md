@@ -138,8 +138,9 @@ to start editing. Its first save asks for a name, collection and destination fol
 
 Choose **Import cURL** in **New request** to turn one HTTP(S)
 cURL command into an editable draft. Review the method, URL, headers and body
-before opening it. Recognized credentials require confirmation to leave them
-out. The command is parsed locally and the draft uses the usual **Save** flow.
+before opening it. Confirm the omission of recognized credential headers.
+Remove credentials from the URL before importing. The command is parsed locally
+and the draft uses the usual **Save** flow.
 
 Choose **Collections → ⋯ → Import → Postman** to migrate a local
 Postman Collection v2.1 JSON file and an optional environment export. Review
@@ -151,8 +152,9 @@ source files for other sensitive data before confirming the import.
 Choose **Collections → ⋯ → Import → OpenAPI** to review a local OpenAPI 3.0 or
 3.1 document in JSON or YAML. Select a server and the compatible operations to
 create a new collection. Relative servers require an HTTP(S) origin. Supported
-security schemes use empty secret declarations. Local reference files can be
-read from the source folder.
+security schemes and sensitive header or query parameters use empty secret
+declarations. The importer checks composed schemas and blocks sensitive path
+parameters. Local reference files can be read from the source folder.
 
 HTTP requests can include inline `runtime.scripts` with `before-request` and
 `after-response` hooks. Enable **Run scripts** for a send in Desktop or pass

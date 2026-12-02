@@ -9,37 +9,58 @@ use super::{
 use crate::CancellationToken;
 
 const MAX_VISITS: usize = 100_000;
-const UNSUPPORTED: &str = "A body schema rule cannot be checked for credentials.";
+const UNSUPPORTED: &str = "A schema rule cannot be checked for credentials.";
 
-pub(super) fn secret_schema(schema: &Value) -> bool {
+fn secret_schema(schema: &Value) -> bool {
     schema["format"] == "password" || schema["writeOnly"] == true || schema["x-secret"] == true
 }
 
-pub(super) fn check(
+pub(super) fn parameter_is_secret(
+    documents: &mut Documents,
+    schema: &Node,
+    cancel: &CancellationToken,
+) -> Converted<bool> {
+    let mut inspection = Inspection::new(documents, cancel);
+    inspection.visit(&schema.file, &schema.value, None, 0)?;
+    Ok(inspection.declared_secret)
+}
+
+pub(super) fn check_body(
     documents: &mut Documents,
     schema: &Node,
     data: &Value,
     cancel: &CancellationToken,
 ) -> Converted<()> {
-    Inspection {
-        documents,
-        cancel,
-        remaining: MAX_VISITS,
-    }
-    .visit(&schema.file, &schema.value, data, 0)
+    Inspection::new(documents, cancel).visit(&schema.file, &schema.value, Some(data), 0)
 }
 
 struct Inspection<'a> {
     documents: &'a mut Documents,
     cancel: &'a CancellationToken,
     remaining: usize,
+    declared_secret: bool,
 }
 
-impl Inspection<'_> {
-    fn visit(&mut self, file: &Path, schema: &Value, data: &Value, depth: usize) -> Converted<()> {
+impl<'a> Inspection<'a> {
+    fn new(documents: &'a mut Documents, cancel: &'a CancellationToken) -> Self {
+        Self {
+            documents,
+            cancel,
+            remaining: MAX_VISITS,
+            declared_secret: false,
+        }
+    }
+
+    fn visit(
+        &mut self,
+        file: &Path,
+        schema: &Value,
+        data: Option<&Value>,
+        depth: usize,
+    ) -> Converted<()> {
         check_cancel(self.cancel)?;
         if depth >= 64 || self.remaining == 0 {
-            return Err("The request body example is too complex to check for credentials.".into());
+            return Err("The schema is too complex to check for credentials.".into());
         }
         self.remaining -= 1;
 
@@ -54,7 +75,10 @@ impl Inspection<'_> {
             return Err(UNSUPPORTED.into());
         }
         if secret_schema(schema) {
-            return Err("The request body example contains a declared secret.".into());
+            if data.is_some() {
+                return Err("The request body example contains a declared secret.".into());
+            }
+            self.declared_secret = true;
         }
         // These keywords can apply another schema that this importer cannot inspect.
         if ["if", "then", "else", "not", "contentSchema"]
@@ -79,7 +103,7 @@ impl Inspection<'_> {
                 }
             }
         }
-        if let Some(fields) = data.as_object() {
+        if let Some(fields) = data.and_then(Value::as_object) {
             if [
                 "patternProperties",
                 "dependentSchemas",
@@ -102,10 +126,10 @@ impl Inspection<'_> {
                 let child = schema["properties"]
                     .get(key)
                     .unwrap_or(&schema["additionalProperties"]);
-                self.visit(file, child, data, depth + 1)?;
+                self.visit(file, child, Some(data), depth + 1)?;
             }
         }
-        if let Some(items) = data.as_array() {
+        if let Some(items) = data.and_then(Value::as_array) {
             if ["contains", "unevaluatedItems", "additionalItems"]
                 .iter()
                 .any(|key| schema.get(*key).is_some())
@@ -118,7 +142,7 @@ impl Inspection<'_> {
             };
             for (index, data) in items.iter().enumerate() {
                 let child = prefix.get(index).unwrap_or(&schema["items"]);
-                self.visit(file, child, data, depth + 1)?;
+                self.visit(file, child, Some(data), depth + 1)?;
             }
         }
         Ok(())

@@ -5,7 +5,7 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{Document, DocumentKind, collection::MAX_YAML_BYTES};
+use crate::{Document, DocumentKind, collection::MAX_YAML_BYTES, credentials::credential_key};
 
 const MAX_ARGUMENTS: usize = 2_048;
 type ImportResult<T> = std::result::Result<T, CurlImportError>;
@@ -187,14 +187,7 @@ fn check_url(raw: &str, argument: usize) -> ImportResult<()> {
     {
         return Err(invalid());
     }
-    if authority.contains('@')
-        || parsed.query_pairs().any(|(name, _)| {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "access_token" | "api_key" | "apikey" | "password" | "token"
-            )
-        })
-    {
+    if authority.contains('@') || parsed.query_pairs().any(|(name, _)| credential_key(&name)) {
         return Err(CurlImportError {
             code: "secret-decision",
             argument: Some(argument),
@@ -237,13 +230,7 @@ fn read_header(
         return Err(invalid());
     }
     match canonical.as_str() {
-        "authorization"
-        | "proxy-authorization"
-        | "cookie"
-        | "api-key"
-        | "x-api-key"
-        | "x-auth-token"
-        | "x-access-token" => omitted.push(argument),
+        name if credential_key(name) => omitted.push(argument),
         "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" => {
             return Err(CurlImportError::unsupported(
                 argument,

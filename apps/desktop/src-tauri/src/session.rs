@@ -20,6 +20,7 @@ use std::{
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
+const MAX_SNAPSHOTS: usize = 8;
 
 #[derive(Default)]
 pub struct Session {
@@ -1013,13 +1014,20 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         inner.next_id += 1;
         let revision = inner.next_id;
-        inner
-            .snapshots
-            .retain(|_, (_, old)| old.path() != document.path());
+        inner.snapshots.retain(|_, (old_kind, old)| {
+            old.path() != document.path()
+                && !(kind == DocumentKind::Environment && *old_kind == DocumentKind::Environment)
+        });
         let view = Self::request_view(kind, &document, revision);
         inner.snapshots.insert(revision, (kind, document));
-        while inner.snapshots.len() > 8 {
-            inner.snapshots.pop_first();
+        // The single environment editor keeps its revision while request tabs rotate.
+        if inner.snapshots.len() > MAX_SNAPSHOTS {
+            let oldest = inner
+                .snapshots
+                .iter()
+                .find_map(|(&id, (kind, _))| (*kind != DocumentKind::Environment).then_some(id))
+                .expect("a full snapshot cache contains multiple non-environment entries");
+            inner.snapshots.remove(&oldest);
         }
         view
     }
@@ -1075,10 +1083,25 @@ impl Session {
         let document = load_environment(&self.root()?, name)
             .await
             .map_err(|e| e.to_string())?;
+        Ok(self.environment_view(document, inspect_only))
+    }
+
+    fn environment_view(&self, document: Document, inspect_only: bool) -> RequestView {
         if inspect_only {
-            return Ok(Self::request_view(DocumentKind::Environment, &document, 0));
+            Self::request_view(DocumentKind::Environment, &document, 0)
+        } else {
+            self.snapshot(DocumentKind::Environment, document)
         }
-        Ok(self.snapshot(DocumentKind::Environment, document))
+    }
+
+    pub fn release_environment(&self, revision: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(
+            inner.snapshots.get(&revision),
+            Some((DocumentKind::Environment, _))
+        ) {
+            inner.snapshots.remove(&revision);
+        }
     }
 
     pub async fn read_variable_context(
@@ -1187,7 +1210,11 @@ impl Session {
         Ok(self.snapshot(DocumentKind::Folder, document))
     }
 
-    pub async fn create_environment(&self, name: String) -> Result<RequestView, String> {
+    pub async fn create_environment(
+        &self,
+        name: String,
+        inspect_only: bool,
+    ) -> Result<RequestView, String> {
         let _operation = self
             .operation
             .try_lock()
@@ -1209,7 +1236,7 @@ impl Session {
         let document = create_environment(root, name)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(self.snapshot(DocumentKind::Environment, document))
+        Ok(self.environment_view(document, inspect_only))
     }
     pub async fn save(&self, input: SaveInput) -> Result<RequestView, String> {
         let _operation = self

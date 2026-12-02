@@ -127,7 +127,8 @@ export const api = {
   environment: (name: string) => invoke<RequestInfo>('read_environment', { name }),
   inspectEnvironment: (name: string) => invoke<RequestInfo>('read_environment', { name, inspectOnly: true }),
   variables: (path: string | null, environment: string | null) => invoke<VariablePreview[]>('read_variable_context', { path, environment }),
-  createEnvironment: (name: string) => invoke<RequestInfo>('create_environment', { name }),
+  releaseEnvironment: (revision: number) => invoke<void>('release_environment', { revision }),
+  createEnvironment: (name: string, inspectOnly: boolean) => invoke<RequestInfo>('create_environment', { name, inspectOnly }),
   history: () => invoke<HistoryView>('read_history'),
   clearHistory: () => invoke<void>('clear_history'),
 };
