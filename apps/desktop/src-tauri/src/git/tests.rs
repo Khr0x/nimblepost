@@ -1184,7 +1184,8 @@ impl SyncFixture {
     fn new() -> Self {
         let work = Fixture::new();
         let remotes = tempfile::tempdir().unwrap();
-        let remote = remotes.path().canonicalize().unwrap().join("remote");
+        // Git for Windows expects a drive path rather than Rust's verbatim path.
+        let remote = remotes.path().join("remote");
         work.git(&["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
         work.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
         work.write("request.yml", b"base\n");
@@ -1530,7 +1531,7 @@ async fn sync_create_branch_on_initial_and_detached_head_and_block_ongoing_opera
 #[tokio::test]
 async fn sync_lists_fetched_branches_by_remote_without_aliases() {
     let fixture = SyncFixture::new();
-    let source = fixture.work.root.to_str().unwrap();
+    let source = fixture.work._temporary.path().to_str().unwrap();
     let upstream = fixture._remotes.path().join("upstream");
     let upstream = upstream.to_str().unwrap();
     let origin = fixture.remote.to_str().unwrap();
