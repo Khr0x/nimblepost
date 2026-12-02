@@ -8,6 +8,7 @@ mod environment;
 mod error;
 mod history;
 mod http;
+mod scripts;
 mod storage;
 mod workspace;
 
@@ -28,6 +29,7 @@ pub use environment::{ExecutionContext, VariableOrigin, VariablePreview, inherit
 pub use error::{Error, NetworkError, Result};
 pub use history::{History, HistoryEntry};
 pub use http::{HttpResponse, PreparedRequest, ResponseHeader, execute, prepare};
+pub use scripts::run_request;
 pub use storage::{
     FieldEdit, create_collection, create_environment, create_folder, create_folder_defaults,
     create_request, create_request_from_draft, create_request_with_edits, delete_request,

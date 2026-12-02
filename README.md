@@ -154,6 +154,14 @@ create a new collection. Relative servers require an HTTP(S) origin. Supported
 security schemes use empty secret declarations. Local reference files can be
 read from the source folder.
 
+HTTP requests can include inline `runtime.scripts` with `before-request` and
+`after-response` hooks. Enable **Run scripts** for a send in Desktop or pass
+`--allow-scripts` to `nimblepost run`. Hooks use
+`api.variables.get(name)` and `api.variables.set(name, value)` for public
+string variables in the current execution. After-response hooks read
+`response.status` and `response.bodyBytes`. The runtime limits time and
+memory and exposes no file, network, or process APIs.
+
 To compile the native executable without creating an installer:
 
 ```sh
@@ -234,7 +242,7 @@ package acceptance or performance on every platform.
   a clean working tree and index. Fetch and Push leave local changes in place.
   Use your Git tools to manage remotes, resolve divergence, sign commits, run
   hooks, or work with Git LFS files.
-- Importers, scripts/assertions, collection runners, GraphQL, gRPC and WebSocket
+- Assertions, collection runners, GraphQL, gRPC and WebSocket
   support are planned.
 
 ## Repository layout

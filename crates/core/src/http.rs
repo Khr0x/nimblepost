@@ -50,17 +50,39 @@ pub struct HttpResponse {
 }
 
 pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<PreparedRequest> {
+    validate_http(loaded, false)?;
+    prepare_http(loaded, &Variables::new(loaded, context)?)
+}
+
+pub(crate) fn validate_http(loaded: &LoadedRequest, allow_scripts: bool) -> Result<()> {
     let doc = &loaded.request;
     doc.validate(DocumentKind::HttpRequest)?;
     if doc.value["info"]["type"] != "http" {
         return Err(doc.error("info.type", "An HTTP request is required"));
     }
-    reject_active(
-        doc,
-        &doc.value["runtime"],
-        &["scripts", "assertions", "actions"],
-    )?;
-    let variables = Variables::new(loaded, context)?;
+    let runtime = &doc.value["runtime"];
+    if !allow_scripts && crate::collection::nonempty(&runtime["scripts"]) {
+        return Err(doc.error(
+            "runtime.scripts",
+            "Enable request scripts to send this request",
+        ));
+    }
+    reject_active(doc, runtime, &["assertions", "actions"])?;
+    for defaults in &loaded.defaults {
+        reject_active(
+            defaults,
+            &defaults.value["request"],
+            &["scripts", "metadata"],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_http(
+    loaded: &LoadedRequest,
+    variables: &Variables,
+) -> Result<PreparedRequest> {
+    let doc = &loaded.request;
     let interpolate = |value: &Value, field: &str| -> Result<String> {
         let text = value
             .as_str()
@@ -95,15 +117,10 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
     let mut settings = BTreeMap::new();
     let mut auth = None;
     for defaults in &loaded.defaults {
-        reject_active(
-            defaults,
-            &defaults.value["request"],
-            &["scripts", "metadata"],
-        )?;
         merge_headers(
             defaults,
             &defaults.value["request"]["headers"],
-            &variables,
+            variables,
             &mut headers,
         )?;
         merge_settings(
@@ -115,7 +132,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
             auth = Some(candidate);
         }
     }
-    merge_headers(doc, &doc.value["http"]["headers"], &variables, &mut headers)?;
+    merge_headers(doc, &doc.value["http"]["headers"], variables, &mut headers)?;
     merge_settings(&doc.value["settings"], &mut settings);
     let candidate = &doc.value["http"]["auth"];
     if !candidate.is_null() && candidate != "inherit" {
@@ -158,7 +175,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         body = Some(data.into_bytes());
     }
     if let Some(auth) = auth {
-        apply_auth(doc, auth, &variables, &mut headers, &mut url)?;
+        apply_auth(doc, auth, variables, &mut headers, &mut url)?;
     }
     for omitted in settings
         .get("omitHeaders")

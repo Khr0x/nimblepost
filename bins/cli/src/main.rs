@@ -1,8 +1,7 @@
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use nimblepost_core::{
-    CancellationToken, Document, Error, ExecutionContext, LoadedRequest, execute, load_request,
-    prepare,
+    CancellationToken, Document, Error, ExecutionContext, LoadedRequest, load_request, run_request,
 };
 use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
 
@@ -31,6 +30,9 @@ enum Command {
         /// Supply a declared secret from one explicitly named process variable.
         #[arg(long = "secret-env", value_name = "NAME=ENV_VAR", value_parser = parse_variable)]
         secret_environment: Vec<(String, String)>,
+        /// Allow this request's inline JavaScript hooks for this execution.
+        #[arg(long)]
+        allow_scripts: bool,
     },
 }
 
@@ -64,6 +66,7 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
         env,
         variables,
         secret_environment,
+        allow_scripts,
     } = args.command;
     let mut overrides = BTreeMap::new();
     for (name, value) in variables {
@@ -96,7 +99,7 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
         result = async {
             let loaded = if let Some(root) = collection { load_request(root, &request, env.as_deref()).await? }
                 else { LoadedRequest::standalone(Document::read(&request).await?)? };
-            execute(prepare(&loaded, &context)?, &cancel).await
+            run_request(&loaded, &context, allow_scripts, &cancel).await
         } => result,
         _ = tokio::signal::ctrl_c() => { cancel.cancel(); Err(Error::Cancelled) }
     }?;

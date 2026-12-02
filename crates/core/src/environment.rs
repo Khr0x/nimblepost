@@ -52,6 +52,48 @@ pub(crate) struct Variables {
 }
 
 impl Variables {
+    pub(crate) fn public_values(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.iter().filter_map(|(name, variable)| {
+            (!variable.origin.secret)
+                .then(|| {
+                    variable
+                        .value
+                        .as_deref()
+                        .map(|value| (name.as_str(), value))
+                })
+                .flatten()
+        })
+    }
+
+    pub(crate) fn set_public(
+        &mut self,
+        path: &std::path::Path,
+        name: String,
+        value: String,
+    ) -> Result<()> {
+        if validate_name(&name).is_err()
+            || self.values.get(&name).is_some_and(|row| row.origin.secret)
+        {
+            return Err(Error::config(
+                path,
+                "runtime.scripts",
+                "Script cannot set an invalid variable name or a secret",
+            ));
+        }
+        self.values.insert(
+            name,
+            Variable {
+                value: Some(value),
+                origin: VariableOrigin {
+                    scope: "script",
+                    path: path.into(),
+                    secret: false,
+                },
+            },
+        );
+        Ok(())
+    }
+
     pub(crate) fn new(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Self> {
         let mut resolver = Self::inherited(loaded, context)?;
         resolver.add(

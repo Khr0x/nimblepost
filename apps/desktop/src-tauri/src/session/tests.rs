@@ -1429,6 +1429,7 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
             edits: edits.clone(),
             secrets: BTreeMap::from([("token".into(), "supplied-secret-token".into())]),
             document: None,
+            allow_scripts: false,
         })
         .await
         .unwrap();
@@ -1497,4 +1498,52 @@ async fn included_examples_are_read_only() {
             .is_err()
     );
     assert!(session.create_environment("new".into()).await.is_err());
+}
+
+#[tokio::test]
+async fn desktop_executes_inline_hooks_only_for_an_enabled_send() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/{{{{path}}}}", listener.local_addr().unwrap());
+    let document = serde_json::json!({
+        "info": {"type":"http","name":"Scripted request"},
+        "http": {"method":"GET","url":url},
+        "runtime":{"scripts":[
+            {"type":"before-request","code":"api.variables.set('path','desktop');"},
+            {"type":"after-response","code":"if (response.status !== 200) throw new Error();"}
+        ]}
+    });
+    let session = Session::default();
+    let make_send = |allow_scripts| SendInput {
+        path: "Untitled".into(),
+        method: "GET".into(),
+        url: url.clone(),
+        document: Some(document.clone()),
+        allow_scripts,
+        ..Default::default()
+    };
+    assert!(
+        session
+            .send(make_send(false))
+            .await
+            .err()
+            .unwrap()
+            .contains("Enable request scripts")
+    );
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = Vec::new();
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut buffer = [0; 512];
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert!(count > 0);
+            input.extend_from_slice(&buffer[..count]);
+        }
+        assert!(input.starts_with(b"GET /desktop HTTP/1.1"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .await
+            .unwrap();
+    });
+    assert_eq!(session.send(make_send(true)).await.unwrap().status, 200);
+    server.await.unwrap();
 }

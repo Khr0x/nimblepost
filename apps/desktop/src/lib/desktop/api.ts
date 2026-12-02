@@ -43,7 +43,7 @@ export interface ResponseMeta {
   id: number; status: number; headers: { name: string; value: string }[];
   bodyBytes: number; elapsedMs: number; text: boolean; historyWarning: string | null;
 }
-export interface SendInput { path: string; environment: string | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> }
+export interface SendInput { path: string; environment: string | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any>; allowScripts?: boolean }
 export interface HistoryEntry { timestamp: number; requestPath: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
 export interface HistoryView { entries: HistoryEntry[]; warning: string | null }
 export interface CreateRequestInput { name: string; fileName?: string; method?: string; url?: string; folder?: string; edits?: FieldEdit[]; document?: Record<string, any> }

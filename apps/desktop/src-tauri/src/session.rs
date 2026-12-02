@@ -8,8 +8,8 @@ use nimblepost_core::{
     History, HistoryEntry, HttpResponse, LoadedRequest, VariablePreview, collection_index,
     create_collection, create_environment, create_folder, create_folder_defaults,
     create_request_from_draft, create_request_with_edits, delete_request, duplicate_request,
-    execute, inherited_variables, load_defaults, load_environment, load_request, prepare,
-    read_within, rename_folder, rename_request, save_document,
+    inherited_variables, load_defaults, load_environment, load_request, read_within, rename_folder,
+    rename_request, run_request, save_document,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -137,6 +137,8 @@ pub struct SendInput {
     pub secrets: BTreeMap<String, String>,
     #[serde(default)]
     pub document: Option<serde_json::Value>,
+    #[serde(default)]
+    pub allow_scripts: bool,
 }
 
 #[derive(Deserialize)]
@@ -1328,7 +1330,7 @@ impl Session {
                 loaded.set_http_target(input.method, input.url);
                 let context = ExecutionContext { overrides: if input.base_url.is_empty() { BTreeMap::new() }
                     else { BTreeMap::from([("baseUrl".into(), input.base_url)]) }, secrets: input.secrets };
-                execute(prepare(&loaded, &context)?, &token).await
+                run_request(&loaded, &context, input.allow_scripts, &token).await
             } => result,
         };
         let outcome = match &result {

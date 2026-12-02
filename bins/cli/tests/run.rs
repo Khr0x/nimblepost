@@ -193,3 +193,56 @@ fn declared_secret_is_read_only_from_the_named_process_variable() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn script_hooks_require_the_cli_flag() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let file = std::env::temp_dir().join(format!("nimblepost-{}-script.yml", std::process::id()));
+    let source = serde_json::json!({
+        "info":{"type":"http","name":"CLI script"},
+        "http":{"method":"GET","url":format!("http://{}/{{{{path}}}}",listener.local_addr().unwrap())},
+        "runtime":{"scripts":[
+            {"type":"before-request","code":"api.variables.set('path','cli');"},
+            {"type":"after-response","code":"if (response.status !== 200) throw new Error();"}
+        ]}
+    }).to_string();
+    std::fs::write(&file, &source).unwrap();
+    let denied = cli().arg("run").arg(&file).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("Enable request scripts"));
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut input = vec![];
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut buffer = [0; 512];
+            let count = socket.read(&mut buffer).unwrap();
+            assert!(count > 0);
+            input.extend_from_slice(&buffer[..count]);
+        }
+        assert!(input.starts_with(b"GET /cli HTTP/1.1"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .unwrap();
+    });
+    let allowed = cli()
+        .arg("run")
+        .arg(&file)
+        .arg("--allow-scripts")
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&allowed.stdout).unwrap()["status"],
+        200
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    std::fs::remove_file(file).unwrap();
+    server.join().unwrap();
+}

@@ -25,6 +25,7 @@
   import brandLight from './assets/nimblepost-glyph-light.svg';
   import brandDark from './assets/nimblepost-glyph-dark.svg';
   import { Button, buttonVariants } from '$lib/components/ui/button';
+  import { Checkbox } from '$lib/components/ui/checkbox';
   import { Input } from '$lib/components/ui/input';
   import * as Breadcrumb from '$lib/components/ui/breadcrumb';
   import * as Dialog from '$lib/components/ui/dialog';
@@ -252,6 +253,9 @@
   let bodyEditorReset = $state(0);
   let requestTabs = $state<RequestTab[]>([]);
   let activeRequestTab = $state(0);
+  let scriptsForTab = $state<number | null>(null);
+  const hasRequestScripts = $derived(!!draft?.value.runtime?.scripts?.length);
+  $effect(() => { activeRequestTab; scriptsForTab = null; });
   let nextRequestTab = 0;
   let closingRequestTab = $state<number | null>(null);
   let closeTabError = $state('');
@@ -1386,10 +1390,12 @@
   async function send() {
     if (!draft || activeToolId || workspaceBusy || chunkLoading || addingEnvironment || creation || deletingWorkspace || deletingRequest) return;
     if (activeExternalChange) { error = activeExternalChange; return; }
+    const allowScripts = hasRequestScripts && scriptsForTab === activeRequestTab;
+    scriptsForTab = null;
     busy = true; error = ''; response = null; body = ''; offset = 0; decoder = new TextDecoder();
     stashRequestTab();
     try {
-      response = await api.send({ path: selected || 'Untitled', environment: environment || null, method, url, baseUrl, revision: untitled ? undefined : draft.revision, edits: untitled ? [] : draft.edits, secrets, ...(untitled ? {document:draft.value} : {}) });
+      response = await api.send({ path: selected || 'Untitled', environment: environment || null, method, url, baseUrl, revision: untitled ? undefined : draft.revision, edits: untitled ? [] : draft.edits, secrets, allowScripts, ...(untitled ? {document:draft.value} : {}) });
       await loadMore();
     } catch (e) { error = String(e); }
     finally { busy = false; await refreshHistory(); }
@@ -1544,6 +1550,7 @@
           <Select.Root type="single" value={method} items={methodOptions} allowDeselect={false} disabled={busy || loading} onValueChange={(value) => change(['http', 'method'], value)}><Select.Trigger class="request-method-select" aria-label="HTTP method" data-method={method.toUpperCase()}><Select.Value class="http-method" data-method={method.toUpperCase()} /></Select.Trigger><Select.Content align="start">{#each methodOptions as option}<Select.Item value={option.value} label={option.label}><span class="http-method" data-method={option.value.toUpperCase()}>{option.label}</span></Select.Item>{/each}</Select.Content></Select.Root>
           <UrlInput value={displayedUrl} {variables} onvariableedit={editVariable} disabled={busy || loading} onchange={changeRequestUrl} onblur={() => urlTyping = null} />
           </div>
+          {#if hasRequestScripts}<label class="request-script-toggle"><Checkbox checked={scriptsForTab === activeRequestTab} onCheckedChange={(enabled) => scriptsForTab = enabled ? activeRequestTab : null} disabled={busy || loading} /><span>Run scripts</span></label>{/if}
           {#if busy}<Button type="button" variant="secondary" size="lg" onclick={cancel}><LoaderCircle class="animate-spin" aria-hidden="true" />Cancel</Button>{:else}<Button type="submit" size="lg" class={updatingWorkspace && !chunkLoading && !activeExternalChange ? 'request-send-updating' : undefined} disabled={loading || chunkLoading || !!activeExternalChange}><Send aria-hidden="true" />Send</Button>{/if}
         </form>
         {#if error}<div class="error" role="alert">{error}</div>{/if}
