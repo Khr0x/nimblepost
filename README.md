@@ -162,6 +162,14 @@ string variables in the current execution. After-response hooks read
 `response.status` and `response.bodyBytes`. The runtime limits time and
 memory and exposes no file, network, or process APIs.
 
+Use `runtime.assertions` to check `response.status`, `response.time` (HTTP
+milliseconds), `response.headers.<name>` or `response.body#<JSON Pointer>`.
+Operators are `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains` and
+`exists`. For example, add `{expression: response.status, operator: eq,
+value: "200"}` under `runtime.assertions`. Opt-in `tests` hooks return a
+boolean. Desktop presents the results in **Tests**. CLI includes them in the
+response JSON and exits with code 3 if a test fails.
+
 To compile the native executable without creating an installer:
 
 ```sh
@@ -242,7 +250,7 @@ package acceptance or performance on every platform.
   a clean working tree and index. Fetch and Push leave local changes in place.
   Use your Git tools to manage remotes, resolve divergence, sign commits, run
   hooks, or work with Git LFS files.
-- Assertions, collection runners, GraphQL, gRPC and WebSocket
+- Collection runners, GraphQL, gRPC and WebSocket
   support are planned.
 
 ## Repository layout

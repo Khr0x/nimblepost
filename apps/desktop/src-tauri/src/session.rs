@@ -222,6 +222,8 @@ pub struct ResponseMeta {
     elapsed_ms: u128,
     text: bool,
     history_warning: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assertions: Vec<nimblepost_core::AssertionResult>,
 }
 
 struct ActiveGuard<'a> {
@@ -1365,6 +1367,7 @@ impl Session {
             elapsed_ms,
             text: std::str::from_utf8(&response.body).is_ok(),
             history_warning,
+            assertions: response.assertions.clone(),
             headers: response
                 .headers
                 .iter()

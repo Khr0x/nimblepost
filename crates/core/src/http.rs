@@ -11,8 +11,9 @@ use reqwest::{
 use serde_json::Value;
 
 use crate::{
-    CancellationToken, Document, DocumentKind, Error, ExecutionContext, LoadedRequest,
-    NetworkError, Result, VariableOrigin, collection::reject_active, environment::Variables,
+    AssertionResult, CancellationToken, Document, DocumentKind, Error, ExecutionContext,
+    LoadedRequest, NetworkError, Result, VariableOrigin, collection::reject_active,
+    environment::Variables,
 };
 
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -47,14 +48,19 @@ pub struct HttpResponse {
     pub headers: Vec<ResponseHeader>,
     /// Raw bytes; callers choose decoding instead of losing binary data.
     pub body: Vec<u8>,
+    pub assertions: Vec<AssertionResult>,
 }
 
 pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<PreparedRequest> {
-    validate_http(loaded, false)?;
+    validate_http(loaded, false, false)?;
     prepare_http(loaded, &Variables::new(loaded, context)?)
 }
 
-pub(crate) fn validate_http(loaded: &LoadedRequest, allow_scripts: bool) -> Result<()> {
+pub(crate) fn validate_http(
+    loaded: &LoadedRequest,
+    allow_scripts: bool,
+    allow_assertions: bool,
+) -> Result<()> {
     let doc = &loaded.request;
     doc.validate(DocumentKind::HttpRequest)?;
     if doc.value["info"]["type"] != "http" {
@@ -67,7 +73,10 @@ pub(crate) fn validate_http(loaded: &LoadedRequest, allow_scripts: bool) -> Resu
             "Enable request scripts to send this request",
         ));
     }
-    reject_active(doc, runtime, &["assertions", "actions"])?;
+    if !allow_assertions {
+        reject_active(doc, runtime, &["assertions"])?;
+    }
+    reject_active(doc, runtime, &["actions"])?;
     for defaults in &loaded.defaults {
         reject_active(
             defaults,
@@ -479,6 +488,7 @@ async fn send(prepared: PreparedRequest) -> Result<HttpResponse> {
         status,
         headers,
         body,
+        assertions: vec![],
     })
 }
 

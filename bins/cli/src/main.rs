@@ -47,7 +47,8 @@ fn parse_variable(text: &str) -> std::result::Result<(String, String), String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Args::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(3),
         Err(error @ Error::Cancelled) => {
             eprintln!("{error}");
             ExitCode::from(130)
@@ -59,7 +60,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> nimblepost_core::Result<()> {
+async fn run(args: Args) -> nimblepost_core::Result<bool> {
     let Command::Run {
         request,
         collection,
@@ -104,7 +105,7 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
         _ = tokio::signal::ctrl_c() => { cancel.cancel(); Err(Error::Cancelled) }
     }?;
     let body_text = std::str::from_utf8(&result.body).ok();
-    let output = serde_json::json!({
+    let mut output = serde_json::json!({
         "status": result.status,
         "headers": result.headers.iter().map(|header| serde_json::json!({
             "name": header.name, "value": String::from_utf8_lossy(&header.value),
@@ -114,9 +115,16 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
         "bodyEncoding": if body_text.is_some() { "utf8" } else { "base64" },
         "bodyBytes": result.body.len()
     });
+    let passed = result
+        .assertions
+        .iter()
+        .all(|check| check.status == "passed");
+    if !result.assertions.is_empty() {
+        output["assertions"] = serde_json::json!(result.assertions);
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&output).expect("JSON values serialize")
     );
-    Ok(())
+    Ok(passed)
 }

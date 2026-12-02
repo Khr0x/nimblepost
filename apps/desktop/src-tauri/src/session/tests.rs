@@ -1507,7 +1507,7 @@ async fn desktop_executes_inline_hooks_only_for_an_enabled_send() {
     let document = serde_json::json!({
         "info": {"type":"http","name":"Scripted request"},
         "http": {"method":"GET","url":url},
-        "runtime":{"scripts":[
+        "runtime":{"assertions":[{"expression":"response.status","operator":"eq","value":"418"}],"scripts":[
             {"type":"before-request","code":"api.variables.set('path','desktop');"},
             {"type":"after-response","code":"if (response.status !== 200) throw new Error();"}
         ]}
@@ -1544,6 +1544,8 @@ async fn desktop_executes_inline_hooks_only_for_an_enabled_send() {
             .await
             .unwrap();
     });
-    assert_eq!(session.send(make_send(true)).await.unwrap().status, 200);
+    let response = session.send(make_send(true)).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.assertions[0].status, "failed");
     server.await.unwrap();
 }

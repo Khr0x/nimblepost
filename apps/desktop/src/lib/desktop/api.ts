@@ -42,6 +42,7 @@ export interface VariablePreview { name: string; value: string | null; scope: st
 export interface ResponseMeta {
   id: number; status: number; headers: { name: string; value: string }[];
   bodyBytes: number; elapsedMs: number; text: boolean; historyWarning: string | null;
+  assertions?: { kind: 'declarative' | 'script'; index: number; status: 'passed' | 'failed' | 'error'; message: string }[];
 }
 export interface SendInput { path: string; environment: string | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any>; allowScripts?: boolean }
 export interface HistoryEntry { timestamp: number; requestPath: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }

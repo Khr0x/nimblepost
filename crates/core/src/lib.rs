@@ -1,6 +1,7 @@
 //! Shared, headless OpenCollection execution engine.
 #![doc = include_str!("../README.md")]
 
+mod assertions;
 mod collection;
 mod collection_import;
 mod curl_import;
@@ -12,6 +13,7 @@ mod scripts;
 mod storage;
 mod workspace;
 
+pub use assertions::AssertionResult;
 pub use collection::{
     DefaultsDocument, Document, DocumentKind, LoadedRequest, load_defaults, load_environment,
     load_request, read_within,

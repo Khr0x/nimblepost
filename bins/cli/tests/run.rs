@@ -201,7 +201,7 @@ fn script_hooks_require_the_cli_flag() {
     let source = serde_json::json!({
         "info":{"type":"http","name":"CLI script"},
         "http":{"method":"GET","url":format!("http://{}/{{{{path}}}}",listener.local_addr().unwrap())},
-        "runtime":{"scripts":[
+        "runtime":{"assertions":[{"expression":"response.status","operator":"eq","value":"418"}],"scripts":[
             {"type":"before-request","code":"api.variables.set('path','cli');"},
             {"type":"after-response","code":"if (response.status !== 200) throw new Error();"}
         ]}
@@ -233,15 +233,10 @@ fn script_hooks_require_the_cli_flag() {
         .arg("--allow-scripts")
         .output()
         .unwrap();
-    assert!(
-        allowed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&allowed.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&allowed.stdout).unwrap()["status"],
-        200
-    );
+    assert_eq!(allowed.status.code(), Some(3));
+    let response: serde_json::Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(response["status"], 200);
+    assert_eq!(response["assertions"][0]["status"], "failed");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
     std::fs::remove_file(file).unwrap();
     server.join().unwrap();
