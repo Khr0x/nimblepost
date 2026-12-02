@@ -176,6 +176,15 @@ To compile the native executable without creating an installer:
 npm run desktop:build
 ```
 
+### Bundled collections
+
+Bundle layouts can be opened using **Open collection** on the folder containing
+an OpenCollection 1.0.0 `opencollection.yml` with `bundled: true`. Embedded
+HTTP requests and environments can be edited in place. CLI uses logical paths,
+for example `nimblepost run 00001/00002.yml --collection ./api --env Local`.
+Logical paths refer to item positions. The tree and defaults editor provide
+structural editing for filesystem collections.
+
 ## Try the included example
 
 Start the demo API in a separate terminal:

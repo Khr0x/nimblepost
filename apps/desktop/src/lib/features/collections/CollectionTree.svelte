@@ -98,7 +98,7 @@
     if (row.kind === 'request') return onchoose(row.owner.root, row.path);
     else if (row.kind === 'collection' && !row.owner.warning) return onchoose(row.owner.root);
     else if (row.kind === 'folder') toggle(row);
-    else if (row.kind === 'empty' && !row.owner.readOnly) oncreate(row.owner.root, 'request', row.path);
+    else if (row.kind === 'empty' && !row.owner.readOnly && !row.owner.bundled) oncreate(row.owner.root, 'request', row.path);
   }
   function keydown(event: KeyboardEvent) {
     if (locked || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -147,7 +147,7 @@
       {@const branch = row.kind === 'collection' || row.kind === 'folder'}
       {@const active = row.kind === 'request' && row.owner.root === selectedRoot && row.path === selectedPath}
       {@const summary = active && activeSummary ? activeSummary : summaries[row.owner.root]?.[row.path]}
-      <div id={`${id}-${index}`} role="treeitem" tabindex={-1} onkeydown={keydown} aria-level={row.depth + 1} aria-posinset={row.position} aria-setsize={row.siblings} aria-expanded={branch ? !closed.has(row.key) : undefined} aria-selected={row.kind === 'request' ? active : undefined} aria-disabled={row.kind === 'warning' || !!row.owner.warning || row.kind === 'empty' && row.owner.readOnly} aria-label={row.kind === 'request' ? `${summary?.method ?? 'HTTP'} ${summary?.name ?? row.name.replace(/\.ya?ml$/, '')}` : row.name} class="tree-virtual-row tree-row" class:active class:workspace-collection={row.kind === 'collection'} class:tree-focused={row.key === focused} style:top={`${index * TREE_ROW_HEIGHT}px`} style:--tree-depth={row.depth} data-tree-key={row.key} data-tree-root={row.owner.root} data-tree-path={row.path} data-tree-folder={row.kind === 'folder' ? 'true' : row.kind === 'request' ? 'false' : undefined} data-tree-collection={row.kind === 'collection' ? 'true' : undefined} onclick={() => focused = row.key}>
+      <div id={`${id}-${index}`} role="treeitem" tabindex={-1} onkeydown={keydown} aria-level={row.depth + 1} aria-posinset={row.position} aria-setsize={row.siblings} aria-expanded={branch ? !closed.has(row.key) : undefined} aria-selected={row.kind === 'request' ? active : undefined} aria-disabled={row.kind === 'warning' || !!row.owner.warning || row.kind === 'empty' && (row.owner.readOnly || row.owner.bundled)} aria-label={row.kind === 'request' ? `${summary?.method ?? 'HTTP'} ${summary?.name ?? row.name.replace(/\.ya?ml$/, '')}` : row.name} class="tree-virtual-row tree-row" class:active class:workspace-collection={row.kind === 'collection'} class:tree-focused={row.key === focused} style:top={`${index * TREE_ROW_HEIGHT}px`} style:--tree-depth={row.depth} data-tree-key={row.key} data-tree-root={row.owner.root} data-tree-path={row.path} data-tree-folder={row.kind === 'folder' ? 'true' : row.kind === 'request' ? 'false' : undefined} data-tree-collection={row.kind === 'collection' ? 'true' : undefined} onclick={() => focused = row.key}>
         {#if row.kind === 'collection'}
           <Button variant="ghost" class="tree-toggle" tabindex={-1} aria-label={`${closed.has(row.key) ? 'Expand' : 'Collapse'} collection ${row.name}`} aria-expanded={!closed.has(row.key)} onclick={() => toggle(row)}><ChevronRight size={12} class={`tree-chevron ${!closed.has(row.key) ? 'expanded' : ''}`} aria-hidden="true" /></Button>
           <Button variant="ghost" class={`collection-select ${selectedRoot === row.owner.root ? 'current' : ''}`} tabindex={-1} title={row.owner.root} disabled={!!row.owner.warning} onclick={() => activate(row)}><Folder size={14} aria-hidden="true" /><span>{row.name}</span>{#if row.owner.readOnly}<span class="readonly-tag">RO</span>{/if}</Button>
@@ -156,9 +156,9 @@
         {:else if row.kind === 'folder'}
           <Button variant="ghost" class="folder-toggle folder-label" tabindex={-1} aria-expanded={!closed.has(row.key)} onclick={() => toggle(row)}><ChevronRight size={12} class={`tree-chevron ${!closed.has(row.key) ? 'expanded' : ''}`} aria-hidden="true" /><Folder size={14} class="folder-symbol" aria-hidden="true" /><span class="tree-name">{row.name}</span></Button>
         {:else if row.kind === 'empty'}
-          <Button variant="ghost" class="tree-create" tabindex={-1} aria-label={`New request in ${row.owner.name}${row.path ? ` / ${row.path}` : ''}`} disabled={row.owner.readOnly} onclick={() => activate(row)}><Plus size={14} aria-hidden="true" />Request</Button>
+          <Button variant="ghost" class="tree-create" tabindex={-1} aria-label={`New request in ${row.owner.name}${row.path ? ` / ${row.path}` : ''}`} disabled={row.owner.readOnly || row.owner.bundled} onclick={() => activate(row)}><Plus size={14} aria-hidden="true" />Request</Button>
         {:else}<span class="tree-warning" role="alert" title={row.name}>{row.name}</span>{/if}
-        {#if branch || row.kind === 'request'}<Button variant="ghost" class="tree-action" tabindex={-1} aria-label={row.kind === 'collection' ? `Actions for collection ${row.name}` : row.kind === 'folder' ? `Actions for folder ${row.name}` : `Actions for ${row.name}`} title={`${row.kind === 'request' ? 'Request' : row.kind === 'folder' ? 'Folder' : 'Collection'} actions`} aria-haspopup="menu" disabled={row.kind !== 'collection' && row.owner.readOnly} onclick={onactions}><Ellipsis size={14} aria-hidden="true" /></Button>{/if}
+        {#if branch || row.kind === 'request'}<Button variant="ghost" class="tree-action" tabindex={-1} aria-label={row.kind === 'collection' ? `Actions for collection ${row.name}` : row.kind === 'folder' ? `Actions for folder ${row.name}` : `Actions for ${row.name}`} title={`${row.kind === 'request' ? 'Request' : row.kind === 'folder' ? 'Folder' : 'Collection'} actions`} aria-haspopup="menu" disabled={row.kind !== 'collection' && (row.owner.readOnly || row.owner.bundled)} onclick={onactions}><Ellipsis size={14} aria-hidden="true" /></Button>{/if}
       </div>
     {/each}
   </div>

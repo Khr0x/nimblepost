@@ -241,3 +241,48 @@ fn script_hooks_require_the_cli_flag() {
     std::fs::remove_file(file).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn cli_runs_a_bundled_request_by_its_collection_path() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = std::env::temp_dir().join(format!("nimblepost-{}-bundle", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let source = serde_json::json!({
+        "opencollection":"1.0.0","bundled":true,"info":{"name":"CLI bundle"},
+        "items":[{"info":{"type":"http","name":"CLI fixture"},"http":{"method":"GET","url":format!("http://{}/bundle",listener.local_addr().unwrap())}}]
+    }).to_string();
+    std::fs::write(root.join("opencollection.yml"), source).unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut input = vec![];
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut data = [0; 512];
+            let size = socket.read(&mut data).unwrap();
+            assert!(size > 0);
+            input.extend_from_slice(&data[..size]);
+        }
+        assert!(input.starts_with(b"GET /bundle HTTP/1.1"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .unwrap();
+    });
+    let output = cli()
+        .args(["run", "00001.yml", "--collection"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["status"],
+        200
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    server.join().unwrap();
+}

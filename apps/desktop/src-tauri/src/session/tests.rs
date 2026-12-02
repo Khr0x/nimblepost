@@ -1549,3 +1549,67 @@ async fn desktop_executes_inline_hooks_only_for_an_enabled_send() {
     assert_eq!(response.assertions[0].status, "failed");
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn desktop_opens_edits_and_executes_an_inline_bundled_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/inline", listener.local_addr().unwrap());
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("opencollection.yml");
+    let source = serde_json::json!({
+        "opencollection":"1.0.0","bundled":true,"info":{"name":"Inline fixture"},
+        "items":[{"info":{"type":"http","name":"Original"},"http":{"method":"GET","url":url}}]
+    })
+    .to_string();
+    std::fs::write(&file, source).unwrap();
+    let session = Session::default();
+    let collection = session.open(root.clone()).await.unwrap();
+    assert!(collection.bundled);
+    assert_eq!(collection.requests, ["00001.yml"]);
+    let summaries = session
+        .request_summaries(root.clone(), collection.requests)
+        .await
+        .unwrap();
+    assert_eq!(summaries["00001.yml"].name, "Original");
+    let view = session.read_request("00001.yml").await.unwrap();
+    let edited = session
+        .save(SaveInput {
+            revision: view.revision,
+            edits: vec![FieldEdit {
+                path: vec!["info".into(), "name".into()],
+                value: Some(serde_json::json!("Edited")),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(edited.name, "Edited");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = vec![];
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut buffer = [0; 512];
+            let size = socket.read(&mut buffer).await.unwrap();
+            assert!(size > 0);
+            input.extend_from_slice(&buffer[..size]);
+        }
+        assert!(input.starts_with(b"GET /inline HTTP/1.1"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .await
+            .unwrap();
+    });
+    let response = session
+        .send(SendInput {
+            path: "00001.yml".into(),
+            method: "GET".into(),
+            url,
+            revision: Some(edited.revision),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert!(!root.join("00001.yml").exists());
+    server.await.unwrap();
+}

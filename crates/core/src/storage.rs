@@ -115,7 +115,8 @@ impl Document {
         if expected == self.value {
             return Ok(self.clone());
         }
-        let edited = Self::from_yaml(self.path.clone(), syntax.to_string())?;
+        let mut edited = Self::from_yaml(self.path.clone(), syntax.to_string())?;
+        edited.backing = self.backing.clone();
         if edited.value != expected {
             return Err(self.error(
                 "yaml",
@@ -260,55 +261,71 @@ pub async fn save_document(original: Document, edited: Document) -> Result<Docum
         if original.path() != edited.path() {
             return Err(original.error("path", "The document destination changed"));
         }
-        let metadata = check_revision(&original)?;
-        if original.original() == edited.original() {
-            return Ok(original);
+        if original.backing.is_some() {
+            crate::bundled::save(original, edited)
+        } else {
+            save_atomic(original, edited)
         }
-        if metadata.permissions().readonly() {
-            return Err(Error::io(
-                original.path(),
-                std::io::ErrorKind::PermissionDenied.into(),
-            ));
-        }
-        let path = original.path();
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".nimblepost-")
-            .tempfile_in(path.parent().unwrap())
-            .map_err(|e| Error::io(path, e))?;
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|e| Error::io(path, e))?;
-        temporary
-            .write_all(edited.original().as_bytes())
-            .map_err(|e| Error::io(path, e))?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|e| Error::io(path, e))?;
-        if check_revision(&original).is_err() {
-            let (_, recovery) = temporary.keep().map_err(|e| Error::io(path, e.error))?;
-            return Err(conflict(path, Some(recovery)));
-        }
-        temporary
-            .persist(path)
-            .map_err(|e| Error::io(path, e.error))?;
-        #[cfg(unix)]
-        fs::File::open(path.parent().unwrap())
-            .and_then(|file| file.sync_all())
-            .map_err(|_| {
-                original.error(
-                    "save",
-                    "File replaced, but the directory could not be synced",
-                )
-            })?;
-        Ok(edited)
     })
     .await
     .map_err(|_| Error::config("", "save", "Could not complete the save"))?
 }
 
+pub(crate) fn save_atomic(original: Document, edited: Document) -> Result<Document> {
+    let metadata = check_revision(&original)?;
+    if original.original() == edited.original() {
+        return Ok(original);
+    }
+    if metadata.permissions().readonly() {
+        return Err(Error::io(
+            original.path(),
+            std::io::ErrorKind::PermissionDenied.into(),
+        ));
+    }
+    let path = original.path();
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".nimblepost-")
+        .tempfile_in(path.parent().unwrap())
+        .map_err(|e| Error::io(path, e))?;
+    temporary
+        .as_file()
+        .set_permissions(metadata.permissions())
+        .map_err(|e| Error::io(path, e))?;
+    temporary
+        .write_all(edited.original().as_bytes())
+        .map_err(|e| Error::io(path, e))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|e| Error::io(path, e))?;
+    if check_revision(&original).is_err() {
+        let (_, recovery) = temporary.keep().map_err(|e| Error::io(path, e.error))?;
+        return Err(conflict(path, Some(recovery)));
+    }
+    temporary
+        .persist(path)
+        .map_err(|e| Error::io(path, e.error))?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().unwrap())
+        .and_then(|file| file.sync_all())
+        .map_err(|_| {
+            original.error(
+                "save",
+                "File replaced, but the directory could not be synced",
+            )
+        })?;
+    Ok(edited)
+}
+
 pub async fn create_environment(root: PathBuf, name: String) -> Result<Document> {
+    let root = tokio::fs::canonicalize(&root)
+        .await
+        .map_err(|e| Error::io(&root, e))?;
+    if let Some(collection) = crate::collection::optional_collection(&root).await?
+        && collection.value()["bundled"] == true
+    {
+        return Err(collection.error("bundled", "This operation requires a filesystem collection"));
+    }
     tokio::task::spawn_blocking(move || {
         let _writer = WRITER.lock().unwrap();
         let root = fs::canonicalize(&root).map_err(|e| Error::io(&root, e))?;
@@ -545,7 +562,7 @@ pub async fn rename_folder(root: PathBuf, folder: String, name: String) -> Resul
     let root = tokio::fs::canonicalize(&root)
         .await
         .map_err(|e| Error::io(&root, e))?;
-    crate::collection::read_collection(&root).await?;
+    crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
         let _writer = WRITER.lock().unwrap();
         validate_folder_name(&root, &name, &name)?;
@@ -585,7 +602,7 @@ pub async fn create_folder(
     let root = tokio::fs::canonicalize(&root)
         .await
         .map_err(|e| Error::io(&root, e))?;
-    crate::collection::read_collection(&root).await?;
+    crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
         let _writer = WRITER.lock().unwrap();
         validate_folder_name(&root, &name, &folder)?;
@@ -681,7 +698,7 @@ async fn create_request_from_source(
     let root = tokio::fs::canonicalize(&root)
         .await
         .map_err(|e| Error::io(&root, e))?;
-    crate::collection::read_collection(&root).await?;
+    crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
         let _writer = WRITER.lock().unwrap();
         let file_name = if file_name.is_empty() {
@@ -791,7 +808,7 @@ pub async fn delete_request(root: PathBuf, original: Document) -> Result<()> {
     let root = tokio::fs::canonicalize(&root)
         .await
         .map_err(|e| Error::io(&root, e))?;
-    crate::collection::read_collection(&root).await?;
+    crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
         let _writer = WRITER.lock().unwrap();
         request_parent(&root, &original)?;
@@ -813,7 +830,7 @@ async fn copy_request(
     let root = tokio::fs::canonicalize(&root)
         .await
         .map_err(|e| Error::io(&root, e))?;
-    crate::collection::read_collection(&root).await?;
+    crate::collection::require_filesystem(&root).await?;
     request_name(&root, &name, &file_name)?;
     let parent = request_parent(&root, &original)?;
     let destination = parent.join(format!(

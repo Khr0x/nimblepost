@@ -377,7 +377,7 @@
   let saveRoot = $state('');
   let creatingSaveCollection = false;
   let pendingSaveName = '';
-  const saveCollections = $derived((workspace?.collections ?? []).filter(item => !item.readOnly && !item.warning));
+  const saveCollections = $derived((workspace?.collections ?? []).filter(item => !item.readOnly && !item.bundled && !item.warning));
   const saveCollection = $derived(saveCollections.find(item => item.root === saveRoot));
   let creationFolder = $state('');
   let creationSource = $state('');
@@ -386,6 +386,7 @@
   let menuPath = $state('');
   let menuFolder = $state(false);
   let menuCollection = $state(false);
+  const menuIsBundled = $derived(workspace?.collections.some(owner => owner.root === menuRoot && owner.bundled) ?? false);
   const menuCannotCreate = $derived(workspace?.collections.some(owner => owner.root === menuRoot && (owner.readOnly || !!owner.warning)) ?? true);
   let menuInvoker: HTMLElement | null = null;
   let creationReturnFocus: HTMLElement | null = null;
@@ -1487,10 +1488,10 @@
           <CollectionTree bind:this={treeView} collections={collectionTrees} summaries={requestSummaries} {summariesPending} onvisible={visibleRequests} selectedRoot={!home ? collection?.root ?? '' : ''} selectedPath={!home ? selected : ''} activeSummary={draft ? { name: requestName, method: method.toUpperCase() } : null} locked={workspaceBusy} onchoose={chooseCollection} oncreate={createIn} oncontextmenu={treeMenuTarget} onactions={showTreeMenu} />
           <ContextMenu.Content class="tree-menu" onCloseAutoFocus={(event) => { event.preventDefault(); if (!activeToolId && !gitOpening && !creation && !deletingRequest) void restoreTreeFocus(menuInvoker); }}>
             {#if menuCollection || menuFolder}
-              <ContextMenu.Item class="tree-menu-item" onSelect={() => openDefaults(menuRoot, menuPath)}><Settings2 size={14} aria-hidden="true" />{menuFolder ? 'Edit folder defaults' : 'Edit collection defaults'}</ContextMenu.Item>
-              <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate} onSelect={() => createIn(menuRoot, 'request', menuPath)}><Plus size={14} aria-hidden="true" />New request</ContextMenu.Item>
-              <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate} onSelect={() => createIn(menuRoot, 'folder', menuPath)}><FolderPlus size={14} aria-hidden="true" />New folder</ContextMenu.Item>
-              {#if menuFolder}<ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate} onSelect={() => beginFolderRename(menuRoot, menuPath)}><Pencil size={14} aria-hidden="true" />Rename</ContextMenu.Item>{/if}
+              <ContextMenu.Item class="tree-menu-item" disabled={menuIsBundled} onSelect={() => openDefaults(menuRoot, menuPath)}><Settings2 size={14} aria-hidden="true" />{menuFolder ? 'Edit folder defaults' : 'Edit collection defaults'}</ContextMenu.Item>
+              <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => createIn(menuRoot, 'request', menuPath)}><Plus size={14} aria-hidden="true" />New request</ContextMenu.Item>
+              <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => createIn(menuRoot, 'folder', menuPath)}><FolderPlus size={14} aria-hidden="true" />New folder</ContextMenu.Item>
+              {#if menuFolder}<ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => beginFolderRename(menuRoot, menuPath)}><Pencil size={14} aria-hidden="true" />Rename</ContextMenu.Item>{/if}
               {#if menuCollection}
                 <ContextMenu.Separator class="tree-menu-separator" />
                 <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate} onSelect={() => openGit(menuRoot)}><GitCompareArrows size={14} aria-hidden="true" />Git Changes</ContextMenu.Item>
@@ -1499,10 +1500,10 @@
                 <ContextMenu.Item class="tree-menu-item" title="Remove from workspace · files are kept" onSelect={() => removeCollection(menuRoot)}><X size={14} aria-hidden="true" />Remove from workspace</ContextMenu.Item>
               {/if}
             {:else}
-              <ContextMenu.Item class="tree-menu-item" onSelect={() => beginRequestAction('rename', menuPath, menuRoot)}><Pencil size={14} aria-hidden="true" />Rename</ContextMenu.Item>
-              <ContextMenu.Item class="tree-menu-item" onSelect={() => beginRequestAction('duplicate', menuPath, menuRoot)}><Copy size={14} aria-hidden="true" />Duplicate</ContextMenu.Item>
+              <ContextMenu.Item class="tree-menu-item" disabled={menuIsBundled} onSelect={() => beginRequestAction('rename', menuPath, menuRoot)}><Pencil size={14} aria-hidden="true" />Rename</ContextMenu.Item>
+              <ContextMenu.Item class="tree-menu-item" disabled={menuIsBundled} onSelect={() => beginRequestAction('duplicate', menuPath, menuRoot)}><Copy size={14} aria-hidden="true" />Duplicate</ContextMenu.Item>
               <ContextMenu.Separator class="tree-menu-separator" />
-              <ContextMenu.Item class="tree-menu-item" variant="destructive" onSelect={() => beginRequestDelete(menuPath, menuRoot)}><Trash2 size={14} aria-hidden="true" />Delete</ContextMenu.Item>
+              <ContextMenu.Item class="tree-menu-item" variant="destructive" disabled={menuIsBundled} onSelect={() => beginRequestDelete(menuPath, menuRoot)}><Trash2 size={14} aria-hidden="true" />Delete</ContextMenu.Item>
             {/if}
           </ContextMenu.Content>
         </ContextMenu.Root>
@@ -1531,7 +1532,7 @@
                 {#each environmentOptions as item (item.value)}<DropdownMenu.RadioItem class="workspace-option" value={item.value} closeOnSelect={true} title={item.label}>{#snippet children()}<span class="workspace-option-name">{item.label}</span>{/snippet}</DropdownMenu.RadioItem>{/each}
               </DropdownMenu.RadioGroup></div>
               <DropdownMenu.Label class="workspace-menu-label">Environments</DropdownMenu.Label>
-              <DropdownMenu.Item class="tree-menu-item" disabled={collection.readOnly} onSelect={() => manageEnvironment(true)}><Plus size={14} aria-hidden="true" />New environment</DropdownMenu.Item>
+              <DropdownMenu.Item class="tree-menu-item" disabled={collection.readOnly || collection.bundled} onSelect={() => manageEnvironment(true)}><Plus size={14} aria-hidden="true" />New environment</DropdownMenu.Item>
               <DropdownMenu.Item class="tree-menu-item" onSelect={() => manageEnvironment()}><Settings2 size={14} aria-hidden="true" />Manage environments</DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Root></div>{/if}
@@ -1596,7 +1597,7 @@
               <Button variant="ghost" size="lg" onclick={() => open(true)} disabled={loading}>Try example</Button>
             {/if}
             <Button variant={welcomeCollection ? 'default' : 'outline'} size="lg"
-              onclick={(event) => beginCreate(welcomeCollection && !welcomeCollection.readOnly ? 'request' : 'untitled-request', '', event.currentTarget)}
+              onclick={(event) => beginCreate(welcomeCollection && !welcomeCollection.readOnly && !welcomeCollection.bundled ? 'request' : 'untitled-request', '', event.currentTarget)}
               disabled={workspaceBusy || chunkLoading}><Plus aria-hidden="true" />New request</Button>
           </div>
           {#if error}<div class="error" role="alert">{error}</div>{/if}

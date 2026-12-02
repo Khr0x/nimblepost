@@ -28,7 +28,7 @@
   <nav class="environment-sidebar" aria-label={`Environments in ${collection.name}`}>
     <div class="environment-list-tools">
       <div class="environment-search"><Search size={14} aria-hidden="true" /><Input type="search" aria-label="Search environments" placeholder="Search…" bind:value={query} /></div>
-      <Button id="create-managed-environment" variant="ghost" size="icon-sm" aria-label="New environment" title="New environment" disabled={readOnly} onclick={oncreate}><Plus aria-hidden="true" /></Button>
+      <Button id="create-managed-environment" variant="ghost" size="icon-sm" aria-label="New environment" title="New environment" disabled={readOnly || collection.bundled} onclick={oncreate}><Plus aria-hidden="true" /></Button>
     </div>
     <ul class="environment-list">
       {#each environments as name (name)}
@@ -79,7 +79,7 @@
         <Button variant="ghost" size="sm" aria-label="Discard environment changes" onclick={ondiscard} disabled={disabled || !draft.edits.length}>Discard changes</Button>
       </div>
     {:else}
-      <div class="environment-editor-empty"><Database size={24} aria-hidden="true" /><h3>{collection.environments.length ? 'Choose an environment' : 'No environments yet'}</h3>{#if !collection.environments.length}<Button variant="outline" size="sm" disabled={readOnly} onclick={oncreate}><Plus aria-hidden="true" />New environment</Button>{/if}</div>
+      <div class="environment-editor-empty"><Database size={24} aria-hidden="true" /><h3>{collection.environments.length ? 'Choose an environment' : 'No environments yet'}</h3>{#if !collection.environments.length}<Button variant="outline" size="sm" disabled={readOnly || collection.bundled} onclick={oncreate}><Plus aria-hidden="true" />New environment</Button>{/if}</div>
     {/if}
   </div>
 </section>

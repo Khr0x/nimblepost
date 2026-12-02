@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use serde_json::{Map, Value};
@@ -11,7 +11,7 @@ use yaml_rust2::{
     scanner::{Scanner, Token, TokenType},
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, bundled};
 
 pub const MAX_YAML_BYTES: usize = 8 * 1024 * 1024;
 
@@ -29,6 +29,7 @@ pub struct Document {
     pub(crate) path: PathBuf,
     source: String,
     pub(crate) value: Value,
+    pub(crate) backing: Option<bundled::Backing>,
 }
 
 static VALIDATORS: LazyLock<BTreeMap<DocumentKind, jsonschema::Validator>> = LazyLock::new(|| {
@@ -118,6 +119,7 @@ impl Document {
             path,
             source,
             value,
+            backing: None,
         })
     }
 
@@ -141,6 +143,10 @@ impl Document {
         let source = String::from_utf8(bytes)
             .map_err(|_| Error::config(path, "yaml", "UTF-8 encoding is required"))?;
         Self::from_yaml(path, source)
+    }
+
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.path == other.path && self.source == other.source && self.backing == other.backing
     }
 
     pub fn original(&self) -> &str {
@@ -321,6 +327,9 @@ pub async fn load_request(
         ));
     }
     let collection = read_collection(&root).await?;
+    if collection.value["bundled"] == true {
+        return bundled::load(collection, relative, environment);
+    }
     let mut defaults = vec![collection];
     let mut folder_path = PathBuf::new();
     if let Some(parent) = relative.parent() {
@@ -381,13 +390,14 @@ pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
             return Err(collection.error(key, "Root field is unsupported for execution"));
         }
     }
-    if collection.value["bundled"] == true
-        || nonempty(&collection.value["items"])
+    if collection.value["bundled"] == true {
+        bundled::reject_mixed(root, &collection).await?;
+    } else if nonempty(&collection.value["items"])
         || nonempty(&collection.value["config"]["environments"])
     {
         return Err(collection.error(
             "bundled/items",
-            "Only filesystem collections can be executed. Bundled and mixed layouts are unsupported.",
+            "Inline items and environments require bundled: true",
         ));
     }
     reject_active(
@@ -396,6 +406,55 @@ pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
         &["proxy", "clientCertificates", "protobuf"],
     )?;
     Ok(collection)
+}
+
+/// Read a persisted request by the layout's workspace-relative identifier.
+pub async fn read_collection_request(root: &Path, path: &Path) -> Result<Document> {
+    let collection = read_collection(root).await?;
+    if collection.value["bundled"] == true {
+        bundled::request_document(&collection, path, Arc::from(collection.original()))
+    } else {
+        read_within(root, path).await
+    }
+}
+
+/// Read visible request documents, parsing a bundled collection only once.
+pub async fn visit_collection_requests(
+    root: &Path,
+    paths: &[String],
+    mut visit: impl FnMut(&str, &Document),
+) -> Result<()> {
+    let collection = read_collection(root).await?;
+    let bundled_source: Option<Arc<str>> =
+        (collection.value["bundled"] == true).then(|| Arc::from(collection.original()));
+    for path in paths {
+        let result = if let Some(source) = &bundled_source {
+            bundled::request_document(&collection, Path::new(path), source.clone())
+        } else {
+            read_within(root, Path::new(path)).await
+        };
+        if let Ok(document) = result {
+            visit(path, &document);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_filesystem(root: &Path) -> Result<()> {
+    let collection = read_collection(root).await?;
+    if collection.value["bundled"] == true {
+        return Err(collection.error("bundled", "This operation requires a filesystem collection"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn optional_collection(root: &Path) -> Result<Option<Document>> {
+    let marker = root.join("opencollection.yml");
+    match tokio::fs::symlink_metadata(&marker).await {
+        Ok(_) => read_collection(root).await.map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io(marker, error)),
+    }
 }
 
 pub async fn read_within(root: &Path, relative: &Path) -> Result<Document> {
@@ -491,6 +550,11 @@ pub async fn load_defaults(root: &Path, folder: &Path) -> Result<DefaultsDocumen
 }
 
 pub async fn load_environment(root: &Path, name: &str) -> Result<Document> {
+    if let Some(collection) = optional_collection(root).await?
+        && collection.value["bundled"] == true
+    {
+        return bundled::environment(&collection, name);
+    }
     let dir = root.join("environments");
     let mut entries = tokio::fs::read_dir(&dir)
         .await

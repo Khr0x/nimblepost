@@ -8,8 +8,8 @@ use nimblepost_core::{
     History, HistoryEntry, HttpResponse, LoadedRequest, VariablePreview, collection_index,
     create_collection, create_environment, create_folder, create_folder_defaults,
     create_request_from_draft, create_request_with_edits, delete_request, duplicate_request,
-    inherited_variables, load_defaults, load_environment, load_request, read_within, rename_folder,
-    rename_request, run_request, save_document,
+    inherited_variables, load_defaults, load_environment, load_request, read_collection_request,
+    rename_folder, rename_request, run_request, save_document, visit_collection_requests,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +54,7 @@ pub struct CollectionView {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     folder_names: BTreeMap<String, String>,
     environments: Vec<String>,
+    bundled: bool,
     read_only: bool,
     warning: Option<String>,
 }
@@ -194,6 +195,7 @@ impl CollectionView {
             folders: index.folders,
             folder_names: index.folder_names,
             environments: index.environments,
+            bundled: index.bundled,
             read_only,
             warning: None,
         }
@@ -329,6 +331,7 @@ impl Session {
                     folders: vec![],
                     folder_names: BTreeMap::new(),
                     environments: vec![],
+                    bundled: false,
                     warning: Some(error.to_string()),
                 },
             };
@@ -459,7 +462,7 @@ impl Session {
         {
             return Err("Select a request inside the collection".into());
         }
-        let document = read_within(&root, relative)
+        let document = read_collection_request(&root, relative)
             .await
             .map_err(|error| error.to_string())?;
         if document.value()["info"]["type"] != "http" {
@@ -472,7 +475,7 @@ impl Session {
             .snapshots
             .get(&revision)
             .filter(|(_, original)| original.path() == document.path())
-            .map(|(_, original)| original.original() != document.original());
+            .map(|(_, original)| !original.same_revision(&document));
         Ok(RequestInspection {
             request: Self::request_view(DocumentKind::HttpRequest, &document, 0),
             changed,
@@ -956,29 +959,26 @@ impl Session {
             return Err("Collection folder now points to a different location".into());
         }
         let mut summaries = BTreeMap::new();
-        for path in paths {
-            let Ok(document) = read_within(&root, Path::new(&path)).await else {
-                continue;
-            };
+        visit_collection_requests(&root, &paths, |path, document| {
             let value = document.value();
             if value["info"]["type"] != "http" {
-                continue;
+                return;
             }
             let Some(method) = value["http"]["method"]
                 .as_str()
                 .filter(|method| !method.is_empty())
             else {
-                continue;
+                return;
             };
             summaries.insert(
-                path.clone(),
+                path.to_owned(),
                 RequestSummary {
                     name: value["info"]["name"]
                         .as_str()
                         .filter(|name| !name.trim().is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| {
-                            Path::new(&path)
+                            Path::new(path)
                                 .file_stem()
                                 .unwrap_or_default()
                                 .to_string_lossy()
@@ -987,7 +987,9 @@ impl Session {
                     method: method.to_ascii_uppercase(),
                 },
             );
-        }
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         Ok(summaries)
     }
 
@@ -998,7 +1000,7 @@ impl Session {
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running")?;
-        let document = read_within(&self.root()?, Path::new(path))
+        let document = read_collection_request(&self.root()?, Path::new(path))
             .await
             .map_err(|e| e.to_string())?;
         if document.value()["info"]["type"] != "http" {
@@ -1326,7 +1328,7 @@ impl Session {
                 };
                 if let Some(revision) = input.revision.filter(|_|!transient) {
                     let (_, original, edited) = self.draft(revision, &input.edits).map_err(|_| nimblepost_core::Error::Config { path: loaded.request.path().into(), field: "draft".into(), message: "This draft cannot be sent. Save it or reload from disk." })?;
-                    if loaded.request.path() != original.path() || loaded.request.original() != original.original() { return Err(nimblepost_core::Error::Conflict { path: original.path().into(), temporary: None }); }
+                    if !loaded.request.same_revision(&original) { return Err(nimblepost_core::Error::Conflict { path: original.path().into(), temporary: None }); }
                     loaded.request = edited;
                 }
                 loaded.set_http_target(input.method, input.url);

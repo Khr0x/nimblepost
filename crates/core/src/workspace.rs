@@ -1,5 +1,5 @@
 use crate::{
-    Document, DocumentKind, Error, Result,
+    Document, DocumentKind, Error, Result, bundled,
     collection::{read_collection, read_within},
 };
 use std::{
@@ -14,6 +14,7 @@ pub struct CollectionIndex {
     pub folders: Vec<String>,
     pub folder_names: BTreeMap<String, String>,
     pub environments: Vec<String>,
+    pub bundled: bool,
 }
 
 pub struct RequestInfo {
@@ -53,6 +54,9 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
         .await
         .map_err(|e| Error::io(root.as_ref(), e))?;
     let collection = read_collection(&root).await?;
+    if collection.value()["bundled"] == true {
+        return bundled::index(root, &collection);
+    }
     let mut requests = Vec::new();
     let mut directories = Vec::new();
     let mut folder_names = BTreeMap::new();
@@ -74,10 +78,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
             let file_type = entry.file_type().await.map_err(|e| Error::io(&path, e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             // Symlink roots can be opened explicitly; discovery never follows links.
-            if file_type.is_symlink()
-                || name.starts_with('.')
-                || ["node_modules", "scripts", "fixtures", "auth"].contains(&name.as_str())
-            {
+            if file_type.is_symlink() || skip_folder_entry(&name) {
                 continue;
             }
             if file_type.is_dir() {
@@ -160,6 +161,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
         folders: directories,
         folder_names,
         environments: environments.into_iter().collect(),
+        bundled: false,
     })
 }
 
@@ -172,7 +174,11 @@ fn relative_path(root: &Path, path: &Path) -> Result<String> {
         .replace('\\', "/"))
 }
 
-fn is_yaml(path: &Path) -> bool {
+pub(crate) fn skip_folder_entry(name: &str) -> bool {
+    name.starts_with('.') || ["node_modules", "scripts", "fixtures", "auth"].contains(&name)
+}
+
+pub(crate) fn is_yaml(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|s| s.to_str()),
         Some("yml" | "yaml")

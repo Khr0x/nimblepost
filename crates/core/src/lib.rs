@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 mod assertions;
+mod bundled;
 mod collection;
 mod collection_import;
 mod curl_import;
@@ -16,7 +17,7 @@ mod workspace;
 pub use assertions::AssertionResult;
 pub use collection::{
     DefaultsDocument, Document, DocumentKind, LoadedRequest, load_defaults, load_environment,
-    load_request, read_within,
+    load_request, read_collection_request, read_within, visit_collection_requests,
 };
 pub use collection_import::{
     CollectionImportPlan as PostmanPlan, CollectionImportPreview as PostmanPreview,
