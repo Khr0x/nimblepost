@@ -601,7 +601,7 @@
       // Read metadata before replacing the view, avoiding an intermediate render and variable-context request.
       const nextEnvironment = collection?.environments.includes(item.environment) ? item.environment : '';
       let environmentView: RequestInfo | null = null;
-      try { environmentView = nextEnvironment ? await api.environment(nextEnvironment) : null; }
+      try { environmentView = nextEnvironment ? await api.inspectEnvironment(nextEnvironment) : null; }
       catch (e) { error = String(e); }
       if (item.path && !item.externalChange) {
         try {
@@ -763,7 +763,7 @@
   }
   async function environmentChanged(next = environment) {
     const wasLoading = loading; loading = true;
-    try { applyRequestEnvironment(next, next ? await api.environment(next) : null); }
+    try { applyRequestEnvironment(next, next ? await api.inspectEnvironment(next) : null); }
     catch (e) { error = String(e); }
     finally { loading = wasLoading; }
   }

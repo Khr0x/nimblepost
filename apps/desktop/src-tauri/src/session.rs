@@ -1061,7 +1061,11 @@ impl Session {
         Ok((kind, original, edited))
     }
 
-    pub async fn read_environment(&self, name: &str) -> Result<RequestView, String> {
+    pub async fn read_environment(
+        &self,
+        name: &str,
+        inspect_only: bool,
+    ) -> Result<RequestView, String> {
         #[cfg(feature = "native-validation")]
         let _timing = crate::validation::Stage::start("environment-read", 1);
         let _operation = self
@@ -1071,6 +1075,9 @@ impl Session {
         let document = load_environment(&self.root()?, name)
             .await
             .map_err(|e| e.to_string())?;
+        if inspect_only {
+            return Ok(Self::request_view(DocumentKind::Environment, &document, 0));
+        }
         Ok(self.snapshot(DocumentKind::Environment, document))
     }
 

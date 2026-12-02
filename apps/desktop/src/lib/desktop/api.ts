@@ -125,6 +125,7 @@ export const api = {
   defaults: (folder: string) => invoke<DefaultsView>('read_defaults', { folder }),
   createFolderDefaults: (folder: string, edits: FieldEdit[]) => invoke<RequestInfo>('create_folder_defaults', { folder, edits }),
   environment: (name: string) => invoke<RequestInfo>('read_environment', { name }),
+  inspectEnvironment: (name: string) => invoke<RequestInfo>('read_environment', { name, inspectOnly: true }),
   variables: (path: string | null, environment: string | null) => invoke<VariablePreview[]>('read_variable_context', { path, environment }),
   createEnvironment: (name: string) => invoke<RequestInfo>('create_environment', { name }),
   history: () => invoke<HistoryView>('read_history'),

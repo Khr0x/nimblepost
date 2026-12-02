@@ -311,9 +311,12 @@ pub(crate) async fn create_folder_defaults(
 #[tauri::command]
 pub(crate) async fn read_environment(
     name: String,
+    inspect_only: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<RequestView, String> {
-    session.read_environment(&name).await
+    session
+        .read_environment(&name, inspect_only.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 pub(crate) async fn create_environment(

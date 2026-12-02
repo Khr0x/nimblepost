@@ -1625,3 +1625,52 @@ async fn desktop_opens_edits_and_executes_an_inline_bundled_request() {
     assert!(!root.join("00001.yml").exists());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn inspecting_an_environment_preserves_the_editor_revision_and_disk_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let marker = root.join("opencollection.yml");
+    let bundle = serde_json::json!({
+        "opencollection": "1.0.0", "info": {"name": "Review"}, "bundled": true,
+        "config": {"environments": [{"name": "Local"}]}
+    });
+    std::fs::write(&marker, bundle.to_string()).unwrap();
+    let session = Session::default();
+    session.open(root).await.unwrap();
+    let editor = session.read_environment("Local", false).await.unwrap();
+    let preview = session.read_environment("Local", true).await.unwrap();
+    assert_eq!(preview.revision, 0);
+    assert_eq!(preview.document, editor.document);
+    let rename = |revision, name| SaveInput {
+        revision,
+        edits: vec![FieldEdit {
+            path: vec!["name".into()],
+            value: Some(serde_json::json!(name)),
+        }],
+    };
+    assert!(
+        session
+            .save(rename(preview.revision, "Preview"))
+            .await
+            .is_err()
+    );
+    let saved = session.save(rename(editor.revision, "Dev")).await.unwrap();
+    assert_eq!(saved.name, "Dev");
+
+    let changed = format!(
+        "{}\n# external edit\n",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+    std::fs::write(&marker, &changed).unwrap();
+    session.read_environment("Dev", true).await.unwrap();
+    assert!(
+        session
+            .save(rename(saved.revision, "Stale"))
+            .await
+            .err()
+            .unwrap()
+            .contains("Conflict")
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), changed);
+}
