@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -442,6 +444,7 @@ fn openapi_blocks_unrepresentable_operations_and_unsafe_references() {
     let description = json!({
         "openapi":"3.1.1","info":{"title":"Blocked examples"},"servers":[{"url":"https://example.test"}],
         "paths":{
+            "/dots/{name}":{"get":{"parameters":[{"in":"path","name":"name","required":true,"schema":{"type":"string"},"example":".."}]}},
             "/cycle":{"get":{"parameters":[{"$ref":"#/components/parameters/Loop"}]}},
             "/remote":{"$ref":"https://example.invalid/should-not-load.yaml"},
             "/escape":{"$ref":"%2e%2e/outside.yaml"},
@@ -462,6 +465,7 @@ fn openapi_blocks_unrepresentable_operations_and_unsafe_references() {
     assert_eq!(ids(&plan).len(), 2);
     for reason in [
         "cycle",
+        "safe scalar example",
         "local relative",
         "leaves the selected",
         "missing value",
@@ -637,4 +641,79 @@ async fn openapi_api_keys_only_conflict_with_emitted_parameters() {
         ctx.secrets.insert(slot.into(), "test-key".into());
         prepare(&loaded, &ctx).unwrap();
     }
+}
+
+#[tokio::test]
+async fn openapi_allows_at_in_route_and_server_path_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let spec = json!({"openapi":"3.1.1","info":{"title":"Members"},"paths":{"/members/@me":{"get":{}}},
+        "servers":[{"url":"https://example.test/@catalog"},{"url":"/{prefix}","variables":{"prefix":{"default":"@relative"}}},
+                   {"url":"https://user@example.test/api"},{"url":"https://@example.test/api"},
+                   {"url":"https://{host}/api","variables":{"host":{"default":"reader@example.test"}}}]});
+    let source =
+        OpenApiSource::open(&file(dir.path(), "api.json", &spec.to_string()), &cancel).unwrap();
+    let catalog = serde_json::to_value(source.catalog()).unwrap();
+    assert_eq!(catalog["servers"].as_array().unwrap().len(), 2);
+    for (i, (url, path)) in [
+        ("https://example.test/@catalog", "@catalog"),
+        ("/@relative", "@relative"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let plan = source
+            .preview(server(&source, url), Some("https://example.test"), &cancel)
+            .unwrap();
+        assert_eq!(ids(&plan), [0]);
+        let root = plan
+            .publish(
+                dir.path(),
+                &format!("members-{i}"),
+                &[0],
+                true,
+                true,
+                &cancel,
+            )
+            .unwrap();
+        let req = load_request(
+            &root,
+            &collection_index(&root).await.unwrap().requests[0],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            req.request.value()["http"]["url"],
+            format!("https://example.test/{path}/members/@me")
+        );
+    }
+}
+
+#[tokio::test]
+async fn openapi_simple_path_expansion_preserves_unreserved_bytes_on_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spec = json!({"openapi":"3.0.3","info":{"title":"Releases"},"servers":[{"url":format!("http://{}", listener.local_addr().unwrap())}],
+      "paths":{"/releases/{id}":{"get":{"parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"},"example":"release-2_1.0~rc/a #%"}]}}}});
+    let source =
+        OpenApiSource::open(&file(dir.path(), "api.json", &spec.to_string()), &cancel).unwrap();
+    let plan = source.preview(0, None, &cancel).unwrap();
+    let root = plan
+        .publish(dir.path(), "release", &[0], true, true, &cancel)
+        .unwrap();
+    let req = load_request(
+        &root,
+        &collection_index(&root).await.unwrap().requests[0],
+        None,
+    )
+    .await
+    .unwrap();
+    let prepared = prepare(&req, &Default::default()).unwrap();
+    let line = support::received_request_line(&listener, prepared).await;
+    assert_eq!(
+        line,
+        "GET /releases/release-2_1.0~rc%2Fa%20%23%25 HTTP/1.1\r\n"
+    );
 }

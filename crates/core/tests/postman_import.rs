@@ -1,3 +1,5 @@
+mod support;
+
 use std::{fs, path::Path};
 
 use nimblepost_core::{
@@ -321,7 +323,8 @@ fn postman_reports_dynamic_inputs_and_ambiguous_queries() {
         {"name":"Conflicting", "request":{"method":"GET", "url":{"raw":"https://example.test/?tag=one", "query":[{"key":"tag","value":"two"}]}}},
         {"name":"Userinfo", "request":{"method":"GET", "url":"https://private-user:private-password@example.test"}},
         {"name":"Unsupported auth", "request":{"method":"GET", "url":"https://example.test/", "auth":{"type":"oauth2"}}},
-        {"name":"Template URL", "request":{"method":"GET", "url":"{{ baseUrl }}/path?q=a%20b", "header":[{"key":"Authorization","value":"{{ session }}"}]}}
+        {"name":"Template URL", "request":{"method":"GET", "url":"{{ baseUrl }}/path?q=a%20b", "header":[{"key":"Authorization","value":"{{ session }}"}]}},
+        {"name":"Encoded literal disagrees with a raw template","request":{"method":"GET","url":{"raw":"https://example.test/?tag={{term}}","query":[{"key":"tag","value":"%7B%7Bterm%7D%7D"}]}}}
     ]});
     let plan = preview(&source.to_string(), None);
     let review = report(&plan);
@@ -355,8 +358,6 @@ fn postman_reports_dynamic_inputs_and_ambiguous_queries() {
 
 #[tokio::test]
 async fn postman_raw_query_preserves_encoded_literals_and_real_templates_on_the_wire() {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
@@ -411,21 +412,96 @@ async fn postman_raw_query_preserves_encoded_literals_and_real_templates_on_the_
             ctx.secrets.insert(slot.into(), "runtime".into());
         }
         let prepared = prepare(&loaded, &ctx).unwrap();
-        let receive = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut first = String::new();
-            BufReader::new(&mut socket)
-                .read_line(&mut first)
-                .await
-                .unwrap();
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            first
-        };
-        let (response, first) = tokio::join!(execute(prepared, &cancel), receive);
-        assert_eq!(response.unwrap().status, 200);
+        let first = support::received_request_line(&listener, prepared).await;
         assert_eq!(first, format!("GET /?{expected} HTTP/1.1\r\n"));
     }
+}
+
+#[tokio::test]
+async fn postman_structured_queries_accept_encoded_and_decoded_fields_in_order() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/report", listener.local_addr().unwrap());
+    let raw = "q=A%2BB&q=a+b&q=tea%20time&q=tea%20time&q=%26&q=%252B&row%5Fname={{term}}";
+    let rows = json!([
+        {"key":"q","value":"A%2BB"}, {"key":"q","value":"a+b"}, {"key":"off+key","value":"C++","disabled":true},
+        {"key":"q","value":"tea%20time"}, {"key":"q","value":"tea time"}, {"key":"q","value":"%26"}, {"key":"q","value":"%2B"},
+        {"key":"row%5fname","value":"{{term}}"}
+    ]);
+    let items = [raw.to_owned(), raw.replace("a+b&", "a+b&off%2Bkey=C%2B%2B&")].map(|query|
+        json!({"name":"Report","request":{"method":"GET","url":{"raw":format!("{url}?{query}"),"query":rows}}}));
+    let source = json!({"info":{"name":"SDK queries","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"term","value":"a&b"}], "item":items});
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), [0, 1]);
+    let root = plan
+        .publish(dir.path(), "reports", &[0, 1], true, true, &cancel)
+        .unwrap();
+    for path in collection_index(&root).await.unwrap().requests {
+        let loaded = load_request(&root, path, None).await.unwrap();
+        let params = loaded.request.value()["http"]["params"].as_array().unwrap();
+        assert_eq!(
+            params[2],
+            json!({"name":"off+key","value":"C++","type":"query","disabled":true})
+        );
+        let prepared = prepare(&loaded, &Default::default()).unwrap();
+        let line = support::received_request_line(&listener, prepared).await;
+        assert_eq!(
+            line,
+            "GET /report?q=A%2BB&q=a+b&q=tea+time&q=tea+time&q=%26&q=%252B&row_name=a%26b HTTP/1.1\r\n"
+        );
+    }
+}
+
+#[test]
+fn postman_blocks_managed_api_key_headers_in_preview() {
+    let items = ["X-Access", "hOsT", "Content-Length", "Connection", "Trailer"].map(|key|
+        json!({"name":key,"request":{"method":"GET","url":"https://example.test/",
+            "auth":{"type":"apikey","apikey":[{"key":"in","value":"header"},{"key":"key","value":key},{"key":"value","value":"{{demo}}"}]}}}));
+    let source = json!({"info":{"name":"Keys","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":items});
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), [0]);
+    for item in &review["items"].as_array().unwrap()[1..] {
+        assert!(item["blocked"].as_str().unwrap().contains("transport"));
+    }
+}
+
+#[tokio::test]
+async fn postman_unpaired_structured_query_fields_remain_literal() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = json!({
+        "info":{"name":"Structured rows","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "item":[{"name":"Report","request":{"method":"GET","url":{"raw":"https://example.test/report",
+            "query":[{"key":"lang","value":"C++"},{"key":"off+key","value":"%7B%7Bname%7D%7D","disabled":true}]}}}]
+    });
+    let plan = preview(&source.to_string(), None);
+    assert_eq!(compatible(&report(&plan)), [0]);
+    let root = plan
+        .publish(
+            dir.path(),
+            "out",
+            &[0],
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let req = load_request(
+        &root,
+        &collection_index(&root).await.unwrap().requests[0],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        req.request.value()["http"]["params"],
+        json!([
+            {"type":"query","name":"lang","value":"C++"},
+            {"type":"query","name":"off+key","value":"%7B%7Bname%7D%7D","disabled":true}
+        ])
+    );
+    prepare(&req, &Default::default()).unwrap();
 }

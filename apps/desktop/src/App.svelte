@@ -9,6 +9,7 @@
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
   import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
   import { fileTree, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
+  import { environmentSecrets } from '$lib/features/environments/secrets';
   import { refreshDefaultsTabs } from '$lib/features/collections/defaults';
   import CollectionImport from '$lib/features/collections/CollectionImport.svelte';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
@@ -511,12 +512,21 @@
         }
       }
       if (environment && collection && !collection.warning && !collection.environments.includes(environment)) {
-        environment = ''; secrets = {}; secretNames = [];
+        applyRequestEnvironment('', null);
       }
       if (managedEnvironment && collection && !collection.warning && !collection.environments.includes(managedEnvironment) && !envDraft?.edits.length) {
         managedEnvironment = ''; envDraft = null;
       }
       if (collection && roots.has(collection.root) && gitCheckoutRoots.has(collection.root)) {
+        if (environment) {
+          try {
+            if (collection.warning) applyRequestEnvironment('', null);
+            else applyRequestEnvironment(environment, await api.inspectEnvironment(environment), secrets);
+          } catch {
+            applyRequestEnvironment('', null);
+            error = 'The request environment could not be reloaded. Select it again to retry.';
+          }
+        }
         if (!collection.warning) {
           if (managedEnvironment && !envDraft?.edits.length) {
             try { envDraft = draftFrom(await api.environment(managedEnvironment)); environmentError = ''; }
@@ -619,10 +629,8 @@
       }
       activeRequestTab = id; selected = item.path; draft = item.draft;
       requestName = draft.value.info?.name ?? 'Untitled'; method = draft.value.http?.method ?? 'GET'; url = draft.value.http?.url ?? '';
-      environment = nextEnvironment; baseUrl = item.baseUrl;
+      applyRequestEnvironment(nextEnvironment, environmentView); baseUrl = item.baseUrl;
       response = item.response; body = item.body; offset = item.offset; decoder = item.decoder ?? new TextDecoder(); notice = item.recoveryNotice ?? ''; home = false;
-      secrets = {};
-      secretNames = (environmentView?.document.variables ?? []).filter((row: { secret?: boolean; disabled?: boolean }) => row.secret && !row.disabled).map((row: { name: string }) => row.name);
     } catch (e) {
       error = String(e);
       if (previousRoot && previousRoot !== collection?.root) updateCollection(await api.selectCollection(previousRoot));
@@ -763,10 +771,11 @@
     if (untitled) { draft = untitledDraft(); requestName = 'Untitled'; method = 'GET'; url = ''; error = ''; notice = ''; stashRequestTab(); return; }
     if (selected) { loading = true; try { accept(await api.request(selected)); bodyEditorReset++; error = ''; notice = 'Reloaded from disk.'; } catch (e) { error = String(e); } finally { loading = false; } }
   }
-  function applyRequestEnvironment(name: string, view: RequestInfo | null) {
+  function applyRequestEnvironment(name: string, view: RequestInfo | null, supplied?: Record<string, string>) {
+    const { names, values } = environmentSecrets(view?.document.variables ?? [], supplied);
     environment = name;
-    secrets = {};
-    secretNames = (view?.document.variables ?? []).filter((row: { secret?: boolean; disabled?: boolean }) => row.secret && !row.disabled).map((row: { name: string }) => row.name);
+    secretNames = names;
+    secrets = values;
   }
   async function environmentChanged(next = environment) {
     const wasLoading = loading; loading = true;

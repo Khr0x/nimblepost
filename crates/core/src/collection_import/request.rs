@@ -1,18 +1,17 @@
 use std::collections::BTreeSet;
 
-use reqwest::{
-    Method, Url,
-    header::{HeaderName, HeaderValue},
-};
+use reqwest::{Method, Url, header::HeaderValue};
 use serde_json::{Value, json};
 
 use super::{
     Converter, GENERATED_SECRET_PREFIX, credential_key, row_enabled, scope_issue,
-    supported_variable,
+    supported_variable, validate_header_name,
 };
 use crate::collection::nonempty;
 
 type Converted<T> = Result<T, &'static str>;
+const QUERY_MISMATCH: &str =
+    "The URL and its query rows disagree. Review the export before importing this request.";
 const BAD_TEMPLATE: &str = "A placeholder is dynamic, malformed, or unsupported.";
 
 pub(super) fn convert(
@@ -134,27 +133,7 @@ impl RequestConverter {
                 let value = row["value"]
                     .as_str()
                     .ok_or("A header needs a string value.")?;
-                // Header name templates cannot safely classify credential or framing headers.
-                let parsed = HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|_| "Use literal HTTP header names.")?;
-                if enabled
-                    && matches!(
-                        parsed.as_str(),
-                        "host"
-                            | "content-length"
-                            | "transfer-encoding"
-                            | "connection"
-                            | "upgrade"
-                            | "expect"
-                            | "te"
-                            | "trailer"
-                            | "proxy-connection"
-                    )
-                {
-                    return Err(
-                        "A manually managed connection or framing header cannot be imported.",
-                    );
-                }
+                validate_header_name(name, enabled)?;
                 let value = if credential_key(name) {
                     self.credential(value)?
                 } else {
@@ -255,7 +234,10 @@ impl RequestConverter {
         let values = structured
             .as_array()
             .ok_or("The URL query list is invalid.")?;
-        let mut rows = Vec::new();
+        // Some exports include disabled rows in raw. Others only serialize active rows.
+        let includes_disabled = raw_rows.len() == values.len();
+        let mut pairs = raw_rows.iter();
+        let mut params = Vec::with_capacity(values.len());
         for row in values {
             let name = row["key"]
                 .as_str()
@@ -264,38 +246,22 @@ impl RequestConverter {
                 .as_str()
                 .or_else(|| row["value"].is_null().then_some(""))
                 .ok_or("A query parameter needs a string value.")?;
-            rows.push((
-                name,
-                value,
-                row_enabled(row).ok_or("A query parameter has an invalid enabled state.")?,
-            ));
-        }
-        if !raw_rows.is_empty() {
-            let all = rows.iter().map(|&(name, value, _)| (name, value));
-            let active = rows
-                .iter()
-                .filter(|row| row.2)
-                .map(|&(name, value, _)| (name, value));
-            // A structured row is interpolated after decoding. Reject conflicting
-            // representations instead of promoting encoded braces to a variable.
-            for row in &raw_rows {
-                row.param_value()?;
-            }
-            let fields = || {
-                raw_rows
-                    .iter()
-                    .map(|row| (row.name.as_str(), row.value.as_str()))
-            };
-            if !fields().eq(all) && !fields().eq(active) {
-                return Err(
-                    "The URL and its query rows disagree. Review the export before importing this request.",
-                );
+            let enabled =
+                row_enabled(row).ok_or("A query parameter has an invalid enabled state.")?;
+            if !raw_rows.is_empty() && (enabled || includes_disabled) {
+                let pair = pairs
+                    .next()
+                    .filter(|pair| pair.matches(name, value))
+                    .ok_or(QUERY_MISMATCH)?;
+                params.push(self.query(&pair.name, pair.param_value()?, enabled)?);
+            } else {
+                // Without a matching raw field, the structured text is authoritative.
+                params.push(self.query(name, value, enabled)?);
             }
         }
-        let params = rows
-            .into_iter()
-            .map(|(name, value, enabled)| self.query(name, value, enabled))
-            .collect::<Converted<Vec<_>>>()?;
+        if pairs.next().is_some() {
+            return Err(QUERY_MISMATCH);
+        }
         Ok((base.to_owned(), params))
     }
 
@@ -348,9 +314,12 @@ impl RequestConverter {
                 let key = auth_field(auth, kind, "key")?;
                 let placement = auth_field(auth, kind, "in")?;
                 match placement {
-                    "header"
-                        if HeaderName::from_bytes(key.as_bytes()).is_ok()
-                            && !header_in_use(key) => {}
+                    "header" => {
+                        validate_header_name(key, true)?;
+                        if header_in_use(key) {
+                            return Err("API key authentication conflicts with a header.");
+                        }
+                    }
                     "query" => {
                         literal_query_key(key)?;
                         if params
@@ -429,14 +398,28 @@ impl RawQueryPair<'_> {
     }
 
     fn param_value(&self) -> Converted<&str> {
-        if self.value.contains("{{") || self.value.contains("}}") {
-            let expected = decode_query_field(&sample(self.encoded_value(), false)?)?;
-            if sample(&self.value, false).ok().as_ref() != Some(&expected) {
-                return Err("Encoded literal braces cannot be represented in this query row.");
-            }
-        }
-        Ok(&self.value)
+        param_value(self.encoded_value(), &self.value)
     }
+
+    fn matches(&self, name: &str, value: &str) -> bool {
+        // A structured field may contain decoded text or the SDK's encoded spelling.
+        let matches_field = |field: &str, decoded: &str| {
+            field == decoded || decode_query_field(field).is_ok_and(|text| text == decoded)
+        };
+        matches_field(name, &self.name)
+            && matches_field(value, &self.value)
+            && (value == self.value || param_value(value, &self.value).is_ok())
+    }
+}
+
+fn param_value<'a>(encoded: &str, decoded: &'a str) -> Converted<&'a str> {
+    if decoded.contains("{{") || decoded.contains("}}") {
+        let expected = decode_query_field(&sample(encoded, false)?)?;
+        if sample(decoded, false).ok().as_ref() != Some(&expected) {
+            return Err("Encoded literal braces cannot be represented in this query row.");
+        }
+    }
+    Ok(decoded)
 }
 
 fn decode_query_field(field: &str) -> Converted<String> {

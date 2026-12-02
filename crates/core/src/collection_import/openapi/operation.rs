@@ -1,13 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{
-    Url,
-    header::{HeaderName, HeaderValue},
-};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::{Url, header::HeaderValue};
 use serde_json::{Value, json};
 
-use super::super::{GENERATED_SECRET_PREFIX, check_cancel, credential_key};
+use super::super::{GENERATED_SECRET_PREFIX, check_cancel, credential_key, validate_header_name};
 use super::{
     OpenApiSource, Operation, privacy,
     refs::{Converted, Documents, Node},
@@ -208,7 +205,7 @@ impl Parts {
             return Err("Credentials in path parameters cannot be imported.".into());
         }
         if location == "header" {
-            header_name(name)?;
+            validate_header_name(name, true)?;
         } else if location == "query" {
             query_name(name)?;
         }
@@ -293,7 +290,7 @@ impl Parts {
                     .ok_or("The API key needs a placement.")?;
                 match placement {
                     "header" => {
-                        header_name(name)?;
+                        validate_header_name(name, true)?;
                         if self.headers.iter().any(|row| {
                             row["name"]
                                 .as_str()
@@ -455,25 +452,6 @@ fn scalar(value: &Value) -> Converted<String> {
     Ok(text)
 }
 
-fn header_name(name: &str) -> Converted<()> {
-    let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "A header name is invalid.")?;
-    if matches!(
-        name.as_str(),
-        "host"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "upgrade"
-            | "expect"
-            | "te"
-            | "trailer"
-            | "proxy-connection"
-    ) {
-        return Err("Manually managed transport headers cannot be imported.".into());
-    }
-    Ok(())
-}
-
 fn query_name(name: &str) -> Converted<()> {
     if name.is_empty() || name.contains(['{', '}']) || name.chars().any(char::is_control) {
         return Err("Use a literal nonempty query parameter name.".into());
@@ -481,10 +459,17 @@ fn query_name(name: &str) -> Converted<()> {
     Ok(())
 }
 
+// RFC 6570 simple expansion leaves the RFC 3986 unreserved set unchanged.
+const PATH_PARAM_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 fn route(raw: &str, values: &BTreeMap<String, String>) -> Converted<String> {
     if !raw.starts_with('/')
         || raw.starts_with("//")
-        || raw.contains(['?', '#', '\\', '@'])
+        || raw.contains(['?', '#', '\\'])
         || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
     {
         return Err(
@@ -507,7 +492,7 @@ fn route(raw: &str, values: &BTreeMap<String, String>) -> Converted<String> {
             .ok_or("A path placeholder needs a safe scalar example.")?;
         used.insert(name);
         out.push_str(before);
-        out.push_str(&utf8_percent_encode(value, NON_ALPHANUMERIC).to_string());
+        out.push_str(&utf8_percent_encode(value, PATH_PARAM_ENCODE_SET).to_string());
         rest = tail;
     }
     if rest.contains('}') || used.len() != values.len() {

@@ -9,6 +9,7 @@ use std::{
     path::PathBuf,
 };
 
+use reqwest::header::HeaderName;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -602,6 +603,27 @@ fn scope_issue(item: &Value) -> Option<&'static str> {
     .iter()
     .any(|key| nonempty(&item[*key]))
     .then_some("Postman request settings on this item cannot be imported.")
+}
+
+fn validate_header_name(name: &str, enabled: bool) -> Result<(), &'static str> {
+    let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "A header name is invalid.")?;
+    if enabled
+        && matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "upgrade"
+                | "expect"
+                | "te"
+                | "trailer"
+                | "proxy-connection"
+        )
+    {
+        return Err("Manually managed transport headers cannot be imported.");
+    }
+    Ok(())
 }
 
 fn row_enabled(row: &Value) -> Option<bool> {

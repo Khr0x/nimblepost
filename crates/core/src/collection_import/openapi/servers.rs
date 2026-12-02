@@ -67,7 +67,7 @@ fn parse(doc: &Value) -> Converted<Server> {
         }
         let default = variable["default"]
             .as_str()
-            .filter(|v| !v.is_empty() && !v.contains(['{', '}', '?', '#', '@', '\\']))
+            .filter(|v| !v.is_empty() && !v.contains(['{', '}', '?', '#', '\\']))
             .ok_or("Server variables need safe default values.")?;
         if let Some(values) = variable.get("enum")
             && values
@@ -86,7 +86,7 @@ fn parse(doc: &Value) -> Converted<Server> {
     url.push_str(source);
     if url.len() > MAX_URL_BYTES
         || url.starts_with("//")
-        || url.contains(['{', '}', '?', '#', '\\', '@'])
+        || url.contains(['{', '}', '?', '#', '\\'])
         || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err(invalid());
@@ -115,7 +115,7 @@ fn parse(doc: &Value) -> Converted<Server> {
 pub(super) fn base(server: &Server, origin: Option<&str>) -> Converted<String> {
     let value = if server.relative {
         let origin = origin.ok_or("Enter an HTTP(S) origin for a relative server.")?;
-        if origin.contains(['?', '#', '\\', '@'])
+        if origin.contains(['?', '#', '\\'])
             || origin
                 .chars()
                 .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -135,7 +135,9 @@ pub(super) fn base(server: &Server, origin: Option<&str>) -> Converted<String> {
 }
 
 fn absolute(value: &str) -> Converted<Url> {
-    if !value.contains("://") {
+    let (_, rest) = value.split_once("://").ok_or_else(invalid)?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
         return Err(invalid());
     }
     let parsed = Url::parse(value).map_err(|_| invalid())?;
