@@ -1020,14 +1020,19 @@ impl Session {
         });
         let view = Self::request_view(kind, &document, revision);
         inner.snapshots.insert(revision, (kind, document));
-        // The single environment editor keeps its revision while request tabs rotate.
-        if inner.snapshots.len() > MAX_SNAPSHOTS {
+        // Defaults revisions are owned by their tabs. Only requests rotate through
+        // the cache, sharing its budget with the single environment editor.
+        let cached = inner.snapshots.values().filter(|(kind, _)| {
+            matches!(kind, DocumentKind::HttpRequest | DocumentKind::Environment)
+        });
+        if cached.count() > MAX_SNAPSHOTS {
             let oldest = inner
                 .snapshots
                 .iter()
-                .find_map(|(&id, (kind, _))| (*kind != DocumentKind::Environment).then_some(id))
-                .expect("a full snapshot cache contains multiple non-environment entries");
-            inner.snapshots.remove(&oldest);
+                .find_map(|(&id, (kind, _))| (*kind == DocumentKind::HttpRequest).then_some(id));
+            if let Some(id) = oldest {
+                inner.snapshots.remove(&id);
+            }
         }
         view
     }
@@ -1094,11 +1099,14 @@ impl Session {
         }
     }
 
-    pub fn release_environment(&self, revision: u64) {
+    pub fn release_editor_revision(&self, revision: u64) {
         let mut inner = self.inner.lock().unwrap();
         if matches!(
             inner.snapshots.get(&revision),
-            Some((DocumentKind::Environment, _))
+            Some((
+                DocumentKind::Environment | DocumentKind::Collection | DocumentKind::Folder,
+                _
+            ))
         ) {
             inner.snapshots.remove(&revision);
         }

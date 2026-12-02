@@ -352,3 +352,80 @@ fn postman_reports_dynamic_inputs_and_ambiguous_queries() {
     );
     assert_sanitized(&review.to_string());
 }
+
+#[tokio::test]
+async fn postman_raw_query_preserves_encoded_literals_and_real_templates_on_the_wire() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let literal = "tag=%7B%7Bdemo%7D%7D&plus=A%2BB";
+    let mixed = format!("{literal}&space=end &tag={{{{term}}}}&api%5Fkey=%7B%7Bprivate%7D%7D");
+    let item = |name, query| json!({"name":name,"request":{"method":"GET","url":format!("{base}?{query}")}});
+    let source = json!({
+        "info":{"name":"Queries","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"term","value":"a&b"}],
+        "item":[item("Literal",literal),item("Mixed",&mixed),
+            item("Unrepresentable","tag={{term}}&tag=%7B%7Bdemo%7D%7D"),
+            {"name":"Conflicting rows","request":{"method":"GET","url":{"raw":format!("{base}?{literal}"),"query":[{"key":"tag","value":"{{demo}}"},{"key":"plus","value":"A+B"}]}}}
+        ]
+    });
+    let cancel = CancellationToken::new();
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), [0, 1]);
+    for row in &review["items"].as_array().unwrap()[2..] {
+        assert!(row["blocked"].as_str().unwrap().contains("literal braces"));
+    }
+    let root = plan
+        .publish(dir.path(), "import", &[0, 1], true, true, &cancel)
+        .unwrap();
+    let env = load_environment(&root, "Imported secrets").await.unwrap();
+    let declarations = env.value()["variables"].as_array().unwrap();
+    assert_eq!(declarations.len(), 1);
+    let slot = declarations[0]["name"].as_str().unwrap();
+    assert!(slot.starts_with("__np_import_"));
+    assert_eq!(
+        declarations[0],
+        json!({"name":slot,"secret":true,"type":"string"})
+    );
+    for (i, expected) in [
+        literal.to_owned(),
+        format!("{literal}&space=end%20&tag=a%26b&api_key=runtime"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row = &review["items"][i];
+        let loaded = load_request(
+            &root,
+            row["path"].as_str().unwrap(),
+            Some("Imported secrets"),
+        )
+        .await
+        .unwrap();
+        let mut ctx = ExecutionContext::default();
+        if i == 1 {
+            assert!(!loaded.request.original().contains("private"));
+            ctx.secrets.insert(slot.into(), "runtime".into());
+        }
+        let prepared = prepare(&loaded, &ctx).unwrap();
+        let receive = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut first = String::new();
+            BufReader::new(&mut socket)
+                .read_line(&mut first)
+                .await
+                .unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            first
+        };
+        let (response, first) = tokio::join!(execute(prepared, &cancel), receive);
+        assert_eq!(response.unwrap().status, 200);
+        assert_eq!(first, format!("GET /?{expected} HTTP/1.1\r\n"));
+    }
+}

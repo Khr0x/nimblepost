@@ -26,10 +26,25 @@
     const timeout = setTimeout(() => { notice = ''; }, 2000);
     return () => clearTimeout(timeout);
   });
-  onMount(() => { void reload(); });
+  let closed = false;
+  function release(revision: number | undefined) {
+    if (revision) void api.releaseEditorRevision(revision).catch(e => console.warn('Defaults revision could not be released.', e));
+  }
+  onMount(() => {
+    void reload();
+    return () => { closed = true; release(draft?.revision); };
+  });
+  function accept(next: DefaultsView) {
+    if (closed) { release(next.document.revision); return false; }
+    release(draft?.revision);
+    draft = draftFrom(next.document);
+    view = next;
+    dirty = false;
+    return true;
+  }
   async function reload() {
     pending = true; error = ''; notice = '';
-    try { view = await api.defaults(folder); draft = draftFrom(view.document); dirty = false; }
+    try { accept(await api.defaults(folder)); }
     catch (e) { error = String(e); }
     finally { pending = false; }
   }
@@ -48,8 +63,8 @@
     pending = true; error = ''; notice = '';
     try {
       const saved = view.missing ? await api.createFolderDefaults(folder, draft.edits) : await api.save(draft.revision, draft.edits);
-      draft = draftFrom(saved); view = { ...view, document: saved, missing: false };
-      dirty = false; notice = 'Defaults saved.'; onsaved();
+      if (!accept({ ...view, document: saved, missing: false })) return false;
+      notice = 'Defaults saved.'; onsaved();
       return true;
     } catch (e) {
       error = `${String(e)}. Your changes are preserved. Reload from disk to discard them and read the current file.`;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { defaultsProvenance, editableDefaults } from '../../src/lib/features/collections/defaults.ts';
+import { defaultsProvenance, editableDefaults, refreshDefaultsTabs } from '../../src/lib/features/collections/defaults.ts';
 
 test('structurally invalid defaults stay retained and cannot receive structured field edits', () => {
   assert.equal(editableDefaults({}), true);
@@ -32,4 +32,15 @@ test('defaults provenance keeps duplicate rows and reports explicit auth overrid
   assert.equal(rows.find(row => row.name === 'apikey').state, 'local');
   assert.deepEqual(defaultsProvenance([], 'opencollection.yml', {}), []);
   assert.doesNotThrow(() => defaultsProvenance([], 'folder.yml', {request:{headers:'retained invalid field',variables:[null]}}));
+});
+
+test('checkout refreshes each mounted Defaults editor after the previous read finishes', async () => {
+  const reads = [];
+  const tab = name => ({ editor: { async refreshFromDisk() {
+    reads.push('start ' + name);
+    await Promise.resolve();
+    reads.push('end ' + name);
+  } } });
+  await refreshDefaultsTabs([tab('collection'), {}, tab('folder')]);
+  assert.deepEqual(reads, ['start collection', 'end collection', 'start folder', 'end folder']);
 });

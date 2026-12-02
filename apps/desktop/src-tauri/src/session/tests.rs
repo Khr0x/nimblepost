@@ -1729,12 +1729,88 @@ async fn active_environment_survives_request_cache_eviction_until_released() {
         load_environment(root, "Renamed").await.unwrap().value()["name"],
         "Renamed"
     );
-    session.release_environment(original.revision);
+    session.release_editor_revision(original.revision);
     assert!(session.draft(saved.revision, &[]).is_ok());
-    session.release_environment(last_request);
+    session.release_editor_revision(last_request);
     assert!(session.draft(last_request, &[]).is_ok());
     let other = session.read_environment("Other", false).await.unwrap();
     assert!(session.draft(saved.revision, &[]).is_err());
-    session.release_environment(other.revision);
+    session.release_editor_revision(other.revision);
     assert!(session.draft(other.revision, &[]).is_err());
+}
+
+#[tokio::test]
+async fn defaults_revisions_survive_request_rotation_and_release_per_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = create_collection(dir.path().into(), "Demo".into(), "demo".into())
+        .await
+        .unwrap();
+    let session = Session::default();
+    session.open(root.clone()).await.unwrap();
+    let collection = session
+        .read_defaults(Path::new(""))
+        .await
+        .unwrap()
+        .document
+        .revision;
+    let mut folders = vec![];
+    for n in 0..MAX_SNAPSHOTS {
+        let folder = format!("folder-{n}");
+        std::fs::create_dir(root.join(&folder)).unwrap();
+        let doc = session
+            .create_folder_defaults(folder.into(), vec![])
+            .await
+            .unwrap();
+        folders.push(doc.revision);
+    }
+    let mut requests = vec![];
+    for n in 0..=MAX_SNAPSHOTS {
+        let path = format!("{n}.yml");
+        std::fs::write(
+            root.join(&path),
+            "info: {type: http, name: Test}\nhttp: {method: GET, url: https://example.test}\n",
+        )
+        .unwrap();
+        requests.push(session.read_request(&path).await.unwrap().revision);
+    }
+    assert!(session.draft(requests[0], &[]).is_err());
+    for &revision in &requests[1..] {
+        assert!(session.draft(revision, &[]).is_ok());
+    }
+    let save = |revision| SaveInput {
+        revision,
+        edits: vec![FieldEdit {
+            path: vec!["request".into(), "headers".into()],
+            value: Some(serde_json::json!([{"name":"X-Review","value":"saved"}])),
+        }],
+    };
+    let saved = session.save(save(collection)).await.unwrap();
+    assert!(
+        std::fs::read_to_string(root.join("opencollection.yml"))
+            .unwrap()
+            .contains("X-Review")
+    );
+    session.release_editor_revision(collection);
+    assert!(session.draft(saved.revision, &[]).is_ok());
+    let marker = root.join("folder-0/folder.yml");
+    let external = format!(
+        "{}\n# external edit\n",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+    std::fs::write(&marker, &external).unwrap();
+    assert!(
+        session
+            .save(save(folders[0]))
+            .await
+            .err()
+            .unwrap()
+            .contains("Conflict")
+    );
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), external);
+    for revision in folders.into_iter().chain([saved.revision]) {
+        assert!(session.draft(revision, &[]).is_ok());
+        session.release_editor_revision(revision);
+        assert!(session.draft(revision, &[]).is_err());
+    }
+    assert_eq!(session.inner.lock().unwrap().snapshots.len(), MAX_SNAPSHOTS);
 }

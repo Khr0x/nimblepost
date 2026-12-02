@@ -9,6 +9,7 @@
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
   import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
   import { fileTree, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
+  import { refreshDefaultsTabs } from '$lib/features/collections/defaults';
   import CollectionImport from '$lib/features/collections/CollectionImport.svelte';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
   import { recordStage } from '$lib/desktop/native-profile';
@@ -271,7 +272,7 @@
   $effect(() => {
     const revision = envDraft?.revision;
     if (revision) return () => {
-      void api.releaseEnvironment(revision).catch(e => console.warn('Environment revision could not be released.', e));
+      void api.releaseEditorRevision(revision).catch(e => console.warn('Environment revision could not be released.', e));
     };
   });
   let environmentTab = $state(false);
@@ -521,7 +522,7 @@
             try { envDraft = draftFrom(await api.environment(managedEnvironment)); environmentError = ''; }
             catch { envDraft = null; environmentError = 'The environment could not be reloaded. Select it again to retry.'; }
           }
-          await Promise.all(defaultsTabs.map(tab => tab.editor?.refreshFromDisk()));
+          await refreshDefaultsTabs(defaultsTabs);
           variableContextVersion++;
         }
       }

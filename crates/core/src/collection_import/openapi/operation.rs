@@ -47,8 +47,6 @@ pub(super) fn convert(
     let mut parts = Parts {
         seq,
         paths: BTreeMap::new(),
-        used_query: BTreeSet::new(),
-        used_headers: BTreeSet::new(),
         query: vec![],
         headers: vec![],
         secrets: vec![],
@@ -138,8 +136,6 @@ fn parameters(
 struct Parts {
     seq: usize,
     paths: BTreeMap<String, String>,
-    used_query: BTreeSet<String>,
-    used_headers: BTreeSet<String>,
     query: Vec<Value>,
     headers: Vec<Value>,
     secrets: Vec<String>,
@@ -213,10 +209,8 @@ impl Parts {
         }
         if location == "header" {
             header_name(name)?;
-            self.used_headers.insert(lower);
         } else if location == "query" {
             query_name(name)?;
-            self.used_query.insert(name.to_owned());
         }
         let text = match example.as_ref() {
             Some(value) => scalar(value)?,
@@ -300,7 +294,11 @@ impl Parts {
                 match placement {
                     "header" => {
                         header_name(name)?;
-                        if self.used_headers.contains(&name.to_ascii_lowercase()) {
+                        if self.headers.iter().any(|row| {
+                            row["name"]
+                                .as_str()
+                                .is_some_and(|header| header.eq_ignore_ascii_case(name))
+                        }) {
                             return Err(
                                 "API key security conflicts with a header parameter.".into()
                             );
@@ -308,7 +306,7 @@ impl Parts {
                     }
                     "query" => {
                         query_name(name)?;
-                        if self.used_query.contains(name) {
+                        if self.query.iter().any(|row| row["name"] == name) {
                             return Err("API key security conflicts with a query parameter.".into());
                         }
                     }
@@ -380,7 +378,6 @@ impl Parts {
                 .insert("Other request body media types are omitted.");
         }
         HeaderValue::from_str(media).map_err(|_| "The body media type is invalid.")?;
-        self.used_headers.insert("content-type".into());
         self.headers
             .push(json!({"name":"Content-Type","value":media}));
         Ok(Some(json!({"type":kind,"data":data})))

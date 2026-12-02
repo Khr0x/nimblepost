@@ -319,8 +319,8 @@ pub(crate) async fn read_environment(
         .await
 }
 #[tauri::command]
-pub(crate) fn release_environment(revision: u64, session: State<'_, Session>) {
-    session.release_environment(revision);
+pub(crate) fn release_editor_revision(revision: u64, session: State<'_, Session>) {
+    session.release_editor_revision(revision);
 }
 #[tauri::command]
 pub(crate) async fn create_environment(

@@ -576,3 +576,65 @@ fn openapi_refuses_linked_files_and_directories() {
     assert_eq!(preview.matches("linked, or unreadable").count(), 4);
     assert!(!preview.contains("External fixture"));
 }
+
+#[tokio::test]
+async fn openapi_api_keys_only_conflict_with_emitted_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    for placement in ["header", "query"] {
+        let key = "X-Access";
+        let name = if placement == "header" {
+            "x-access"
+        } else {
+            key
+        };
+        let optional = json!({"in":placement,"name":name,"schema":{"type":"string"}});
+        let mut emitted = optional.clone();
+        emitted["example"] = json!("example");
+        let spec = json!({
+            "openapi":"3.1.0","info":{"title":"Key"},"servers":[{"url":"https://example.test"}],
+            "components":{"securitySchemes":{"Access":{"type":"apiKey","in":placement,"name":key}}},
+            "security":[{"Access":[]}],"paths":{
+                "/omitted":{"get":{"parameters":[optional]}},
+                "/emitted":{"get":{"parameters":[emitted]}}
+            }
+        });
+        let source =
+            OpenApiSource::open(&file(dir.path(), "api.json", &spec.to_string()), &cancel).unwrap();
+        let plan = source.preview(0, None, &cancel).unwrap();
+        let preview = serde_json::to_value(plan.preview()).unwrap();
+        let items = preview["items"].as_array().unwrap();
+        let omitted = items
+            .iter()
+            .find(|item| item["name"] == "GET /omitted")
+            .unwrap();
+        let emitted = items
+            .iter()
+            .find(|item| item["name"] == "GET /emitted")
+            .unwrap();
+        assert!(emitted["blocked"].as_str().unwrap().contains("conflicts"));
+        assert_eq!(ids(&plan), [omitted["id"].as_u64().unwrap() as usize]);
+        let root = plan
+            .publish(dir.path(), placement, &ids(&plan), true, true, &cancel)
+            .unwrap();
+        let loaded = load_request(
+            &root,
+            omitted["path"].as_str().unwrap(),
+            Some("Imported secrets"),
+        )
+        .await
+        .unwrap();
+        let http = &loaded.request.value()["http"];
+        assert!(http["params"].is_null() && http["headers"].is_null());
+        let secrets = omitted["secretNames"].as_array().unwrap();
+        assert_eq!(secrets.len(), 1);
+        let slot = secrets[0].as_str().unwrap();
+        assert_eq!(
+            http["auth"],
+            json!({"type":"apikey","key":key,"placement":placement,"value":format!("{{{{{slot}}}}}")})
+        );
+        let mut ctx = ExecutionContext::default();
+        ctx.secrets.insert(slot.into(), "test-key".into());
+        prepare(&loaded, &ctx).unwrap();
+    }
+}

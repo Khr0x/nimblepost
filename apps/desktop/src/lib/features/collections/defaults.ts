@@ -23,3 +23,8 @@ export function defaultsProvenance(ancestors: DefaultsSource[], path: string, va
     ];
   });
 }
+
+export async function refreshDefaultsTabs(tabs: { editor?: { refreshFromDisk(): Promise<void> } }[]) {
+  // Each read needs the same collection operation lock.
+  for (const tab of tabs) await tab.editor?.refreshFromDisk();
+}

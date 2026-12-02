@@ -223,27 +223,34 @@ impl RequestConverter {
         {
             return Err("Postman URL path variables cannot be imported.");
         }
-        let raw_rows = match raw_query {
-            Some(value) => query_pairs(value)?,
-            None => vec![],
-        };
+        let raw_rows = query_pairs(raw_query.unwrap_or_default())?;
         let structured = &input["query"];
         if structured.is_null() {
-            if raw_rows.iter().any(|(_, value)| value.contains("{{"))
-                || raw_rows.iter().any(|(name, _)| credential_key(name))
-            {
-                let params = raw_rows
-                    .iter()
-                    .map(|(name, value)| self.query(name, value, true))
-                    .collect::<Converted<Vec<_>>>()?;
-                return Ok((base.to_owned(), params));
+            // Keep literal fields in the URL until the first field that needs a row.
+            // The runtime appends rows after that prefix, preserving duplicate order.
+            let Some(first) = raw_rows
+                .iter()
+                .position(|row| row.encoded_value().contains("{{") || credential_key(&row.name))
+            else {
+                return Ok((raw.to_owned(), vec![]));
+            };
+            let mut url = base.to_owned();
+            for (index, row) in raw_rows[..first].iter().enumerate() {
+                url.push(if index == 0 { '?' } else { '&' });
+                // URL parsing trims a trailing space before the runtime appends rows.
+                url.push_str(&row.raw.replace(' ', "%20"));
             }
-            for (name, value) in &raw_rows {
-                literal_query_key(name)?;
-                sample(value, false)?;
+            let mut params = Vec::new();
+            for row in &raw_rows[first..] {
+                let value = if credential_key(&row.name) {
+                    // An encoded credential literal gets a fresh secret declaration.
+                    row.encoded_value()
+                } else {
+                    row.param_value()?
+                };
+                params.push(self.query(&row.name, value, true)?);
             }
-            // Preserve exact URL escaping when there are no separate query fields to replace.
-            return Ok((raw.to_owned(), vec![]));
+            return Ok((url, params));
         }
         let values = structured
             .as_array()
@@ -269,10 +276,15 @@ impl RequestConverter {
                 .iter()
                 .filter(|row| row.2)
                 .map(|&(name, value, _)| (name, value));
+            // A structured row is interpolated after decoding. Reject conflicting
+            // representations instead of promoting encoded braces to a variable.
+            for row in &raw_rows {
+                row.param_value()?;
+            }
             let fields = || {
                 raw_rows
                     .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .map(|row| (row.name.as_str(), row.value.as_str()))
             };
             if !fields().eq(all) && !fields().eq(active) {
                 return Err(
@@ -346,7 +358,7 @@ impl RequestConverter {
                             .any(|row| row["disabled"] != true && row["name"] == key)
                             || url.split_once('?').is_some_and(|(_, query)| {
                                 query_pairs(query)
-                                    .is_ok_and(|pairs| pairs.iter().any(|pair| pair.0 == key))
+                                    .is_ok_and(|pairs| pairs.iter().any(|row| row.name == key))
                             })
                         {
                             return Err("API key authentication conflicts with a query parameter.");
@@ -405,17 +417,50 @@ fn body(input: &Value) -> Converted<Option<Value>> {
     Ok(Some(json!({"type":kind,"data":data})))
 }
 
-fn query_pairs(raw: &str) -> Converted<Vec<(String, String)>> {
-    let url = Url::parse(&format!("https://postman.invalid/?{raw}"))
-        .map_err(|_| "The URL query is invalid.")?;
-    let rows: Vec<_> = url.query_pairs().into_owned().collect();
-    if rows
-        .iter()
-        .any(|(k, v)| k.contains('\u{fffd}') || v.contains('\u{fffd}'))
-    {
-        return Err("The URL query needs valid UTF-8 encoding.");
+struct RawQueryPair<'a> {
+    raw: &'a str,
+    name: String,
+    value: String,
+}
+
+impl RawQueryPair<'_> {
+    fn encoded_value(&self) -> &str {
+        self.raw.split_once('=').map_or("", |(_, value)| value)
     }
-    Ok(rows)
+
+    fn param_value(&self) -> Converted<&str> {
+        if self.value.contains("{{") || self.value.contains("}}") {
+            let expected = decode_query_field(&sample(self.encoded_value(), false)?)?;
+            if sample(&self.value, false).ok().as_ref() != Some(&expected) {
+                return Err("Encoded literal braces cannot be represented in this query row.");
+            }
+        }
+        Ok(&self.value)
+    }
+}
+
+fn decode_query_field(field: &str) -> Converted<String> {
+    percent_encoding::percent_decode_str(&field.replace('+', " "))
+        .decode_utf8()
+        .map(|value| value.into_owned())
+        .map_err(|_| "The URL query needs valid UTF-8 encoding.")
+}
+
+fn query_pairs(raw: &str) -> Converted<Vec<RawQueryPair<'_>>> {
+    raw.split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            let name = decode_query_field(key)?;
+            literal_query_key(&name)?;
+            sample(value, false)?;
+            Ok(RawQueryPair {
+                raw: part,
+                name,
+                value: decode_query_field(value)?,
+            })
+        })
+        .collect()
 }
 
 fn literal_query_key(name: &str) -> Converted<()> {
