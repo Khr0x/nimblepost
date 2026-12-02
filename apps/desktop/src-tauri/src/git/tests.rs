@@ -25,6 +25,8 @@ impl Fixture {
         this.git(&["config", "user.name", "Git fixture"]);
         this.git(&["config", "user.email", "fixture@example.invalid"]);
         this.git(&["config", "commit.gpgsign", "false"]);
+        // Tests compare file bytes after checkout and pull.
+        this.git(&["config", "core.autocrlf", "false"]);
         this
     }
 
