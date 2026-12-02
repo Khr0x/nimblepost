@@ -305,6 +305,7 @@ aside {
   display:flex;
   align-items:center;
   gap:8px;
+  font-size:13px;
   font-weight:600;
 }
 .collection-actions {
@@ -692,7 +693,9 @@ input[type=checkbox] { accent-color:var(--brand); }
 .workspace-picker>.workspace-select { flex:0 1 auto; width:auto; max-width:190px; min-width:0; height:26px; border:0; outline:none; box-shadow:none; background:transparent; padding:0 4px; font-size:12px; font-weight:400; color:var(--text); }
 .workspace-picker>.workspace-select:hover, .workspace-picker>.workspace-select:focus-visible, .workspace-picker>.workspace-select[data-state="open"] { background:var(--hover); }
 .collection-select { display:flex; align-items:center; gap:6px; flex:1; min-width:0; height:28px; padding:0 4px; border:0; background:transparent; text-align:left; cursor:pointer; }
-.file,.folder-label,.collection-select { font-size:13px; font-weight:400; line-height:18px; color:var(--sidebar-text); }
+.file,.folder-label,.collection-select { font-size:13px; line-height:18px; color:var(--sidebar-text); }
+.file,.collection-select { font-weight:400; }
+.folder-label { font-weight:500; }
 .file.active,.collection-select.current { color:var(--text); }
 .folder-symbol,.collection-select>svg { width:14px; height:14px; color:var(--text-muted); }
 .collection-select>svg { flex-shrink:0; }
