@@ -196,7 +196,7 @@
       if (import.meta.env.VITE_NATIVE_VALIDATION === '1') recordStage('summaries-load', started, completed);
     }
   }
-  const treeCache = new Map<string, { requests: string[]; folders: string[]; folderNames: Record<string, string>; nodes: TreeNode[] }>();
+  const treeCache = new Map<string, { requests: string[]; folders: string[]; folderNames: Record<string, string>; bundled: boolean; nodes: TreeNode[] }>();
   const samePaths = (next: string[], previous: string[]) => next.length === previous.length && next.every((path, index) => path === previous[index]);
   let treeView = $state<CollectionTree | null>(null);
   const collectionTrees = $derived((workspace?.collections ?? []).map(owner => ({ owner, nodes: collectionTree(owner) })));
@@ -204,11 +204,11 @@
     const cached = treeCache.get(owner.root);
     const folderNames = owner.folderNames ?? {};
     const labels = Object.entries(folderNames);
-    if (cached && samePaths(owner.requests, cached.requests) && samePaths(owner.folders, cached.folders)
+    if (cached && cached.bundled === !!owner.bundled && samePaths(owner.requests, cached.requests) && samePaths(owner.folders, cached.folders)
       && labels.length === Object.keys(cached.folderNames).length && labels.every(([path, name]) => cached.folderNames[path] === name)) return cached.nodes;
     const started = import.meta.env.VITE_NATIVE_VALIDATION === '1' ? performance.now() : 0;
-    const nodes = fileTree(owner.requests, owner.folders, folderNames);
-    treeCache.set(owner.root, { requests: [...owner.requests], folders: [...owner.folders], folderNames: { ...folderNames }, nodes });
+    const nodes = fileTree(owner.requests, owner.folders, folderNames, owner.bundled);
+    treeCache.set(owner.root, { requests: [...owner.requests], folders: [...owner.folders], folderNames: { ...folderNames }, bundled: !!owner.bundled, nodes });
     if (import.meta.env.VITE_NATIVE_VALIDATION === '1') recordStage('tree-build', started, owner.requests.length + owner.folders.length);
     return nodes;
   }
@@ -255,7 +255,7 @@
   let activeRequestTab = $state(0);
   let scriptsForTab = $state<number | null>(null);
   const hasRequestScripts = $derived(!!draft?.value.runtime?.scripts?.length);
-  $effect(() => { activeRequestTab; scriptsForTab = null; });
+  $effect(() => { activeRequestTab; draft?.revision; scriptsForTab = null; });
   let nextRequestTab = 0;
   let closingRequestTab = $state<number | null>(null);
   let closeTabError = $state('');
@@ -924,11 +924,12 @@
     (trigger && !trigger.matches(':disabled') ? trigger : fallback)?.focus();
   }
 
-  function gitHasDraft(root: string, paths: string[]) {
-    return requestTabs.some(item => item.root === root && paths.includes(item.path)
+  function gitHasDraft(owner: Collection, paths: string[]) {
+    const bundleSelected = paths.includes('opencollection.yml');
+    return requestTabs.some(item => item.root === owner.root && item.path && (owner.bundled ? bundleSelected : paths.includes(item.path))
       && (item.id === activeRequestTab ? !!draft?.edits.length : !!item.draft.edits.length))
-      || (collection?.root === root && (
-        (!!envDraft?.edits.length && paths.some(path => path.startsWith('environments/')))
+      || (collection?.root === owner.root && (
+        (!!envDraft?.edits.length && (owner.bundled ? bundleSelected : paths.some(path => path.startsWith('environments/'))))
         || defaultsTabs.some(tab => tab.dirty && paths.includes(tab.folder ? tab.folder + '/folder.yml' : 'opencollection.yml'))
       ));
   }
@@ -1606,7 +1607,7 @@
       {#if GitChanges}
         {#each gitTabs as tab (tab.id)}
           <GitChanges id={tab.id} collection={tab.collection} filesVersion={tab.filesVersion}
-            hasDraft={(paths) => gitHasDraft(tab.collection.root, paths)} hidden={tab.id !== activeToolId}
+            hasDraft={(paths) => gitHasDraft(tab.collection, paths)} hidden={tab.id !== activeToolId}
             hasCheckoutDraft={gitHasCheckoutDraft} oncheckout={(repo, reloadCollections) => gitCheckoutChanged(repo, tab, reloadCollections)}
             blocked={busy || loading || chunkLoading || defaultsTabs.some(item => item.pending) || (gitOperating && !tab.operating)}
             bind:operating={tab.operating} bind:this={tab.panel} />

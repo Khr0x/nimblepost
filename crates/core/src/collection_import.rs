@@ -13,7 +13,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CancellationToken, Document, DocumentKind, collection::nonempty, environment::validate_name,
+    CancellationToken, Document, DocumentKind, collection::nonempty, credentials::credential_key,
+    environment::validate_name,
 };
 
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -642,35 +643,6 @@ fn secret_variable(name: &str) -> Value {
 
 fn supported_variable(name: &str) -> bool {
     !name.starts_with(GENERATED_SECRET_PREFIX) && validate_name(name).is_ok()
-}
-
-fn credential_key(name: &str) -> bool {
-    let normalized: String = name
-        .bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .map(|byte| char::from(byte.to_ascii_lowercase()))
-        .collect();
-    matches!(
-        normalized.as_str(),
-        "authorization"
-            | "proxyauthorization"
-            | "cookie"
-            | "setcookie"
-            | "accesskey"
-            | "key"
-            | "secret"
-            | "auth"
-            | "signature"
-    ) || [
-        "token",
-        "apikey",
-        "apisecret",
-        "password",
-        "clientsecret",
-        "privatekey",
-    ]
-    .iter()
-    .any(|suffix| normalized.ends_with(suffix))
 }
 
 fn check_cancel(cancel: &CancellationToken) -> ImportResult<()> {

@@ -205,9 +205,11 @@ cargo run -p nimblepost-cli -- run users/list.yml --collection examples/basic-ht
 The CLI executes one request per invocation and prints the response as JSON.
 Ctrl+C cancels execution. It supports repeatable `--var NAME=VALUE` overrides
 and declared secrets supplied through `--secret-env NAME=ENV_VAR` without
-putting the secret value in command-line arguments. HTTP 4xx/5xx responses are
-successful executions (exit code 0); load or transport failures return 1,
-invalid arguments return 2, and cancellation returns 130.
+putting the secret value in command-line arguments. The CLI returns 0 for a
+completed response when all enabled checks pass, including for HTTP 4xx/5xx.
+A failed or errored check returns 3 and preserves the response. Load, hook
+and transport failures return 1, invalid arguments return 2, and cancellation
+returns 130.
 
 To build the CLI binary separately:
 

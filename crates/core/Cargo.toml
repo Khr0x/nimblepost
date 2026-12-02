@@ -8,6 +8,8 @@ description = "Local-first OpenCollection HTTP execution engine"
 [dependencies]
 base64.workspace = true
 jsonschema.workspace = true
+jsonschema-value = "=0.58.2"
+jsonptr = { version = "0.7", default-features = false }
 reqwest.workspace = true
 percent-encoding = "2.3"
 serde_json.workspace = true

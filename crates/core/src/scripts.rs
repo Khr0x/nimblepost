@@ -41,10 +41,9 @@ const API: &str = r#"(input => {
     return { api: Object.freeze({ variables }), writes, response: Object.freeze(input.response) };
 })"#;
 
-enum HookOutput {
-    Writes(String),
-    Test(Option<bool>),
-    Async,
+enum HookMode {
+    UpdateVariables,
+    Test,
 }
 
 /// Execute an HTTP request and its explicitly enabled, local JavaScript hooks.
@@ -87,12 +86,19 @@ pub async fn run_request(
     let mut response = execute(prepared, cancel).await?;
     let elapsed = started.elapsed().as_millis() as u64;
     response.assertions = evaluate(&checks, &response, elapsed);
+    if after.is_empty() && tests.is_empty() {
+        return Ok(response);
+    }
     let summary = json!({
         "status":response.status, "bodyBytes":response.body.len(), "elapsedMs":elapsed
     });
     let variables = apply_hooks(path, variables, after, Some(summary.clone()), cancel).await?;
     if !tests.is_empty() {
-        let input = test_response(&response, summary, context.secrets.is_empty());
+        let input = test_response(
+            &response,
+            summary,
+            context.secrets.is_empty() && !variables.has_secret_values(),
+        );
         response
             .assertions
             .extend(run_tests(path, variables, tests, input, cancel).await?);
@@ -108,10 +114,7 @@ fn test_response(response: &HttpResponse, mut summary: Value, public: bool) -> V
     let mut header_bytes = 0;
     for header in &response.headers {
         let name = header.name.to_ascii_lowercase();
-        if matches!(
-            name.as_str(),
-            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-        ) {
+        if crate::credentials::credential_key(&name) {
             continue;
         }
         if let Ok(value) = std::str::from_utf8(&header.value) {
@@ -133,7 +136,7 @@ fn test_response(response: &HttpResponse, mut summary: Value, public: bool) -> V
 
 async fn run_tests(
     path: &Path,
-    variables: Variables,
+    mut variables: Variables,
     sources: Vec<String>,
     response: Value,
     cancel: &CancellationToken,
@@ -149,13 +152,12 @@ async fn run_tests(
                 let result = match run_hook(
                     &worker_path,
                     source,
-                    &variables,
+                    &mut variables,
                     Some(&response),
-                    true,
+                    HookMode::Test,
                     &cancel,
                 ) {
-                    Ok(HookOutput::Test(Some(passed))) => Ok(passed),
-                    Ok(_) => Err("A test script must return a boolean"),
+                    Ok(verdict) => verdict.ok_or("A test script must return a boolean"),
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(_) => Err("Test script failed or exceeded a runtime limit"),
                 };
@@ -182,28 +184,14 @@ async fn apply_hooks(
     let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         for source in sources {
-            let HookOutput::Writes(writes) = run_hook(
+            run_hook(
                 &worker_path,
                 &source,
-                &variables,
+                &mut variables,
                 response.as_ref(),
-                false,
+                HookMode::UpdateVariables,
                 &cancel,
-            )?
-            else {
-                unreachable!("hook produces variable writes")
-            };
-            if writes.len() > OUTPUT_BYTES {
-                return Err(script_error(
-                    &worker_path,
-                    "Script variable writes exceed 16 KiB",
-                ));
-            }
-            let writes: BTreeMap<String, String> = serde_json::from_str(&writes)
-                .map_err(|_| script_error(&worker_path, "Invalid script variable writes"))?;
-            for (name, value) in writes {
-                variables.set_public(&worker_path, name, value)?;
-            }
+            )?;
         }
         Ok(variables)
     })
@@ -214,11 +202,11 @@ async fn apply_hooks(
 fn run_hook(
     path: &Path,
     source: &str,
-    variables: &Variables,
+    variables: &mut Variables,
     response: Option<&Value>,
-    test: bool,
+    mode: HookMode,
     cancel: &CancellationToken,
-) -> Result<HookOutput> {
+) -> Result<Option<bool>> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -261,16 +249,13 @@ fn run_hook(
         ))?;
         let value: JsValue = script.call((api, response))?;
         if value.is_promise() {
-            return Ok(HookOutput::Async);
-        }
-        if test {
-            return Ok(HookOutput::Test(value.as_bool()));
+            return Ok(None);
         }
         let writes = ctx
             .json_stringify(writes)?
             .ok_or(rquickjs::Error::Unknown)?
             .to_string()?;
-        Ok(HookOutput::Writes(writes))
+        Ok(Some((value.as_bool(), writes)))
     });
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -281,10 +266,16 @@ fn run_hook(
     let output = result.map_err(|_: rquickjs::Error| {
         script_error(path, "Script failed or exceeded its memory or stack limit")
     })?;
-    if matches!(output, HookOutput::Async) || runtime.is_job_pending() {
-        return Err(script_error(path, "Asynchronous scripts are unsupported"));
+    let (verdict, writes) = output
+        .filter(|_| !runtime.is_job_pending())
+        .ok_or_else(|| script_error(path, "Asynchronous scripts are unsupported"))?;
+    if writes.len() > OUTPUT_BYTES {
+        return Err(script_error(path, "Script variable writes exceed 16 KiB"));
     }
-    Ok(output)
+    let writes: BTreeMap<String, String> = serde_json::from_str(&writes)
+        .map_err(|_| script_error(path, "Invalid script variable writes"))?;
+    variables.apply_hook_writes(path, writes, matches!(mode, HookMode::UpdateVariables))?;
+    Ok(verdict)
 }
 
 fn script_error(path: &Path, message: &'static str) -> Error {

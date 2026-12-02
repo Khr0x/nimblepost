@@ -146,7 +146,12 @@ impl Document {
     }
 
     pub fn same_revision(&self, other: &Self) -> bool {
-        self.path == other.path && self.source == other.source && self.backing == other.backing
+        self.path == other.path
+            && match (&self.backing, &other.backing) {
+                (Some(left), Some(right)) => left == right,
+                (None, None) => self.source == other.source,
+                _ => false,
+            }
     }
 
     pub fn original(&self) -> &str {
@@ -263,13 +268,18 @@ impl LoadedRequest {
     ) -> Result<Self> {
         request.validate(DocumentKind::HttpRequest)?;
         let root = root.as_ref();
+        let collection = read_collection(root).await?;
+        let environment = match environment {
+            Some(name) if collection.value["bundled"] == true => {
+                Some(bundled::environment(&collection, name)?)
+            }
+            Some(name) => Some(read_filesystem_environment(root, name).await?),
+            None => None,
+        };
         Ok(Self {
             request,
-            defaults: vec![read_collection(root).await?],
-            environment: match environment {
-                Some(name) => Some(load_environment(root, name).await?),
-                None => None,
-            },
+            defaults: vec![collection],
+            environment,
         })
     }
 
@@ -352,7 +362,7 @@ pub async fn load_request(
     let request = read_within(&root, relative).await?;
     request.validate(DocumentKind::HttpRequest)?;
     let environment = match environment {
-        Some(name) => Some(load_environment(&root, name).await?),
+        Some(name) => Some(read_filesystem_environment(&root, name).await?),
         None => None,
     };
     Ok(LoadedRequest {
@@ -555,6 +565,10 @@ pub async fn load_environment(root: &Path, name: &str) -> Result<Document> {
     {
         return bundled::environment(&collection, name);
     }
+    read_filesystem_environment(root, name).await
+}
+
+async fn read_filesystem_environment(root: &Path, name: &str) -> Result<Document> {
     let dir = root.join("environments");
     let mut entries = tokio::fs::read_dir(&dir)
         .await

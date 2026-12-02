@@ -1,3 +1,8 @@
+use jsonptr::Pointer;
+use jsonschema_value::{
+    cmp,
+    numeric_check::{BoundOp, check_bound, compile_bound},
+};
 use reqwest::header::HeaderName;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -36,16 +41,13 @@ enum Selector<'a> {
     Status,
     Time,
     Header(HeaderName),
-    Json(&'a str),
+    Json(&'a Pointer),
 }
 
 enum Operator {
     Eq,
     Ne,
-    Lt,
-    Lte,
-    Gt,
-    Gte,
+    Numeric(BoundOp),
     Contains,
     Exists,
 }
@@ -81,20 +83,19 @@ impl<'a> Assertion<'a> {
                     ),
                     Some(value) if value.starts_with("response.body#") => {
                         let pointer = &value["response.body#".len()..];
-                        if !pointer.is_empty() && !pointer.starts_with('/') {
-                            return Err(doc.error(field, "Use a JSON Pointer after response.body#"));
-                        }
-                        Selector::Json(pointer)
+                        Selector::Json(Pointer::parse(pointer).map_err(|_| {
+                            doc.error(field, "Use a JSON Pointer after response.body#")
+                        })?)
                     }
                     _ => return Err(doc.error(field, "Unsupported assertion selector")),
                 };
                 let operator = match row["operator"].as_str() {
                     Some("eq") => Operator::Eq,
                     Some("ne") => Operator::Ne,
-                    Some("lt") => Operator::Lt,
-                    Some("lte") => Operator::Lte,
-                    Some("gt") => Operator::Gt,
-                    Some("gte") => Operator::Gte,
+                    Some("lt") => Operator::Numeric(BoundOp::Lt),
+                    Some("lte") => Operator::Numeric(BoundOp::Lte),
+                    Some("gt") => Operator::Numeric(BoundOp::Gt),
+                    Some("gte") => Operator::Numeric(BoundOp::Gte),
                     Some("contains") => Operator::Contains,
                     Some("exists") => Operator::Exists,
                     _ => return Err(doc.error(field, "Unsupported assertion operator")),
@@ -145,58 +146,60 @@ pub(crate) fn evaluate(
         .iter()
         .map(|check| {
             let result = match &check.selector {
-                Selector::Status => Ok(Some(status.clone())),
-                Selector::Time => Ok(Some(time.clone())),
-                Selector::Header(header) => Ok(response
-                    .headers
-                    .iter()
-                    .find(|item| item.name.eq_ignore_ascii_case(header.as_str()))
-                    .and_then(|item| std::str::from_utf8(&item.value).ok())
-                    .map(|value| Value::String(value.into()))),
+                Selector::Status => check.compare(Some(&status)),
+                Selector::Time => check.compare(Some(&time)),
+                Selector::Header(name) => {
+                    let header = response
+                        .headers
+                        .iter()
+                        .find(|item| item.name.eq_ignore_ascii_case(name.as_str()));
+                    if matches!(check.operator, Operator::Exists) {
+                        Ok(header.is_some())
+                    } else {
+                        header
+                            .map(|h| std::str::from_utf8(&h.value).map(Value::from))
+                            .transpose()
+                            .map_err(|_| "Response header is not valid UTF-8")
+                            .and_then(|value| check.compare(value.as_ref()))
+                    }
+                }
                 Selector::Json(pointer) => match &body {
-                    Some(Ok(value)) => Ok(value.pointer(pointer).cloned()),
+                    Some(Ok(value)) => check.compare(value.pointer(pointer.as_str())),
                     Some(Err(message)) => Err(*message),
                     None => unreachable!("JSON assertion requires parsed body"),
                 },
-            }
-            .and_then(|actual| compare(actual.as_ref(), &check.operator, &check.expected));
+            };
             AssertionResult::new("declarative", check.index, result)
         })
         .collect()
 }
 
-fn compare(
-    actual: Option<&Value>,
-    operator: &Operator,
-    expected: &Value,
-) -> std::result::Result<bool, &'static str> {
-    if matches!(operator, Operator::Exists) {
-        return Ok(actual.is_some());
-    }
-    let Some(actual) = actual else {
-        return Ok(false);
-    };
-    match operator {
-        Operator::Eq => Ok(actual == expected),
-        Operator::Ne => Ok(actual != expected),
-        Operator::Contains => {
-            let (Some(value), Some(part)) = (actual.as_str(), expected.as_str()) else {
-                return Err("Contains requires strings");
-            };
-            Ok(value.contains(part))
+impl Assertion<'_> {
+    fn compare(&self, actual: Option<&Value>) -> std::result::Result<bool, &'static str> {
+        let operator = &self.operator;
+        let expected = &self.expected;
+        if matches!(operator, Operator::Exists) {
+            return Ok(actual.is_some());
         }
-        Operator::Lt | Operator::Lte | Operator::Gt | Operator::Gte => {
-            let (Some(value), Some(limit)) = (actual.as_f64(), expected.as_f64()) else {
-                return Err("Numeric comparison requires numbers");
-            };
-            Ok(match operator {
-                Operator::Lt => value < limit,
-                Operator::Lte => value <= limit,
-                Operator::Gt => value > limit,
-                Operator::Gte => value >= limit,
-                _ => unreachable!(),
-            })
+        let Some(actual) = actual else {
+            return Ok(false);
+        };
+        match operator {
+            Operator::Eq => Ok(cmp::equal(actual, expected)),
+            Operator::Ne => Ok(!cmp::equal(actual, expected)),
+            Operator::Contains => {
+                let (Some(value), Some(part)) = (actual.as_str(), expected.as_str()) else {
+                    return Err("Contains requires strings");
+                };
+                Ok(value.contains(part))
+            }
+            Operator::Numeric(op) => {
+                let (Some(value), Some(limit)) = (actual.as_number(), expected.as_number()) else {
+                    return Err("Numeric comparison requires numbers");
+                };
+                Ok(check_bound(&compile_bound(*op, limit), value))
+            }
+            Operator::Exists => unreachable!(),
         }
-        Operator::Exists => unreachable!(),
     }
 }

@@ -63,12 +63,14 @@ and opens the new request. A new request requires only a name, defaults to
 GET, and derives its `.yml` filename from its name. You can add the URL
 later. The selected tree folder determines the destination. Directory names
 for collections and folders are suggested from their display names and
-can be edited. Existing destinations are protected. Bundled examples are
+can be edited. Existing destinations are protected. Examples installed with the app are
 read-only. Request URLs may contain variables such as `{{baseUrl}}/users`.
 
 Use **Open collection** to select the folder containing `opencollection.yml`.
-Open a request, click **Send**, and inspect **Body** or **Headers**.
-Rust indexes the tree and reads request files as you select them.
+With `bundled: true`, the tree follows the YAML item order. Edits to existing
+requests and environments are saved in that file. Open a request, enable
+**Run scripts** if it uses inline hooks, and click **Send**. Inspect **Body**,
+**Headers** and, when checks ran, **Tests**.
 
 Use the **Workspace** menu in the navigation bar to switch between local
 workspaces or choose **Create workspace** or **Manage workspaces**.

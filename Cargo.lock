@@ -2266,7 +2266,9 @@ name = "nimblepost-core"
 version = "0.2.0-alpha.5"
 dependencies = [
  "base64 0.22.1",
+ "jsonptr",
  "jsonschema",
+ "jsonschema-value",
  "percent-encoding",
  "reqwest 0.12.28",
  "rquickjs",

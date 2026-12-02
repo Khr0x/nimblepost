@@ -1576,10 +1576,16 @@ async fn desktop_opens_edits_and_executes_an_inline_bundled_request() {
     let edited = session
         .save(SaveInput {
             revision: view.revision,
-            edits: vec![FieldEdit {
-                path: vec!["info".into(), "name".into()],
-                value: Some(serde_json::json!("Edited")),
-            }],
+            edits: vec![
+                FieldEdit {
+                    path: vec!["info".into(), "name".into()],
+                    value: Some(serde_json::json!("Edited")),
+                },
+                FieldEdit {
+                    path: vec!["http".into(), "headers".into()],
+                    value: Some(serde_json::json!([{"name":"X-Saved","value":"yes"}])),
+                },
+            ],
         })
         .await
         .unwrap();
@@ -1594,6 +1600,12 @@ async fn desktop_opens_edits_and_executes_an_inline_bundled_request() {
             input.extend_from_slice(&buffer[..size]);
         }
         assert!(input.starts_with(b"GET /inline HTTP/1.1"));
+        assert!(
+            String::from_utf8(input)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("x-saved: yes")
+        );
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
             .await

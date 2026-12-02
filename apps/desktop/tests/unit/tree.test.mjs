@@ -53,3 +53,10 @@ test('request breadcrumb uses the same folder labels as the collection tree, wit
   assert.deepEqual(requestFolderLabels('list.yml', folderNames), []);
   assert.deepEqual(requestFolderLabels('__proto__/list.yml', folderNames), ['__proto__']);
 });
+
+test('bundled tree interleaves folders and requests in YAML item order', () => {
+  const nodes = fileTree(['00001.yml', '00002/00001.yml', '00003.yml'],
+    ['00002', '00002/00002'], { '00002': 'First folder' }, true);
+  assert.deepEqual(nodes.map(node => node.path ?? node.folderPath), ['00001.yml', '00002', '00003.yml']);
+  assert.deepEqual(nodes[1].children.map(node => node.path ?? node.folderPath), ['00002/00001.yml', '00002/00002']);
+});

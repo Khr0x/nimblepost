@@ -46,7 +46,7 @@ export function requestFolderLabels(path: string, folderNames: Record<string, st
   });
 }
 
-export function fileTree(paths: string[], folders: string[] = [], folderNames: Record<string, string> = {}): TreeNode[] {
+export function fileTree(paths: string[], folders: string[] = [], folderNames: Record<string, string> = {}, bundled = false): TreeNode[] {
   const roots: TreeNode[] = [];
   const index = new Map<string, TreeNode>();
   for (const path of [...folders.map(path => `${path}/`), ...paths]) {
@@ -68,7 +68,10 @@ export function fileTree(paths: string[], folders: string[] = [], folderNames: R
   }
   function sort(nodes: TreeNode[]) {
     const fileName = (node: TreeNode) => (node.folderPath ?? node.path)?.split('/').pop() ?? node.name;
-    nodes.sort((a, b) => Number(!!a.path) - Number(!!b.path) || fileName(a).localeCompare(fileName(b)));
+    nodes.sort((a, b) => {
+      const folderOrder = bundled ? 0 : Number(!!a.path) - Number(!!b.path);
+      return folderOrder || fileName(a).localeCompare(fileName(b));
+    });
     nodes.forEach(node => sort(node.children));
   }
   sort(roots);

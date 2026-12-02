@@ -163,3 +163,40 @@ async fn scripts_enforce_time_memory_cancel_and_redact_failures() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn secret_overrides_keep_the_js_test_response_metadata_only() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let loaded = request(&url, &[
+        ("tests", "api.variables.set('temporary','test'); return response.status === 200 && response.json === undefined && response.headers === undefined;"),
+        ("tests", "return api.variables.get('temporary') === undefined;"),
+        ("tests", "api.variables.set('secret_token','fixture'); return true;"),
+        ("tests", "api.variables.set('temporary','a'.repeat(16384)); return true;"),
+    ]).await;
+    let mut context = ExecutionContext::default();
+    context
+        .overrides
+        .insert("secret_token".into(), "fixture".into());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 1024];
+        assert!(socket.read(&mut bytes).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+    });
+    let response = run_request(&loaded, &context, true, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .assertions
+            .iter()
+            .map(|check| check.status)
+            .collect::<Vec<_>>(),
+        ["passed", "passed", "error", "error"]
+    );
+    server.await.unwrap();
+}

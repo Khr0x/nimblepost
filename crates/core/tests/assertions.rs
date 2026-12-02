@@ -31,10 +31,13 @@ async fn run(
         assert!(socket.read(&mut bytes).await.unwrap() > 0);
         sleep(delay).await;
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nSet-Cookie: private\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nSet-Cookie: private\r\nX-Api-Key: sample\r\nConnection: close\r\n",
             body.len()
         );
-        let _ = socket.write_all(response.as_bytes()).await;
+        let mut response = response.into_bytes();
+        response.extend_from_slice(b"X-Binary: \xff\r\n\r\n");
+        response.extend_from_slice(body.as_bytes());
+        let _ = socket.write_all(&response).await;
     });
     let result = run_request(
         &loaded,
@@ -60,7 +63,7 @@ async fn evaluates_http_and_script_checks_without_exposing_values() {
             {"expression":"response.status","operator":"eq","value":"500","disabled":true}
         ]),
         json!([
-            {"type":"tests","code":"return response.json.item.id === 42 && response.status === 200 && response.headers['set-cookie'] === undefined;"},
+            {"type":"tests","code":"return response.json.item.id === 42 && response.status === 200 && response.headers['set-cookie'] === undefined && response.headers['x-api-key'] === undefined;"},
             {"type":"tests","code":"return false;"},
             {"type":"tests","code":"throw 'arbitrary-untrusted-message';"}
         ]),
@@ -108,4 +111,72 @@ async fn distinguishes_invalid_json_from_transport_timeout() {
         run("{}", body_check, json!([]), Duration::from_millis(150), 20).await,
         Err(Error::Timeout { .. })
     ));
+}
+
+#[tokio::test]
+async fn compares_json_numbers_without_rounding_integer_ids() {
+    let result = run(
+        r#"{"a/b~c":9007199254740993}"#,
+        json!([
+            {"expression":"response.body#/a~1b~0c","operator":"gt","value":"9007199254740992"},
+            {"expression":"response.body#/a~1b~0c","operator":"lte","value":"9007199254740992.0"},
+            {"expression":"response.status","operator":"eq","value":"200.0"},
+            {"expression":"response.status","operator":"ne","value":"200.0"}
+        ]),
+        json!([]),
+        Duration::ZERO,
+        3000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result
+            .assertions
+            .iter()
+            .map(|a| a.status)
+            .collect::<Vec<_>>(),
+        ["passed", "failed", "passed", "failed"]
+    );
+}
+
+#[tokio::test]
+async fn rejects_invalid_pointer_escapes_before_sending() {
+    for expression in ["response.body#/id~", "response.body#/id~2"] {
+        let result = run(
+            "{}",
+            json!([{"expression":expression,"operator":"exists"}]),
+            json!([]),
+            Duration::ZERO,
+            3000,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::Config { field, .. }) if field == "runtime.assertions")
+        );
+    }
+}
+
+#[tokio::test]
+async fn distinguishes_binary_headers_from_missing_headers() {
+    let result = run(
+        "{}",
+        json!([
+            {"expression":"response.headers.x-binary","operator":"exists"},
+            {"expression":"response.headers.x-binary","operator":"contains","value":"text"},
+            {"expression":"response.headers.x-absent","operator":"exists"}
+        ]),
+        json!([]),
+        Duration::ZERO,
+        3000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result
+            .assertions
+            .iter()
+            .map(|a| a.status)
+            .collect::<Vec<_>>(),
+        ["passed", "error", "failed"]
+    );
 }

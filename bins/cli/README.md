@@ -27,9 +27,16 @@ folder variables. JSON output contains `status`, `headers`, `body`,
 header's original value is available as `valueBase64`. The body is text for
 UTF-8 responses and base64 otherwise.
 
-Ctrl+C cancels the request. Exit codes are 0 for an HTTP response (including
-4xx and 5xx), 1 for a load, preparation, or network failure, 2 for invalid
-arguments, and 130 for cancellation. See the [core guide](../../crates/core/README.md)
+For bundled collections, use the request's positional path, such as
+`00001/00002.yml`, with `--collection`. Pass `--allow-scripts` to enable
+inline JavaScript hooks for one invocation. Declarative checks and enabled
+JavaScript tests add an `assertions` array to the response.
+
+Ctrl+C cancels the request. The CLI returns 0 for a completed response when
+all enabled checks pass, including for HTTP 4xx/5xx. A failed or errored
+check returns 3 with the response. Load, preparation, before-request,
+after-response and transport failures return 1. Invalid arguments return 2
+and cancellation returns 130. See the [core guide](../../crates/core/README.md)
 for timeouts and limits.
 
 For an environment declaration such as `{name: token, secret: true, type: string}`,

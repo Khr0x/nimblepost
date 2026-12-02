@@ -52,45 +52,49 @@ pub(crate) struct Variables {
 }
 
 impl Variables {
-    pub(crate) fn public_values(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.values.iter().filter_map(|(name, variable)| {
-            (!variable.origin.secret)
-                .then(|| {
-                    variable
-                        .value
-                        .as_deref()
-                        .map(|value| (name.as_str(), value))
-                })
-                .flatten()
-        })
+    pub(crate) fn has_secret_values(&self) -> bool {
+        self.values
+            .values()
+            .any(|variable| variable.origin.secret && variable.value.is_some())
     }
 
-    pub(crate) fn set_public(
+    pub(crate) fn public_values(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values
+            .iter()
+            .filter(|(_, variable)| !variable.origin.secret)
+            .filter_map(|(name, variable)| Some((name.as_str(), variable.value.as_deref()?)))
+    }
+
+    pub(crate) fn apply_hook_writes(
         &mut self,
         path: &std::path::Path,
-        name: String,
-        value: String,
+        writes: BTreeMap<String, String>,
+        persist: bool,
     ) -> Result<()> {
-        if validate_name(&name).is_err()
-            || self.values.get(&name).is_some_and(|row| row.origin.secret)
-        {
-            return Err(Error::config(
-                path,
-                "runtime.scripts",
-                "Script cannot set an invalid variable name or a secret",
-            ));
+        for (name, value) in writes {
+            if validate_name(&name).is_err()
+                || self.values.get(&name).is_some_and(|v| v.origin.secret)
+            {
+                return Err(Error::config(
+                    path,
+                    "runtime.scripts",
+                    "Script cannot set an invalid variable name or a secret",
+                ));
+            }
+            if persist {
+                self.values.insert(
+                    name,
+                    Variable {
+                        value: Some(value),
+                        origin: VariableOrigin {
+                            scope: "script",
+                            path: path.into(),
+                            secret: false,
+                        },
+                    },
+                );
+            }
         }
-        self.values.insert(
-            name,
-            Variable {
-                value: Some(value),
-                origin: VariableOrigin {
-                    scope: "script",
-                    path: path.into(),
-                    secret: false,
-                },
-            },
-        );
         Ok(())
     }
 

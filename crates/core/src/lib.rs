@@ -5,6 +5,7 @@ mod assertions;
 mod bundled;
 mod collection;
 mod collection_import;
+mod credentials;
 mod curl_import;
 mod environment;
 mod error;
