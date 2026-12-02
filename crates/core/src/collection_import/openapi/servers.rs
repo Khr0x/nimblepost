@@ -67,7 +67,7 @@ fn parse(doc: &Value) -> Converted<Server> {
         }
         let default = variable["default"]
             .as_str()
-            .filter(|v| !v.is_empty() && !v.contains(['{', '}', '?', '#', '\\']))
+            .filter(|v| !v.contains(['{', '}', '?', '#', '\\']))
             .ok_or("Server variables need safe default values.")?;
         if let Some(values) = variable.get("enum")
             && values
@@ -84,20 +84,26 @@ fn parse(doc: &Value) -> Converted<Server> {
         source = tail;
     }
     url.push_str(source);
-    if url.len() > MAX_URL_BYTES
+    if url.is_empty()
+        || url.len() > MAX_URL_BYTES
         || url.starts_with("//")
         || url.contains(['{', '}', '?', '#', '\\'])
         || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err(invalid());
     }
-    if url.contains("://") {
+    // Only a colon in the first segment can introduce a scheme.
+    if url
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'))
+    {
         absolute(&url)?;
         Ok(Server {
             url,
             relative: false,
         })
-    } else if !url.contains(':') {
+    } else {
         let path = if url.starts_with('/') {
             url
         } else {
@@ -107,8 +113,6 @@ fn parse(doc: &Value) -> Converted<Server> {
             url: path,
             relative: true,
         })
-    } else {
-        Err(invalid())
     }
 }
 
@@ -135,14 +139,16 @@ pub(super) fn base(server: &Server, origin: Option<&str>) -> Converted<String> {
 }
 
 fn absolute(value: &str) -> Converted<Url> {
-    let (_, rest) = value.split_once("://").ok_or_else(invalid)?;
+    let (scheme, rest) = value.split_once("://").ok_or_else(invalid)?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid());
+    }
     let authority = rest.split('/').next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
         return Err(invalid());
     }
     let parsed = Url::parse(value).map_err(|_| invalid())?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
+    if parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()

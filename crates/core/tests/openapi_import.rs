@@ -465,7 +465,7 @@ fn openapi_blocks_unrepresentable_operations_and_unsafe_references() {
     assert_eq!(ids(&plan).len(), 2);
     for reason in [
         "cycle",
-        "safe scalar example",
+        "Path dot segments cannot be imported",
         "local relative",
         "leaves the selected",
         "missing value",
@@ -716,4 +716,72 @@ async fn openapi_simple_path_expansion_preserves_unreserved_bytes_on_the_wire() 
         line,
         "GET /releases/release-2_1.0~rc%2Fa%20%23%25 HTTP/1.1\r\n"
     );
+}
+
+#[tokio::test]
+async fn openapi_expands_servers_and_composite_parameters_before_validating_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let parameter = json!({"in":"path","name":"suffix","required":true,"schema":{"type":"string"},"example":"."});
+    let empty =
+        json!({"in":"path","name":"empty","required":true,"schema":{"type":"string"},"example":""});
+    let operation = json!({"get":{"parameters":[parameter]}});
+    let spec = json!({
+        "openapi":"3.1.1","info":{"title":"Releases"},
+        "servers":[
+            {"url":"/rpc:v2"}, {"url":"rpc/v2:archive"},
+            {"url":format!("{origin}{{basePath}}"),"variables":{"basePath":{"default":"","enum":["","/v2"]}}},
+            {"url":"ftp://example.test"}, {"url":"https:missing-authority"}, {"url":"//example.test"},
+            {"url":"https://{host}/api","variables":{"host":{"default":""}}},
+            {"url":"https://example.test{basePath}","variables":{"basePath":{"default":"","enum":["/v2"]}}}
+        ],
+        "paths":{
+            "/release/v1{suffix}0{empty}": {"get":{"parameters":[parameter, empty]}},
+            "/{empty}/status": {"get":{"parameters":[empty]}},
+            "/dot/{suffix}": operation, "/dot/.{suffix}": operation, "/dot/%2e{suffix}": operation
+        }
+    });
+    let source =
+        OpenApiSource::open(&file(dir.path(), "api.json", &spec.to_string()), &cancel).unwrap();
+    let catalog = serde_json::to_value(source.catalog()).unwrap();
+    assert_eq!(catalog["servers"].as_array().unwrap().len(), 3);
+    for (index, (url, prefix)) in [
+        ("/rpc:v2", "/rpc:v2"),
+        ("/rpc/v2:archive", "/rpc/v2:archive"),
+        (origin.as_str(), ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = source
+            .preview(server(&source, url), Some(&origin), &cancel)
+            .unwrap();
+        let compatible = ids(&plan);
+        assert_eq!(compatible.len(), 1);
+        let root = plan
+            .publish(
+                dir.path(),
+                &format!("release-{index}"),
+                &compatible,
+                true,
+                true,
+                &cancel,
+            )
+            .unwrap();
+        let loaded = load_request(
+            &root,
+            &collection_index(&root).await.unwrap().requests[0],
+            None,
+        )
+        .await
+        .unwrap();
+        let line = support::received_request_line(
+            &listener,
+            prepare(&loaded, &Default::default()).unwrap(),
+        )
+        .await;
+        assert_eq!(line, format!("GET {prefix}/release/v1.0 HTTP/1.1\r\n"));
+    }
 }

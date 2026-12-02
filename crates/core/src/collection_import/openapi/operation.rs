@@ -488,7 +488,6 @@ fn route(raw: &str, values: &BTreeMap<String, String>) -> Converted<String> {
             .ok_or("The path template is malformed.")?;
         let value = values
             .get(name)
-            .filter(|value| !value.is_empty() && *value != "." && *value != "..")
             .ok_or("A path placeholder needs a safe scalar example.")?;
         used.insert(name);
         out.push_str(before);
@@ -499,6 +498,9 @@ fn route(raw: &str, values: &BTreeMap<String, String>) -> Converted<String> {
         return Err("The path and its parameter definitions disagree.".into());
     }
     out.push_str(rest);
+    if out.starts_with("//") {
+        return Err("The expanded path must begin with a single slash.".into());
+    }
     if out.split('/').any(|part| {
         matches!(
             part.to_ascii_lowercase().replace("%2e", ".").as_str(),

@@ -255,6 +255,17 @@
   let bodyEditorReset = $state(0);
   let requestTabs = $state<RequestTab[]>([]);
   let activeRequestTab = $state(0);
+  const pendingResponseBodies = new Set<number>();
+  async function releaseResponseBody(id: number) {
+    if (!pendingResponseBodies.delete(id)) return;
+    try { await api.releaseResponse(id); }
+    catch (e) { console.warn('Response body could not be released.', e); }
+  }
+  $effect(() => {
+    // A refresh or a bulk tab removal can discard a response without closing it individually.
+    const visibleIds = new Set(requestTabs.map(tab => (tab.id === activeRequestTab ? response : tab.response)?.id));
+    for (const id of pendingResponseBodies) if (!visibleIds.has(id)) void releaseResponseBody(id);
+  });
   let scriptsForTab = $state<number | null>(null);
   const hasRequestScripts = $derived(!!draft?.value.runtime?.scripts?.length);
   $effect(() => { activeRequestTab; draft?.revision; scriptsForTab = null; });
@@ -659,7 +670,7 @@
   async function removeRequestTab(id: number) {
     const responseId = id === activeRequestTab ? response?.id : requestTabs.find(item => item.id === id)?.response?.id;
     requestTabs = requestTabs.filter(item => item.id !== id);
-    const released = responseId === undefined ? Promise.resolve() : api.releaseResponse(responseId).catch(e => console.warn('Closed response could not be released.', e));
+    const released = responseId === undefined ? Promise.resolve() : releaseResponseBody(responseId);
     if (id === activeRequestTab) {
       draft = null; selected = ''; response = null; body = ''; offset = 0; decoder = new TextDecoder(); error = ''; notice = ''; activeRequestTab = 0;
       const next = requestTabs.at(-1);
@@ -1413,7 +1424,8 @@
     busy = true; error = ''; response = null; body = ''; offset = 0; decoder = new TextDecoder();
     stashRequestTab();
     try {
-      response = await api.send({ path: selected || 'Untitled', environment: environment || null, method, url, baseUrl, revision: untitled ? undefined : draft.revision, edits: untitled ? [] : draft.edits, secrets, allowScripts, ...(untitled ? {document:draft.value} : {}) });
+      response = await api.send({ tabId: activeRequestTab, path: selected || 'Untitled', environment: environment || null, method, url, baseUrl, revision: untitled ? undefined : draft.revision, edits: untitled ? [] : draft.edits, secrets, allowScripts, ...(untitled ? {document:draft.value} : {}) });
+      pendingResponseBodies.add(response.id);
       await loadMore();
     } catch (e) { error = String(e); }
     finally { busy = false; await refreshHistory(); }
@@ -1430,6 +1442,7 @@
       offset += bytes.length;
       if (current.text) body += decoder.decode(bytes, { stream: offset < current.bodyBytes });
       else body += Array.from(bytes).map(byte => byte.toString(16).padStart(2, '0')).join(' ') + '\n';
+      if (offset === current.bodyBytes) await releaseResponseBody(current.id);
     } catch (e) { if (response?.id === current.id) error = String(e); }
     finally { chunkLoading = false; }
   }

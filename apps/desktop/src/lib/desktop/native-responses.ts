@@ -138,7 +138,11 @@ export async function validateResponses(controls: MemoryControls) {
     const tabs = controls.inspect().tabs;
     const loaded = [];
     for (const tab of tabs.slice(-4)) {
-      await controls.activate(tab); await send(`${controls.url}/text`); await complete();
+      await controls.activate(tab); await send(`${controls.url}/text`);
+      ensure(controls.inspect().activeOffset < controls.inspect().bodyBytes, 'Expected a partial response');
+    }
+    for (const tab of tabs.slice(-4)) {
+      await controls.activate(tab); await complete();
       loaded.push(await content());
     }
     for (const [i, tab] of tabs.slice(-4).entries()) {

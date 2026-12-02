@@ -5,11 +5,11 @@ use crate::workspaces::{CollectionRef, Registry, Store};
 use base64::Engine;
 use nimblepost_core::{
     CancellationToken, CollectionIndex, Document, DocumentKind, ExecutionContext, FieldEdit,
-    History, HistoryEntry, HttpResponse, LoadedRequest, VariablePreview, collection_index,
-    create_collection, create_environment, create_folder, create_folder_defaults,
-    create_request_from_draft, create_request_with_edits, delete_request, duplicate_request,
-    inherited_variables, load_defaults, load_environment, load_request, read_collection_request,
-    rename_folder, rename_request, run_request, save_document, visit_collection_requests,
+    History, HistoryEntry, LoadedRequest, VariablePreview, collection_index, create_collection,
+    create_environment, create_folder, create_folder_defaults, create_request_from_draft,
+    create_request_with_edits, delete_request, duplicate_request, inherited_variables,
+    load_defaults, load_environment, load_request, read_collection_request, rename_folder,
+    rename_request, run_request, save_document, visit_collection_requests,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,8 +41,13 @@ struct Inner {
     read_only: bool,
     next_id: u64,
     active: Option<(u64, CancellationToken)>,
-    response: Option<(u64, HttpResponse)>,
+    responses: BTreeMap<u64, ResponseBody>,
     snapshots: BTreeMap<u64, (DocumentKind, Document)>,
+}
+
+struct ResponseBody {
+    tab_id: Option<u64>,
+    bytes: Vec<u8>,
 }
 
 #[derive(Serialize)]
@@ -126,6 +131,7 @@ pub struct DefaultsView {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SendInput {
+    pub tab_id: Option<u64>,
     pub path: String,
     pub environment: Option<String>,
     pub method: String,
@@ -291,7 +297,7 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         inner.root = None;
         inner.read_only = false;
-        inner.response = None;
+        inner.responses.clear();
         inner.snapshots.clear();
     }
     async fn edit_workspaces(
@@ -347,7 +353,7 @@ impl Session {
             let mut inner = self.inner.lock().unwrap();
             let root = selected.map(|collection| PathBuf::from(&collection.root));
             if inner.root != root {
-                inner.response = None;
+                inner.responses.retain(|_, body| body.tab_id.is_some());
                 inner.snapshots.clear();
             }
             inner.root = root;
@@ -645,7 +651,7 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         inner.root = Some(index.root.clone());
         inner.read_only = read_only;
-        inner.response = None;
+        inner.responses.retain(|_, body| body.tab_id.is_some());
         inner.snapshots.clear();
         Ok(CollectionView::from_index(index, read_only))
     }
@@ -1346,7 +1352,9 @@ impl Session {
             inner.next_id += 1;
             let id = inner.next_id;
             inner.active = Some((id, token.clone()));
-            inner.response = None;
+            inner
+                .responses
+                .retain(|_, body| body.tab_id != input.tab_id);
             (root, id)
         };
         let _guard = ActiveGuard { session: self, id };
@@ -1421,7 +1429,13 @@ impl Session {
                 })
                 .collect(),
         };
-        self.inner.lock().unwrap().response = Some((id, response));
+        self.inner.lock().unwrap().responses.insert(
+            id,
+            ResponseBody {
+                tab_id: input.tab_id,
+                bytes: response.body,
+            },
+        );
         Ok(meta)
     }
 
@@ -1435,8 +1449,8 @@ impl Session {
     pub fn validation_memory(&self) -> serde_json::Value {
         let inner = self.inner.lock().unwrap();
         serde_json::json!({
-            "responseBytes": inner.response.as_ref().map_or(0, |(_, response)| response.body.len()),
-            "responseCapacity": inner.response.as_ref().map_or(0, |(_, response)| response.body.capacity()),
+            "responseBytes": inner.responses.values().map(|body| body.bytes.len()).sum::<usize>(),
+            "responseCapacity": inner.responses.values().map(|body| body.bytes.capacity()).sum::<usize>(),
             "snapshots": inner.snapshots.len(),
             "activeRequest": inner.active.is_some(),
         })
@@ -1446,26 +1460,20 @@ impl Session {
         #[cfg(feature = "native-validation")]
         let _timing = crate::validation::Stage::start("response-chunk", 1);
         let inner = self.inner.lock().unwrap();
-        let (current, response) = inner.response.as_ref().ok_or("No response is available")?;
-        if *current != id {
-            return Err("This response is no longer available".into());
-        }
-        if offset > response.body.len() {
+        let body = &inner
+            .responses
+            .get(&id)
+            .ok_or("This response is no longer available")?
+            .bytes;
+        if offset > body.len() {
             return Err("Invalid body offset".into());
         }
-        let end = offset.saturating_add(CHUNK_BYTES).min(response.body.len());
-        Ok(base64::engine::general_purpose::STANDARD.encode(&response.body[offset..end]))
+        let end = offset.saturating_add(CHUNK_BYTES).min(body.len());
+        Ok(base64::engine::general_purpose::STANDARD.encode(&body[offset..end]))
     }
 
     pub fn release_response(&self, id: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner
-            .response
-            .as_ref()
-            .is_some_and(|(current, _)| *current == id)
-        {
-            inner.response = None;
-        }
+        self.inner.lock().unwrap().responses.remove(&id);
     }
 }
 

@@ -1306,7 +1306,7 @@ async fn uses_core_for_selection_transient_edits_execution_and_chunked_response(
     );
     session.release_response(meta.id);
     session.release_response(meta.id);
-    assert!(session.inner.lock().unwrap().response.is_none());
+    assert!(session.inner.lock().unwrap().responses.is_empty());
     assert!(session.read_response(meta.id, 0).is_err());
     server.await.unwrap();
 }
@@ -1426,6 +1426,7 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
     ];
     let response = session
         .send(SendInput {
+            tab_id: None,
             path: "users/create.yml".into(),
             environment: Some("local".into()),
             method: "POST".into(),
@@ -1813,4 +1814,56 @@ async fn defaults_revisions_survive_request_rotation_and_release_per_tab() {
         assert!(session.draft(revision, &[]).is_err());
     }
     assert_eq!(session.inner.lock().unwrap().snapshots.len(), MAX_SNAPSHOTS);
+}
+
+#[tokio::test]
+async fn partial_responses_belong_to_their_tabs_until_replaced_or_released() {
+    let session = Session::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/report", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for byte in [b'A', b'B', b'C'] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let len = CHUNK_BYTES + 7;
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&vec![byte; len]).await.unwrap();
+        }
+    });
+    let input = |tab_id| SendInput {
+        tab_id: Some(tab_id),
+        path: "Untitled".into(),
+        method: "GET".into(),
+        url: url.clone(),
+        document: Some(
+            serde_json::json!({"info":{"name":"Report","type":"http"},"http":{"method":"GET","url":url}}),
+        ),
+        ..Default::default()
+    };
+    let a = session.send(input(1)).await.unwrap();
+    let first = base64::engine::general_purpose::STANDARD
+        .decode(session.read_response(a.id, 0).unwrap())
+        .unwrap();
+    assert_eq!(first, vec![b'A'; CHUNK_BYTES]);
+    let b = session.send(input(2)).await.unwrap();
+    let last_chunk = |id| {
+        base64::engine::general_purpose::STANDARD
+            .decode(session.read_response(id, CHUNK_BYTES).unwrap())
+            .unwrap()
+    };
+    assert_eq!(last_chunk(a.id), [b'A'; 7]);
+    let replacement = session.send(input(2)).await.unwrap();
+    assert!(session.read_response(b.id, 0).is_err());
+    session.release_response(b.id);
+    assert_eq!(last_chunk(replacement.id), [b'C'; 7]);
+    session.release_response(a.id);
+    assert!(session.read_response(a.id, 0).is_err());
+    assert_eq!(last_chunk(replacement.id), [b'C'; 7]);
+    session.clear_collection();
+    assert!(session.read_response(replacement.id, 0).is_err());
+    server.await.unwrap();
 }

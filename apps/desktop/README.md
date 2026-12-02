@@ -147,8 +147,8 @@ pending backup. Closing waits for the final backup and keeps the window
 open on failure when edited drafts remain.
 
 Open tabs keep their loaded responses. Resending drops the previous
-response body from the tab. Closing a response frees its Rust data if the
-response ID still matches. Closing an older response preserves the newer one.
+response body from the tab. A partial response stays available when another tab sends a request. Completing
+the download or closing the tab releases its native body buffer.
 
 **Delete** in the request tree menu deletes a request file at the collection
 root or in a folder and closes its tab. The confirmation also identifies
