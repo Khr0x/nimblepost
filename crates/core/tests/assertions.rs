@@ -180,3 +180,36 @@ async fn distinguishes_binary_headers_from_missing_headers() {
         ["passed", "error", "failed"]
     );
 }
+
+#[tokio::test]
+async fn compares_large_integers_decimals_and_exponents_exactly() {
+    let checks = [
+        ("/id", "eq", "18446744073709551617", "failed"),
+        ("/id", "eq", "184467440737095516160e-1", "passed"),
+        ("/id", "lt", "18446744073709551616.1", "passed"),
+        ("/amount", "ne", "1234567890123456.79", "passed"),
+        ("/amount", "gte", "123456789012345678e-2", "passed"),
+        ("/negative", "gt", "-1e310", "passed"),
+        ("/small", "eq", "0", "failed"),
+        ("/huge", "eq", "1e1000001", "error"),
+        (
+            "/object/$serde_json::private::Number",
+            "eq",
+            "\"42\"",
+            "passed",
+        ),
+    ];
+    let result = run(
+        r#"{"id":18446744073709551616,"amount":1234567890123456.78,"negative":-1e309,"small":1e-325,"huge":1e1000001,"object":{"$serde_json::private::Number":"42"}}"#,
+        checks.iter().map(|(path, op, value, _)| json!({"expression":format!("response.body#{path}"),"operator":op,"value":value})).collect(),
+        json!([]), Duration::ZERO, 3000,
+    ).await.unwrap();
+    assert_eq!(
+        result
+            .assertions
+            .iter()
+            .map(|a| a.status)
+            .collect::<Vec<_>>(),
+        checks.map(|check| check.3)
+    );
+}

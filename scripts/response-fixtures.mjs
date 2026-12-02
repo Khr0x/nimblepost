@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { hash } from './performance-report.mjs';
 
 const MiB = 2 ** 20;
+export const tabFixtures = ['tab-1', 'tab-2', 'tab-3', 'tab-4'];
 export function responseFixtures() {
   const fill = (pattern, bytes) => {
     const length = Buffer.byteLength(pattern);
@@ -12,7 +13,8 @@ export function responseFixtures() {
   const count = Math.floor((10 * MiB - Buffer.byteLength(prefix + suffix)) / Buffer.byteLength(row));
   const json = Buffer.from(prefix + row.repeat(count) + ' '.repeat(10 * MiB - Buffer.byteLength(prefix + suffix) - count * Buffer.byteLength(row)) + suffix);
   const prefixLine = Buffer.from('a'.repeat(65535) + '🙂');
-  return { json, line: Buffer.concat([prefixLine, fill('NP013_LINE_雪🙂|', 2 * MiB - prefixLine.length)]), text: fill('NP013_TEXT_雪🙂\n', 2 * MiB) };
+  const tabs = Object.fromEntries(tabFixtures.map(name => [name, fill(`NP013_TEXT_${name}_雪🙂\n`, 6 * MiB)]));
+  return { ...tabs, json, line: Buffer.concat([prefixLine, fill('NP013_LINE_雪🙂|', 2 * MiB - prefixLine.length)]), text: fill('NP013_TEXT_雪🙂\n', 2 * MiB) };
 }
 export const fixtureIdentity = payloads => Object.fromEntries(Object.entries(payloads).map(([name, value]) => [name, { bytes: value.length, sha256: hash(value) }]));
 

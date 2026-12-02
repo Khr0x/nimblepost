@@ -505,3 +505,78 @@ async fn postman_unpaired_structured_query_fields_remain_literal() {
     );
     prepare(&req, &Default::default()).unwrap();
 }
+
+#[tokio::test]
+async fn blocked_credentials_are_classified_before_publishing_siblings() {
+    let names = [
+        "collectionRef",
+        "folderRef",
+        "authRef",
+        "headerRef",
+        "queryRef",
+        "rawRef",
+        "hawkRef",
+        "userRef",
+    ];
+    let variables: Vec<_> = names
+        .iter()
+        .map(|name| json!({"key":name,"value":"fixture-marker"}))
+        .collect();
+    let bearer = |name: &str| json!({"type":"bearer","bearer":[{"key":"token","value":format!("{{{{{name}}}}}")}]});
+    let source = json!({"info":{"name":"Review","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":variables,"auth":bearer("collectionRef"),
+        "item":[{"name":"OK","request":{"method":"GET","url":"https://example.test","auth":{"type":"noauth"}}},
+          {"name":"Group","auth":bearer("folderRef"),"item":[{"name":"Blocked","request":{
+          "method":"bad method","auth":bearer("authRef"),"header":[{"key":"Authorization","value":"Bearer {{headerRef}}","disabled":true}],
+          "url":{"raw":"https://{{userRef}}@example.test?api_key={{rawRef}}","query":[{"key":"token","value":"{{queryRef}}"}]}}}]},
+          {"name":"Hawk","request":{"method":"GET","url":"https://example.test","auth":{"type":"hawk","hawk":[{"key":"authKey","value":"{{hawkRef}}"}]}}}]});
+    let plan = preview(&source.to_string(), None);
+    let preview = report(&plan);
+    let ids = compatible(&preview);
+    assert_eq!(ids.len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let root = plan
+        .publish(
+            dir.path(),
+            "out",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let collection = fs::read_to_string(root.join("opencollection.yml")).unwrap();
+    assert!(!collection.contains("fixture-marker"));
+    let env = Document::read(root.join("environments/postman.yml"))
+        .await
+        .unwrap();
+    let rows = env.value()["variables"].as_array().unwrap();
+    for name in names {
+        assert!(
+            rows.iter().any(|row| row["name"] == name
+                && row["secret"] == true
+                && row.get("value").is_none())
+        );
+    }
+}
+
+#[test]
+fn blocked_oauth_keeps_public_configuration_variables() {
+    let source = json!({"info":{"name":"Review","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"serviceRoot","value":"https://example.test"},{"key":"appValue","value":"fixture"}],
+        "item":[{"name":"OK","request":{"method":"GET","url":"{{serviceRoot}}/items"}},
+                {"name":"OAuth","request":{"method":"GET","url":"https://example.test","auth":{"type":"oauth2","oauth2":[
+                    {"key":"authUrl","value":"{{serviceRoot}}"},{"key":"clientSecret","value":"{{appValue}}"}]}}}]});
+    let plan = preview(&source.to_string(), None);
+    let result = report(&plan);
+    assert_eq!(compatible(&result).len(), 1);
+    let vars = result["variables"].as_array().unwrap();
+    assert!(
+        vars.iter()
+            .any(|v| v["name"] == "serviceRoot" && v["secret"] == false)
+    );
+    assert!(
+        vars.iter()
+            .any(|v| v["name"] == "appValue" && v["secret"] == true)
+    );
+}

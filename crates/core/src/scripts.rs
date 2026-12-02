@@ -127,7 +127,7 @@ fn test_response(response: &HttpResponse, mut summary: Value, public: bool) -> V
     }
     summary["headers"] = json!(headers);
     if response.body.len() <= 16 * 1024
-        && let Ok(body) = serde_json::from_slice::<Value>(&response.body)
+        && let Ok(body) = crate::json::JsonReader::parse(&response.body)
     {
         summary["json"] = body;
     }

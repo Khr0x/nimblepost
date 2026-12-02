@@ -137,10 +137,11 @@ export async function validateResponses(controls: MemoryControls) {
     ensure(!clicked, 'A disabled tab received a native click');
     const tabs = controls.inspect().tabs;
     const loaded = [];
-    for (const tab of tabs.slice(-4)) {
-      await controls.activate(tab); await send(`${controls.url}/text`);
+    for (const [i, tab] of tabs.slice(-4).entries()) {
+      await controls.activate(tab); await send(`${controls.url}/tab-${i + 1}`);
       ensure(controls.inspect().activeOffset < controls.inspect().bodyBytes, 'Expected a partial response');
     }
+    await phase(cycle, 'four-partial');
     for (const tab of tabs.slice(-4)) {
       await controls.activate(tab); await complete();
       loaded.push(await content());

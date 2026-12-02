@@ -91,7 +91,8 @@ impl OpenApiSource {
             Err(Issue::Fatal(error)) => return Err(error),
         };
         let mut operations = Vec::new();
-        let mut all_servers: BTreeSet<Server> = root_servers.iter().cloned().collect();
+        let mut all_servers = BTreeSet::new();
+        let mut root_servers_listed = false;
         let mut omits_metadata = nonempty(&root["webhooks"])
             || nonempty(&root["externalDocs"])
             || nonempty(&root["info"]["description"]);
@@ -117,7 +118,7 @@ impl OpenApiSource {
             let (path_servers, path_issue) =
                 scope_servers(&path_item.value, &root_servers, root_issue)?;
             let parameters = Arc::new(path_item.value["parameters"].clone());
-            let mut path_servers_listed = Arc::ptr_eq(&path_servers, &root_servers);
+            let mut path_servers_listed = false;
             for method in METHODS
                 .iter()
                 .filter(|method| path_item.value.get(**method).is_some())
@@ -125,7 +126,12 @@ impl OpenApiSource {
                 let raw = &path_item.value[*method];
                 let method = method.to_ascii_uppercase();
                 let (effective, issue) = scope_servers(raw, &path_servers, path_issue)?;
-                if Arc::ptr_eq(&effective, &path_servers) {
+                if Arc::ptr_eq(&effective, &root_servers) {
+                    if !root_servers_listed {
+                        all_servers.extend(effective.iter().cloned());
+                        root_servers_listed = true;
+                    }
+                } else if Arc::ptr_eq(&effective, &path_servers) {
                     if !path_servers_listed {
                         all_servers.extend(effective.iter().cloned());
                         path_servers_listed = true;
@@ -180,7 +186,9 @@ impl OpenApiSource {
             return Err(ImportError::new(
                 "invalid-source",
                 "OpenAPI",
-                "The document needs HTTP operations and at least one usable server.",
+                operations.iter().find_map(|op| op.issue).unwrap_or(
+                    "The document needs HTTP operations and at least one usable server.",
+                ),
             ));
         }
         Ok(Self {

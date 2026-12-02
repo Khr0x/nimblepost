@@ -854,3 +854,16 @@ async fn imported_curl_round_trips_through_storage_and_http_without_exposing_sou
     assert!(sent.ends_with(payload));
     assert!(!sent.contains("authorization:"));
 }
+
+#[test]
+fn curl_allows_literal_tildes_within_words() {
+    use nimblepost_core::preview_curl_import;
+    let preview =
+        preview_curl_import("curl https://example.test/~team -H 'X-Name: '~group").unwrap();
+    assert_eq!(
+        preview.document["http"]["url"],
+        "https://example.test/~team"
+    );
+    assert_eq!(preview.document["http"]["headers"][0]["value"], "~group");
+    assert!(preview_curl_import("curl --data-raw ~user https://example.test").is_err());
+}

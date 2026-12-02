@@ -286,3 +286,27 @@ fn cli_runs_a_bundled_request_by_its_collection_path() {
     std::fs::remove_dir_all(root).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn cli_exits_three_when_adjacent_large_json_integers_differ() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let request = serde_json::json!({
+        "info":{"type":"http","name":"Exact receipt"},
+        "http":{"method":"GET","url":format!("http://{}",listener.local_addr().unwrap())},
+        "runtime":{"assertions":[{"expression":"response.body#","operator":"eq","value":"18446744073709551617"}]}
+    });
+    let file = std::env::temp_dir().join(format!("nimblepost-{}-receipt.yml", std::process::id()));
+    std::fs::write(&file, request.to_string()).unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 512];
+        assert!(socket.read(&mut buf).unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n18446744073709551616").unwrap();
+    });
+    let output = cli().arg("run").arg(&file).output().unwrap();
+    std::fs::remove_file(file).unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["assertions"][0]["status"], "failed");
+}

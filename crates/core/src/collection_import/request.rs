@@ -14,6 +14,91 @@ const QUERY_MISMATCH: &str =
     "The URL and its query rows disagree. Review the export before importing this request.";
 const BAD_TEMPLATE: &str = "A placeholder is dynamic, malformed, or unsupported.";
 
+// Classification also covers scopes and requests that conversion later skips.
+fn classify_slots(text: &str, secrets: &mut BTreeSet<String>) {
+    for tail in text.split("{{").skip(1) {
+        if let Some((name, _)) = tail.split_once("}}") {
+            let name = name.trim();
+            if supported_variable(name) {
+                secrets.insert(name.to_owned());
+            }
+        }
+    }
+}
+
+pub(super) fn classify_auth(auth: &Value, secrets: &mut BTreeSet<String>) {
+    if let Some(fields) = auth.as_object() {
+        for (kind, rows) in fields {
+            for row in rows.as_array().into_iter().flatten() {
+                let Some(key) = row["key"].as_str() else {
+                    continue;
+                };
+                let sensitive = match kind.as_str() {
+                    "apikey" => key == "value",
+                    "hawk" if key == "authKey" => true,
+                    "basic" | "digest" | "ntlm" => matches!(key, "username" | "password"),
+                    _ => {
+                        credential_key(key)
+                            || matches!(
+                                key,
+                                "consumerKey" | "consumerSecret" | "tokenSecret" | "secretKey"
+                            )
+                    }
+                };
+                if sensitive && let Some(value) = row["value"].as_str() {
+                    classify_slots(value, secrets);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn classify_credentials(request: &Value, secrets: &mut BTreeSet<String>) {
+    classify_auth(&request["auth"], secrets);
+    let url = request.get("url").unwrap_or(request);
+    for rows in [&request["header"], &url["query"]] {
+        for row in rows.as_array().into_iter().flatten() {
+            if row["key"].as_str().is_some_and(credential_key)
+                && let Some(value) = row["value"].as_str()
+            {
+                classify_slots(value, secrets);
+            }
+        }
+    }
+    if let Some(headers) = request["header"].as_str() {
+        for (name, value) in headers.lines().filter_map(|line| line.split_once(':')) {
+            if credential_key(name.trim()) {
+                classify_slots(value, secrets);
+            }
+        }
+    }
+    let raw = url
+        .as_str()
+        .or_else(|| url["raw"].as_str())
+        .unwrap_or_default();
+    if let Some(authority) = raw
+        .split_once("://")
+        .and_then(|(_, tail)| tail.split(['/', '?', '#']).next())
+        && let Some((userinfo, _)) = authority.rsplit_once('@')
+    {
+        classify_slots(userinfo, secrets);
+    }
+    if let Some(auth) = url["auth"].as_object() {
+        for field in ["user", "username", "password"] {
+            if let Some(text) = auth.get(field).and_then(Value::as_str) {
+                classify_slots(text, secrets);
+            }
+        }
+    }
+    if let Some((_, query)) = raw.split_once('?') {
+        for (key, value) in query.split('&').filter_map(|part| part.split_once('=')) {
+            if decode_query_field(key).is_ok_and(|key| credential_key(&key)) {
+                classify_slots(value, secrets);
+            }
+        }
+    }
+}
+
 pub(super) fn convert(
     scan: &mut Converter<'_>,
     item: &Value,
@@ -380,7 +465,10 @@ fn body(input: &Value) -> Converted<Option<Value>> {
         _ => return Err("Only raw text, JSON, and XML Postman bodies can be imported."),
     };
     sample(data, true)?;
-    if kind == "json" && !data.contains("{{") && serde_json::from_str::<Value>(data).is_err() {
+    if kind == "json"
+        && !data.contains("{{")
+        && crate::json::JsonReader::parse(data.as_bytes()).is_err()
+    {
         return Err("The raw JSON body is invalid.");
     }
     Ok(Some(json!({"type":kind,"data":data})))

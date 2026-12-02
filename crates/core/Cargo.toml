@@ -7,12 +7,13 @@ description = "Local-first OpenCollection HTTP execution engine"
 
 [dependencies]
 base64.workspace = true
-jsonschema.workspace = true
-jsonschema-value = "=0.58.2"
+jsonschema = { workspace = true, features = ["arbitrary-precision"] }
+bigdecimal = "=0.4.11"
+json-event-parser = "=0.3.0"
 jsonptr = { version = "0.7", default-features = false }
 reqwest.workspace = true
 percent-encoding = "2.3"
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio.workspace = true
 tokio-util.workspace = true
 yaml-rust2.workspace = true

@@ -216,15 +216,11 @@ fn json_value(node: Yaml, path: &Path) -> Result<Value> {
         Yaml::Integer(value) => Value::from(value),
         Yaml::Boolean(value) => Value::Bool(value),
         Yaml::Null => Value::Null,
-        Yaml::Real(value) => Value::Number(
-            value
-                .parse::<f64>()
-                .ok()
-                .and_then(serde_json::Number::from_f64)
-                .ok_or_else(|| {
-                    Error::config(path, "yaml", "Number cannot be represented in JSON")
-                })?,
-        ),
+        Yaml::Real(value) => {
+            Value::Number(crate::json::yaml_number(&value).ok_or_else(|| {
+                Error::config(path, "yaml", "Number cannot be represented in JSON")
+            })?)
+        }
         Yaml::Array(values) => Value::Array(
             values
                 .into_iter()

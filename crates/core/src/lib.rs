@@ -11,6 +11,7 @@ mod environment;
 mod error;
 mod history;
 mod http;
+mod json;
 mod scripts;
 mod storage;
 mod workspace;

@@ -185,6 +185,7 @@ pub fn preview_postman_import(
             "Collection documentation and version metadata are omitted.",
         );
     }
+    scan.classify_scope(&collection)?;
     let (variables, invalid) = scan.variables(&collection["variable"], "Collection");
     scan.candidates.push(Candidate {
         path: "opencollection.yml".into(), location: "Collection".into(), kind: DocumentKind::Collection,
@@ -242,6 +243,26 @@ impl Converter<'_> {
         self.preview.notice(location, message);
     }
 
+    fn classify_scope(&mut self, scope: &Value) -> ImportResult<()> {
+        check_cancel(self.cancel)?;
+        request::classify_auth(&scope["auth"], &mut self.secrets);
+        request::classify_credentials(&scope["request"], &mut self.secrets);
+        for row in scope["variable"].as_array().into_iter().flatten() {
+            if (row["type"] == "secret" || row["secret"] == true)
+                && let Some(name) = row["key"]
+                    .as_str()
+                    .or_else(|| row["id"].as_str())
+                    .filter(|name| supported_variable(name))
+            {
+                self.secrets.insert(name.to_owned());
+            }
+        }
+        for child in scope["item"].as_array().into_iter().flatten() {
+            self.classify_scope(child)?;
+        }
+        Ok(())
+    }
+
     fn variables(&mut self, input: &Value, location: &str) -> (Vec<Value>, Option<&'static str>) {
         if input.is_null() {
             return (vec![], None);
@@ -262,7 +283,7 @@ impl Converter<'_> {
             let name = name.filter(|name| supported_variable(name));
             let secret = row["type"] == "secret"
                 || row["secret"] == true
-                || name.is_some_and(credential_key);
+                || name.is_some_and(|name| credential_key(name) || self.secrets.contains(name));
             if let Some(name) = name.filter(|_| secret) {
                 self.secrets.insert(name.into());
             }

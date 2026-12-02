@@ -785,3 +785,115 @@ async fn openapi_expands_servers_and_composite_parameters_before_validating_path
         assert_eq!(line, format!("GET {prefix}/release/v1.0 HTTP/1.1\r\n"));
     }
 }
+
+#[test]
+fn catalog_only_lists_servers_inherited_by_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let mut spec = json!({"openapi":"3.1.1","info":{"title":"Servers"},"paths":{
+        "/a":{"get":{"servers":[{"url":"https://used.test"}]}},
+        "/b":{"servers":[{"url":"https://used.test"}],"post":{}}
+    }});
+    for root in [Value::Null, json!([{"url":"https://unused.test"}])] {
+        if !root.is_null() {
+            spec["servers"] = root;
+        }
+        let path = file(dir.path(), "servers.json", &spec.to_string());
+        let source = OpenApiSource::open(&path, &cancel).unwrap();
+        assert_eq!(
+            serde_json::to_value(source.catalog()).unwrap()["servers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ids(&source
+                .preview(server(&source, "https://used.test"), None, &cancel)
+                .unwrap())
+            .len(),
+            2
+        );
+    }
+    spec["paths"]["/c"] = json!({"get":{}});
+    let path = file(dir.path(), "mixed.json", &spec.to_string());
+    let source = OpenApiSource::open(&path, &cancel).unwrap();
+    assert_eq!(
+        ids(&source
+            .preview(server(&source, "https://unused.test"), None, &cancel)
+            .unwrap())
+        .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn published_openapi_examples_preserve_exact_numeric_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let expected = r#"{"amount":1234567890123456.78,"id":18446744073709551617}"#;
+    // JSON is also YAML. Opening the same bytes through both readers exercises
+    // each decoder up to the body stored in the published request.
+    for extension in ["json", "yaml"] {
+        let spec = r#"{"openapi":"3.1.1","info":{"title":"Exact"},"paths":{"/quote":{"post":{"summary":"Quote","requestBody":{"required":true,"content":{"application/json":{"example":EXAMPLE}}}}}}}"#.replace("EXAMPLE",expected);
+        let path = file(dir.path(), &format!("exact.{extension}"), &spec);
+        let source = OpenApiSource::open(&path, &cancel).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let plan = source.preview(0, Some(&origin), &cancel).unwrap();
+        let root = plan
+            .publish(dir.path(), extension, &ids(&plan), true, true, &cancel)
+            .unwrap();
+        let loaded = request(&root, "-quote.yml").await;
+        assert_eq!(loaded.request.value()["http"]["body"]["data"], expected);
+        let receive = async {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut length = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            assert_eq!(length, Some(expected.len()));
+            let mut body = vec![0; expected.len()];
+            reader.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, expected.as_bytes());
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let prepared = prepare(&loaded, &ExecutionContext::default()).unwrap();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(execute(prepared, &cancel), receive)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().status, 204);
+    }
+}
+
+#[test]
+fn an_unresolvable_path_reports_its_cause_without_offering_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(
+        dir.path(),
+        "broken.json",
+        r##"{"openapi":"3.1.1","info":{"title":"Broken"},"paths":{"/broken":{"$ref":"#/components/pathItems/missing"}}}"##,
+    );
+    let error = OpenApiSource::open(&path, &CancellationToken::new())
+        .err()
+        .unwrap();
+    assert_eq!(error.message, "A JSON pointer refers to a missing value.");
+}

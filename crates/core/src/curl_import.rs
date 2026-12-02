@@ -111,11 +111,16 @@ fn tokenize(source: &str) -> ImportResult<Vec<String>> {
                     word.push(next);
                 }
             }
+            (None, '~') if word.is_none() => {
+                return Err(CurlImportError::unsupported(
+                    argument,
+                    "Quote a leading tilde to use it literally.",
+                ));
+            }
             (None | Some(Quote::Double), '$' | '`')
             | (
                 None,
-                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~'
-                | '#',
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '#',
             ) => {
                 return Err(CurlImportError::unsupported(
                     argument,
@@ -411,7 +416,7 @@ pub fn preview_curl_import(source: &str) -> ImportResult<CurlImport> {
             .map(|(_, value)| value.split(';').next().unwrap().trim().to_ascii_lowercase());
         let kind = match media_type.as_deref() {
             Some(value) if value == "application/json" || value.ends_with("+json") => {
-                if serde_json::from_str::<Value>(data).is_err() {
+                if crate::json::JsonReader::parse(data.as_bytes()).is_err() {
                     return Err(CurlImportError::invalid(
                         argument,
                         "Supply a valid JSON body for the JSON media type.",

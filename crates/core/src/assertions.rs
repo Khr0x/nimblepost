@@ -1,13 +1,12 @@
+use std::cmp::Ordering;
+
+use bigdecimal::BigDecimal;
 use jsonptr::Pointer;
-use jsonschema_value::{
-    cmp,
-    numeric_check::{BoundOp, check_bound, compile_bound},
-};
 use reqwest::header::HeaderName;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{Document, HttpResponse, Result};
+use crate::{Document, HttpResponse, Result, json::JsonReader};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AssertionResult {
@@ -47,7 +46,10 @@ enum Selector<'a> {
 enum Operator {
     Eq,
     Ne,
-    Numeric(BoundOp),
+    Lt,
+    Le,
+    Gt,
+    Ge,
     Contains,
     Exists,
 }
@@ -92,10 +94,10 @@ impl<'a> Assertion<'a> {
                 let operator = match row["operator"].as_str() {
                     Some("eq") => Operator::Eq,
                     Some("ne") => Operator::Ne,
-                    Some("lt") => Operator::Numeric(BoundOp::Lt),
-                    Some("lte") => Operator::Numeric(BoundOp::Lte),
-                    Some("gt") => Operator::Numeric(BoundOp::Gt),
-                    Some("gte") => Operator::Numeric(BoundOp::Gte),
+                    Some("lt") => Operator::Lt,
+                    Some("lte") => Operator::Le,
+                    Some("gt") => Operator::Gt,
+                    Some("gte") => Operator::Ge,
                     Some("contains") => Operator::Contains,
                     Some("exists") => Operator::Exists,
                     _ => return Err(doc.error(field, "Unsupported assertion operator")),
@@ -106,8 +108,8 @@ impl<'a> Assertion<'a> {
                     let text = row["value"]
                         .as_str()
                         .ok_or_else(|| doc.error(field, "An expected value is required"))?;
-                    let parsed =
-                        serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into()));
+                    let parsed = JsonReader::parse(text.as_bytes())
+                        .unwrap_or_else(|_| Value::String(text.into()));
                     if parsed.is_array() || parsed.is_object() {
                         return Err(doc.error(field, "Use a scalar assertion value"));
                     }
@@ -136,8 +138,7 @@ pub(crate) fn evaluate(
             if response.body.len() > 1024 * 1024 {
                 Err("Response body exceeds the 1 MiB assertion limit")
             } else {
-                serde_json::from_slice::<Value>(&response.body)
-                    .map_err(|_| "Response body is not valid JSON")
+                JsonReader::parse(&response.body).map_err(|_| "Response body is not valid JSON")
             }
         });
     let status = json!(response.status);
@@ -185,21 +186,55 @@ impl Assertion<'_> {
             return Ok(false);
         };
         match operator {
-            Operator::Eq => Ok(cmp::equal(actual, expected)),
-            Operator::Ne => Ok(!cmp::equal(actual, expected)),
+            Operator::Eq | Operator::Ne => {
+                let equal = match (actual.as_number(), expected.as_number()) {
+                    (Some(left), Some(right)) => numeric_order(left, right)?.is_eq(),
+                    _ => actual == expected,
+                };
+                Ok(equal == matches!(operator, Operator::Eq))
+            }
             Operator::Contains => {
                 let (Some(value), Some(part)) = (actual.as_str(), expected.as_str()) else {
                     return Err("Contains requires strings");
                 };
                 Ok(value.contains(part))
             }
-            Operator::Numeric(op) => {
+            Operator::Lt | Operator::Le | Operator::Gt | Operator::Ge => {
                 let (Some(value), Some(limit)) = (actual.as_number(), expected.as_number()) else {
                     return Err("Numeric comparison requires numbers");
                 };
-                Ok(check_bound(&compile_bound(*op, limit), value))
+                let order = numeric_order(value, limit)?;
+                Ok(match operator {
+                    Operator::Lt => order.is_lt(),
+                    Operator::Le => order.is_le(),
+                    Operator::Gt => order.is_gt(),
+                    _ => order.is_ge(),
+                })
             }
             Operator::Exists => unreachable!(),
         }
     }
+}
+
+fn numeric_order(
+    left: &serde_json::Number,
+    right: &serde_json::Number,
+) -> std::result::Result<Ordering, &'static str> {
+    fn decimal(number: &serde_json::Number) -> Option<BigDecimal> {
+        let text = number.as_str();
+        // Bound work per assertion even for a megabyte-long numeric token.
+        if text.len() > 1024 {
+            return None;
+        }
+        if let Some((_, exponent)) = text.split_once(['e', 'E'])
+            && exponent.parse::<i32>().ok()?.unsigned_abs() > 1_000_000
+        {
+            return None;
+        }
+        text.parse().ok()
+    }
+    const LIMIT: &str = "Number exceeds the assertion precision limit";
+    Ok(decimal(left)
+        .ok_or(LIMIT)?
+        .cmp(&decimal(right).ok_or(LIMIT)?))
 }

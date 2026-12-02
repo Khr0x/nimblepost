@@ -175,7 +175,7 @@ pub(crate) fn prepare_http(
             }
         };
         let data = interpolate(&raw_body["data"], "http.body.data")?;
-        if raw_body["type"] == "json" && serde_json::from_str::<Value>(&data).is_err() {
+        if raw_body["type"] == "json" && crate::json::JsonReader::parse(data.as_bytes()).is_err() {
             return Err(doc.error("http.body.data", "Invalid JSON after variable substitution"));
         }
         if !headers.contains_key(CONTENT_TYPE) {

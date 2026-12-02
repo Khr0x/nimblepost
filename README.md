@@ -170,7 +170,9 @@ Operators are `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains` and
 `exists`. For example, add `{expression: response.status, operator: eq,
 value: "200"}` under `runtime.assertions`. Opt-in `tests` hooks return a
 boolean. Desktop presents the results in **Tests**. CLI includes them in the
-response JSON and exits with code 3 if a test fails.
+response JSON and exits with code 3 if a test fails. Numeric assertions compare
+decimal values exactly. A numeric operand longer than 1,024 characters or an
+exponent outside ±1,000,000 produces a test error and the same exit code.
 
 To compile the native executable without creating an installer:
 

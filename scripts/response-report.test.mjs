@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { responseFixtures, fixtureIdentity, serveResponses } from './response-fixtures.mjs';
+import { responseFixtures, fixtureIdentity, serveResponses, tabFixtures } from './response-fixtures.mjs';
 import { responseProtocol, responseAcceptancePolicy, responsePhases, summarizeResponses } from './response-report.mjs';
 import { parsePss, responseWorkspace, copyWindow } from './native-responses.mjs';
 import { hash } from './performance-report.mjs';
@@ -17,25 +17,28 @@ function report(id = 'reference') {
   const source = { sha: 'a'.repeat(40), dirty: false };
   const ready = { buildSha: source.sha, debugAssertions: false, inspector: false };
   const makePhase = (name, cycle, index) => {
-    const content = identity[name === 'json' ? 'json' : name === 'line' ? 'line' : 'text'];
+    const content = identity[name === 'json' ? 'json' : name === 'line' ? 'line' : name === 'four-responses' ? tabFixtures.at(-1) : 'text'];
     const p = { index, cycle, name, actions: [], recoveryWarning: '', error: '', tabs: [], activeOffset: 0, bodyBytes: 0, activeBodyChars: 0, cachedBodyChars: 0, labels: 0, attempts: 0, treeCaches: 0 };
     if (['json','line','four-responses','after-cancel'].includes(name)) Object.assign(p, { content, activeOffset: content.bytes, bodyBytes: content.bytes });
-    if (name === 'four-responses') Object.assign(p, { tabs: Array.from({length:64}, (_, i) => i), cachedBodyChars: 2 * MiB, loaded:Array(4).fill(identity.text) });
+    if (name === 'four-responses') Object.assign(p, { tabs: Array.from({length:64}, (_, i) => i), cachedBodyChars: 2 * MiB, loaded:tabFixtures.map(key => identity[key]) });
+    if (name === 'four-partial') Object.assign(p, { tabs: Array.from({length:64}, (_, i) => i), activeOffset: 65536, bodyBytes: identity[tabFixtures[0]].bytes });
     if (name === 'excess') p.error = 'La respuesta supera el límite en memoria de 16777216 bytes';
     if (name === 'after-cancel') p.actions = [{ name: 'cancel', durationMs: 50 }];
     if (name === 'json') p.actions = [{ name: 'chunk', durationMs: 40 }];
     if (name === 'line') p.actions = ['scroll','wrap','tab-empty','tab-response','tab-empty-loading','tab-partial'].map(name => ({ name, durationMs: 40 }));
-    if (name === 'copy') Object.assign(p, { kind: index % responsePhases.length === 3 ? 'json' : 'line', content: index % responsePhases.length === 3 ? identity.json : identity.line });
-    return { probe: { ...ready, payload: p, backendMemory: { responseBytes: 0, responseCapacity: 0, snapshots: 0, activeRequest: false } },
+    if (name === 'copy') Object.assign(p, { kind: responsePhases[(index-2) % responsePhases.length], content: identity[responsePhases[(index-2) % responsePhases.length]] });
+    return { probe: { ...ready, payload: p, backendMemory: { responseCount: name === 'four-partial' ? 4 : 0, responseBytes: name === 'four-partial' ? 24 * MiB : 0, responseCapacity: name === 'four-partial' ? 24 * MiB : 0, maxResponseCapacity: name === 'four-partial' ? 6 * MiB : 0, snapshots: 0, activeRequest: false } },
       ...(name === 'copy' ? { clipboardSha256: p.content.sha256 } : { samples: Array.from({length:6}, (_, i) => ({ afterMarkerMs: 3000 + i * 210, rootPid: 1, pssBytes: 200 * MiB, rssBytes: 300 * MiB,
         processes: [{ pid: 1, ppid: 0, startTicks: 10, name: 'NimblePost', pssBytes: 100 * MiB, rssBytes: 150 * MiB }, { pid: 2, ppid: 1, startTicks: 11, name: 'WebKitWebProcess', pssBytes: 100 * MiB, rssBytes: 150 * MiB }] })) }) };
   };
   const peak = {rootPid:1,pssBytes:300*MiB,rssBytes:400*MiB,processes:[{pid:1,ppid:0,startTicks:10,name:'NimblePost',pssBytes:150*MiB,rssBytes:200*MiB},{pid:2,ppid:1,startTicks:11,name:'WebKitWebProcess',pssBytes:150*MiB,rssBytes:200*MiB}]};
   return { schemaVersion:1, protocol:responseProtocol, seriesId:id, status:'passed', mode:'instrumented-release-ephemeral',absoluteTargetsEvaluated:false,source, binary:{sha256:'b'.repeat(64)}, environment:{platform:'linux',arch:'x64',hostHash:'h',webview:'v'}, fixtures:identity, launchCount:3,
     launches:Array.from({length:3}, (_, i) => ({ iteration:i+1, ready, smoke:{payload:{error:'',checks:['large-responses']}}, privacyPassed:true,
-      traffic:Array.from({length:3}, () => [{name:'slow',bytesWritten:65536,closed:true,finished:false,secretReceived:true},{name:'excess',bytesWritten:17*MiB,closed:true,finished:false,secretReceived:true}]).flat(),
+      traffic:Array.from({length:3}, () => [{name:'slow',bytesWritten:65536,closed:true,finished:false,secretReceived:true},{name:'excess',bytesWritten:17*MiB,closed:true,finished:false,secretReceived:true},...tabFixtures.map(name=>({name,bytesWritten:identity[name].bytes,closed:true,finished:true,secretReceived:true}))]).flat(),
       peakObserved:{pssBytes:300*MiB,rssBytes:400*MiB,pss:peak,rss:peak}, phases:[makePhase('baseline',0,0),...Array.from({length:3},(_, cycle)=>responsePhases.map((name,index)=>makePhase(name,cycle+1,1+cycle*responsePhases.length+index))).flat()] })) };
 }
+
+const phase = (r, name, kind) => r.launches[0].phases.find(({probe: {payload}}) => payload.name === name && (!kind || payload.kind === kind));
 
 test('Large fixtures are exact UTF-8 payloads, valid JSON and an unbroken Unicode line', () => {
   assert.equal(payloads.json.length, 10 * MiB); assert.doesNotThrow(() => JSON.parse(payloads.json));
@@ -47,6 +50,7 @@ test('Large fixtures are exact UTF-8 payloads, valid JSON and an unbroken Unicod
   const partial=decoder.decode(payloads.line.subarray(0,65536),{stream:true});
   assert.equal(partial+decoder.decode(payloads.line.subarray(65536)),payloads.line.toString());
   assert.notEqual(partial+new TextDecoder().decode(payloads.line.subarray(65536)),payloads.line.toString());
+  assert.equal(new Set(tabFixtures.map(key => identity[key].sha256)).size, 4);
   assert.equal(identity.json.sha256, hash(payloads.json));
   assert.equal(parsePss('Rss: 4096 kB\nPss:                2048 kB\n'), 2 * MiB);
   assert.throws(() => parsePss('Pss_Dirty: 100 kB'));
@@ -71,22 +75,28 @@ test('Complete reports recompute summaries; clipboard, release and HTTP checks a
   const r = report(); assert.equal(summarizeResponses(r).budgetStatus,'passed');
   for (const mutate of [
     r => r.status='failed', r => r.status='diagnostic', r => r.protocol='responses-linux-v1',
+    r => r.protocol='responses-linux-v2',
+    r => phase(r, 'four-responses').probe.payload.loaded.reverse(),
+    r => phase(r, 'four-partial').probe.backendMemory.responseCount=3,
+    r => phase(r, 'four-partial').probe.backendMemory.responseCapacity+=1,
+    r => phase(r, 'four-partial').probe.backendMemory.maxResponseCapacity=17*MiB,
+    r => r.launches[0].traffic.find(t=>t.name===tabFixtures[0]).bytesWritten--,
     r => r.launchCount=5, r => r.launches.pop(), r => r.launches[0].phases.pop(),
-    r => r.launches[0].phases[2].probe.payload.content={bytes:1,sha256:'wrong'},
-    r => r.launches[0].phases[3].clipboardSha256='wrong',
-    r => r.launches[0].phases[8].probe.backendMemory.responseBytes=1,
-    r => r.launches[0].phases[2].probe.backendMemory.responseCapacity=32*MiB,
-    r => delete r.launches[0].phases[2].probe.backendMemory.responseCapacity,
-    r => r.launches[0].phases[2].probe.payload.actions[0].name='unknown',
-    r => r.launches[0].phases[9].probe.backendMemory.snapshots=1,
-    r => r.launches[0].phases[9].probe.payload.cachedBodyChars=1,
+    r => phase(r, 'json').probe.payload.content={bytes:1,sha256:'wrong'},
+    r => phase(r, 'copy', 'json').clipboardSha256='wrong',
+    r => phase(r, 'closed').probe.backendMemory.responseBytes=1,
+    r => phase(r, 'json').probe.backendMemory.responseCapacity=32*MiB,
+    r => delete phase(r, 'json').probe.backendMemory.responseCapacity,
+    r => phase(r, 'json').probe.payload.actions[0].name='unknown',
+    r => phase(r, 'reset').probe.backendMemory.snapshots=1,
+    r => phase(r, 'reset').probe.payload.cachedBodyChars=1,
     r => r.launches[0].traffic[0].finished=true, r => r.launches[0].traffic[1].bytesWritten=16*MiB,
     r => r.launches[0].traffic[0].secretReceived=false, r => r.launches[0].privacyPassed=false,
     r => r.launches[0].peakObserved.pss.processes[1].ppid=3,
-    r => r.launches[0].phases[0].samples[0].processes[1].ppid=3,
-    r => r.launches[0].phases[0].samples[0].processes[1].name='Other',
-    r => r.launches[0].phases[0].samples[0].pssBytes=1,
-    r => r.launches[0].phases[0].samples[1].afterMarkerMs=3001,
+    r => phase(r, 'baseline').samples[0].processes[1].ppid=3,
+    r => phase(r, 'baseline').samples[0].processes[1].name='Other',
+    r => phase(r, 'baseline').samples[0].pssBytes=1,
+    r => phase(r, 'baseline').samples[1].afterMarkerMs=3001,
     r => r.launches[0].ready.inspector=true,
   ]) { const broken=structuredClone(r); mutate(broken); assert.throws(()=>summarizeResponses(broken)); }
 });
@@ -100,11 +110,11 @@ test('ALPHA per-action boundaries and the versioned memory budget remain enforce
     for(const a of actions)a.durationMs=limit+.01;
     assert(summarizeResponses(r).failures.includes(`${name}-budget`),name);
   }
-  const outlier=report();outlier.launches[0].phases[2].probe.payload.actions.push(...Array.from({length:100},()=>({name:'chunk',durationMs:40})),{name:'chunk',durationMs:251});
+  const outlier=report();phase(outlier, 'json').probe.payload.actions.push(...Array.from({length:100},()=>({name:'chunk',durationMs:40})),{name:'chunk',durationMs:251});
   const summary=summarizeResponses(outlier);assert.equal(summary.actionMs.chunk.p95,40);assert(summary.failures.includes('chunk-budget'));
   const leak=report('leak'); for(const sample of leak.launches[0].phases.at(-1).samples) { sample.pssBytes+=21*MiB; sample.processes[0].pssBytes+=21*MiB; }
   assert(summarizeResponses(leak).failures.includes('pss-stability-launch-1'));
-  const slowTab=report('slow-tab'); slowTab.launches[0].phases[4].probe.payload.actions.find(a=>a.name==='tab-response').durationMs=251;
+  const slowTab=report('slow-tab'); phase(slowTab, 'line').probe.payload.actions.find(a=>a.name==='tab-response').durationMs=251;
   assert.equal(summarizeResponses(slowTab).localActionMs.p95,40);
   assert(summarizeResponses(slowTab).failures.includes('tab-response-budget'));
 });
@@ -118,7 +128,7 @@ test('ALPHA memory concession enforces the 16 MiB floor and inclusive 10% bounda
     };
     setPss(2,baseline);setPss(3,baseline+limit);
     const summary=summarizeResponses(r);assert.equal(summary.budgetStatus,'passed');
-    assert.equal(summary.acceptanceProfile,responseAcceptancePolicy);assert.equal(summary.acceptanceProfile,'alpha-responses-v3');
+    assert.equal(summary.acceptanceProfile,responseAcceptancePolicy);assert.equal(summary.acceptanceProfile,'alpha-responses-v4');
     assert.deepEqual(summary.memoryBudget,{minimumBytes:16*MiB,relativeGrowth:.10});
     setPss(3,baseline+limit+1);assert(summarizeResponses(r).failures.includes('pss-stability-launch-1'));
   }
@@ -132,11 +142,11 @@ test('Single-series evaluate recalculates raw budgets and rejects legacy or part
     const existing=report();existing.summary={acceptanceProfile:'alpha-responses',budgetStatus:'failed',failures:['pss-stability-launch-1']};
     assert.equal(evaluate(existing).status,0);
     const accepted=JSON.parse(readFileSync(out));assert.equal(accepted.status,'passed');
-    assert.equal(accepted.acceptancePolicy,'alpha-responses-v3');assert.equal(accepted.inputReportSha256,hash(readFileSync(path)));
+    assert.equal(accepted.acceptancePolicy,'alpha-responses-v4');assert.equal(accepted.inputReportSha256,hash(readFileSync(path)));
     assert.equal(readFileSync(path,'utf8'),JSON.stringify(existing),'Evaluation must preserve the original report and its prior summary');
     assert.equal(spawnSync(process.execPath,[fileURLToPath(new URL('./native-responses.mjs',import.meta.url)),'evaluate','--report',path,'--out',path],{encoding:'utf8'}).status,1);
     assert.equal(readFileSync(path,'utf8'),JSON.stringify(existing));
-    const slow=report();slow.summary={budgetStatus:'passed'};slow.launches[0].phases[4].probe.payload.actions.find(a=>a.name==='tab-response').durationMs=251;
+    const slow=report();slow.summary={budgetStatus:'passed'};phase(slow, 'line').probe.payload.actions.find(a=>a.name==='tab-response').durationMs=251;
     assert.equal(evaluate(slow).status,2);assert.equal(JSON.parse(readFileSync(out)).status,'failed');
     const legacy=report();legacy.protocol='responses-linux-v1';assert.equal(evaluate(legacy).status,1);
     const partial=report();partial.launches.pop();assert.equal(evaluate(partial).status,1);

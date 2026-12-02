@@ -1449,6 +1449,8 @@ impl Session {
     pub fn validation_memory(&self) -> serde_json::Value {
         let inner = self.inner.lock().unwrap();
         serde_json::json!({
+            "responseCount": inner.responses.len(),
+            "maxResponseCapacity": inner.responses.values().map(|body| body.bytes.capacity()).max().unwrap_or(0),
             "responseBytes": inner.responses.values().map(|body| body.bytes.len()).sum::<usize>(),
             "responseCapacity": inner.responses.values().map(|body| body.bytes.capacity()).sum::<usize>(),
             "snapshots": inner.snapshots.len(),
