@@ -37,8 +37,9 @@ pub use http::{HttpResponse, PreparedRequest, ResponseHeader, execute, prepare};
 pub use scripts::run_request;
 pub use storage::{
     FieldEdit, create_collection, create_environment, create_folder, create_folder_defaults,
-    create_request, create_request_from_draft, create_request_with_edits, delete_request,
-    duplicate_request, rename_folder, rename_request, save_document,
+    create_request, create_request_from_draft, create_request_from_draft_with_edits,
+    create_request_with_edits, delete_request, duplicate_request, rename_folder, rename_request,
+    save_document,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use workspace::{CollectionIndex, RequestInfo, collection_index};

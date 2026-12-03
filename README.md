@@ -148,6 +148,8 @@ which requests can be imported and select a location for a new collection.
 Unsupported active scripts and settings block the affected requests. Recognized
 credentials become empty secret declarations in an environment. Review the
 source files for other sensitive data before confirming the import.
+When a URL variable can affect the origin, the preview checks that the raw and
+structured destinations agree even when the value is supplied at send time.
 
 Choose **Collections → ⋯ → Import → OpenAPI** to review a local OpenAPI 3.0 or
 3.1 document in JSON or YAML. Select a server and the compatible operations to

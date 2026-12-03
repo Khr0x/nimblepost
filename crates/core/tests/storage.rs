@@ -270,6 +270,36 @@ async fn saving_recovered_copies_keeps_full_configuration_and_never_overwrites_f
     assert!(!root.join("invalid.yml").exists());
 }
 
+#[test]
+fn rebuilding_a_dense_multiline_draft_keeps_it_under_the_yaml_file_limit() {
+    let mut source = String::from(
+        "info: {name: Lines, type: http}\nhttp:\n method: POST\n url: http://localhost/original\n body:\n  type: text\n  data: |\n",
+    );
+    source.push_str(&"   [\"A\",\"B\"]\n".repeat(575_000));
+    source.push_str(
+        "   Preserve the Unicode separators \u{0085}, \u{2028}, \u{2029}, and embedded \u{feff}.\n",
+    );
+    let original = Document::from_yaml("original.yml", source).unwrap();
+    original.validate(DocumentKind::HttpRequest).unwrap();
+    let exact = original.value().to_string();
+    assert!(exact.len() > 8 * 1024 * 1024);
+    let rebuilt = Document::from_request_draft(
+        "recovered.yml",
+        json!(exact),
+        &[edit(
+            &["http", "url"],
+            Some(json!("http://localhost/edited")),
+        )],
+    )
+    .unwrap();
+    assert!(rebuilt.original().len() < 8 * 1024 * 1024);
+    assert_eq!(rebuilt.value()["http"]["url"], "http://localhost/edited");
+    assert_eq!(
+        rebuilt.value()["http"]["body"],
+        original.value()["http"]["body"]
+    );
+}
+
 #[tokio::test]
 async fn deleting_requests_preserves_neighbors_and_rejects_changed_or_unsafe_files() {
     let parent = tempfile::tempdir().unwrap();

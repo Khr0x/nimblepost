@@ -580,3 +580,838 @@ fn blocked_oauth_keeps_public_configuration_variables() {
             .any(|v| v["name"] == "appValue" && v["secret"] == true)
     );
 }
+
+#[tokio::test]
+async fn postman_port_templates_and_valueless_query_fields_survive_or_are_diagnosed() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = "http://127.0.0.1:{{port}}/catalog";
+    let item = |name, url: Value| json!({"name":name,"request":{"method":"GET","url":url}});
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"port","value":listener.local_addr().unwrap().port().to_string()},
+                    {"key":"mode","value":"read"}],
+        "item":[
+            item("Flag before template", json!(format!("{base}?flag&mode={{{{mode}}}}&empty="))),
+            item("Flag after template", json!(format!("{base}?mode={{{{mode}}}}&flag"))),
+            item("Structured flag", json!({"raw":format!("{base}?flag"),"query":[{"key":"flag","value":null}]})),
+            item("Non-numeric literal port", json!("http://127.0.0.1:np-value/catalog")),
+            item("Out-of-range literal port", json!("http://127.0.0.1:65536/catalog")),
+            item("IPv6 port template", json!("https://[::1]:{{port}}/catalog")),
+            item("Base plus port template", json!("{{origin}}:{{port}}/catalog"))
+        ],
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), [0, 5, 6]);
+    for id in [1, 2] {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("without an equals sign")
+        );
+    }
+    let cancel = CancellationToken::new();
+    let root = plan
+        .publish(dir.path(), "catalog", &[0], true, true, &cancel)
+        .unwrap();
+    let loaded = load_request(&root, review["items"][0]["path"].as_str().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded.request.value()["http"]["url"],
+        format!("{base}?flag")
+    );
+    let prepared = prepare(&loaded, &ExecutionContext::default()).unwrap();
+    assert_eq!(
+        support::received_request_line(&listener, prepared).await,
+        "GET /catalog?flag&mode=read&empty= HTTP/1.1\r\n"
+    );
+}
+
+#[tokio::test]
+async fn postman_structured_urls_import_without_raw_and_block_conflicting_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = |host: Value, path: Value| {
+        json!({
+            "protocol":"http","host":host,"port":port,"path":path,
+            "query":[{"key":"tag","value":"one"},{"key":"tag","value":"ignored","disabled":true},{"key":"tag","value":"two"}]
+        })
+    };
+    let with_raw = |mut url: Value, raw: String| {
+        url["raw"] = raw.into();
+        url
+    };
+    let structured = url(json!(["127", "0", "0", "1"]), json!(["catalog", "current"]));
+    let item = |name, url| json!({"name":name,"request":{"method":"GET","url":url}});
+    let mut extra_query = url(json!("127.0.0.1"), json!("/catalog/current"));
+    extra_query.as_object_mut().unwrap().remove("query");
+    let mut implicit_protocol = url(
+        json!(["{{first}}", "0", "0", "1"]),
+        json!(["catalog", "current"]),
+    );
+    implicit_protocol
+        .as_object_mut()
+        .unwrap()
+        .remove("protocol");
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"first","value":"127"}],
+        "item":[
+            item("Structured", structured.clone()),
+            item("Matching", with_raw(url(json!("127.0.0.1"), json!("/catalog/current")), format!("{origin}/catalog/current?tag=one&tag=two"))),
+            item("Different path", with_raw(structured.clone(), format!("{origin}/catalog/draft"))),
+            item("Different host", with_raw(structured, format!("http://example.test:{port}/catalog/current"))),
+            item("Only raw query", with_raw(extra_query, format!("{origin}/catalog/current?stale=yes"))),
+            item("Invalid protocol", json!({"protocol":"http://unrelated.test","host":"127.0.0.1"})),
+            item("Implicit protocol with variable host label", implicit_protocol),
+        ],
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), [0, 1, 6]);
+    for id in [2, 3] {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("destinations disagree")
+        );
+    }
+    assert!(
+        review["items"][4]["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("query rows disagree")
+    );
+    let cancel = CancellationToken::new();
+    let root = plan
+        .publish(dir.path(), "catalog", &[0, 1, 6], true, true, &cancel)
+        .unwrap();
+    for id in [0, 1, 6] {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        let params = loaded.request.value()["http"]["params"].as_array().unwrap();
+        assert_eq!(params[1]["disabled"], true);
+        let sent = support::received_request_line(
+            &listener,
+            prepare(&loaded, &Default::default()).unwrap(),
+        )
+        .await;
+        assert_eq!(sent, "GET /catalog/current?tag=one&tag=two HTTP/1.1\r\n");
+    }
+}
+
+#[tokio::test]
+async fn postman_templates_validate_the_actual_scheme_authority_and_path_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let item = |name, url| json!({"name":name,"request":{"method":"GET","url":url}});
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"padding","value":"0"}, {"key":"port","value":port},
+                    {"key":"origin","value":format!("http://127.0.0.1:{port}")},
+                    {"key":"hostBase","value":"http://127.0.0.1"}],
+        "item":[
+            item("Padded", format!("http://127.0.0.1:{{{{padding}}}}{port}/catalog")),
+            item("URL in path", "{{origin}}/preview/https://example.test/catalog".into()),
+            item("Port and URL in path", "{{hostBase}}:{{port}}/preview/https://example.test/catalog".into()),
+            item("Alpha in port", "http://127.0.0.1:{{port}}oops/catalog".into()),
+            item("Out of range", "http://127.0.0.1:65536/catalog".into()),
+            item("Late range validation", "http://127.0.0.1:6{{port}}/catalog".into()),
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), [0, 1, 2, 5]);
+    let cancel = CancellationToken::new();
+    let root = plan
+        .publish(dir.path(), "catalog", &[0, 1, 2, 5], true, true, &cancel)
+        .unwrap();
+    for id in [0, 1, 2, 5] {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        let result = prepare(&loaded, &Default::default());
+        if id == 5 {
+            let context = ExecutionContext {
+                overrides: [("port".into(), "99999".into())].into(),
+                ..Default::default()
+            };
+            assert!(prepare(&loaded, &context).is_err());
+        } else {
+            let expected = if id == 0 {
+                "/catalog"
+            } else {
+                "/preview/https://example.test/catalog"
+            };
+            assert_eq!(
+                support::received_request_line(&listener, result.unwrap()).await,
+                format!("GET {expected} HTTP/1.1\r\n")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn postman_resolves_a_whole_structured_host_using_variable_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let origin = format!("http://127.0.0.1:{port}");
+    let item = |name, url| json!({"name":name,"request":{"method":"GET","url":url}});
+    let mut local = item(
+        "Request host",
+        json!({"host":["{{envBase}}"],"port":port,"path":["local"]}),
+    );
+    local["variable"] = json!([{"key":"envBase","value":"127.0.0.1"}]);
+    let collection_base = format!("{origin}/collection");
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"base","value":collection_base},{"key":"envBase","value":"127.0.0.1"},
+                    {"key":"invalid","value":"ftp://example.test"}],
+        "item":[
+            item("Collection base", json!({"host":["{{base}}"],"path":["requests"]})),
+            {"name":"Folder","variable":[{"key":"base","value":"127.0.0.1"},{"key":"envBase","value":format!("{origin}/folder")}],
+             "item":[
+                item("Folder host", json!({"host":["{{base}}"],"port":port,"path":["folder"],"raw":format!("HTTP://{{{{base}}}}:{port}/folder")})),
+                item("Environment base", json!({"host":["{{envBase}}"],"path":["requests"]})),
+                local
+             ]},
+            item("Missing variable defaults to a host", json!({"host":["{{provided}}"],"port":port,"path":["runtime"]})),
+            item("Unsupported variable URL", json!({"host":["{{invalid}}"],"path":["blocked"]}))
+        ]
+    });
+    let env = json!({"name":"Review","values":[{"key":"envBase","value":format!("{origin}/environment")} ]});
+    let plan = preview(&source.to_string(), Some(&env.to_string()));
+    let review = report(&plan);
+    let selected = [0, 2, 3, 4, 5];
+    assert_eq!(compatible(&review), selected);
+    assert!(
+        review["items"][6]["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("host variable")
+    );
+    let cancel = CancellationToken::new();
+    let root = plan
+        .publish(dir.path(), "catalog", &selected, true, true, &cancel)
+        .unwrap();
+    let context = ExecutionContext {
+        overrides: [("provided".into(), "127.0.0.1".into())].into(),
+        ..Default::default()
+    };
+    for (id, target) in selected.into_iter().zip([
+        "/collection/requests",
+        "/folder",
+        "/environment/requests",
+        "/local",
+        "/runtime",
+    ]) {
+        let loaded = load_request(
+            &root,
+            review["items"][id]["path"].as_str().unwrap(),
+            Some("Review"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            loaded.request.value()["http"]["url"]
+                .as_str()
+                .unwrap()
+                .contains("{{")
+        );
+        let wire =
+            support::received_request_line(&listener, prepare(&loaded, &context).unwrap()).await;
+        assert_eq!(wire, format!("GET {target} HTTP/1.1\r\n"));
+    }
+}
+
+#[tokio::test]
+async fn postman_structured_urls_allow_empty_raw_and_encode_only_literal_path_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let origin = format!("http://127.0.0.1:{port}");
+    let item = |name, url| json!({"name":name,"request":{"method":"GET","url":url}});
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"day","value":"monday"},{"key":"hostname","value":"127.0.0.1"}],
+        "item":[
+            item("Structured literal path", json!({"protocol":"http","host":"127.0.0.1","port":port,
+                 "path":["reports","daily sales","already%20encoded","{{ day }} report "]})),
+            item("Raw blank", json!({"raw":"","protocol":"http","host":"127.0.0.1","port":port,"path":"/catalog"})),
+            item("Raw percent encoding", json!({"raw":format!("{origin}/daily%20sales"),
+                 "host":"127.0.0.1","port":port,"path":"/daily sales"})),
+            item("No destination", json!({"raw":""})),
+            item("Raw templated host and literal space", json!({
+                "raw":format!("http://{{{{hostname}}}}:{port}/daily sales"),
+                "protocol":"http","host":["{{hostname}}"],"port":port,"path":["daily sales"]
+            }))
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let selected = [0, 1, 2, 4];
+    assert_eq!(compatible(&review), selected);
+    let cancel = CancellationToken::new();
+    let root = plan
+        .publish(dir.path(), "catalog", &selected, true, true, &cancel)
+        .unwrap();
+    let targets = [
+        "/reports/daily%20sales/already%20encoded/monday%20report%20",
+        "/catalog",
+        "/daily%20sales",
+        "/daily%20sales",
+    ];
+    for (id, target) in selected.into_iter().zip(targets) {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        let wire = support::received_request_line(
+            &listener,
+            prepare(&loaded, &Default::default()).unwrap(),
+        )
+        .await;
+        assert_eq!(wire, format!("GET {target} HTTP/1.1\r\n"));
+    }
+}
+
+#[tokio::test]
+async fn postman_raw_and_structured_templates_ignore_slot_spacing_and_http_scheme_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let item = |name, raw| {
+        json!({"name":name,"request":{"method":"GET","url":{
+            "raw":raw,"protocol":"http","host":"{{host}}","port":"{{port}}","path":["catalog","{{segment}}"]
+        }}})
+    };
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"host","value":address.ip().to_string()},{"key":"port","value":address.port().to_string()},
+                    {"key":"segment","value":"current"},{"key":"other","value":"current"}],
+        "item":[
+            item("Equivalent", "HTTP://{{ host }}:{{ port }}/catalog/{{ segment }}"),
+            item("Different path", "HTTP://{{ host }}:{{ port }}/archive/{{ segment }}"),
+            item("Different slot name", "HTTP://{{ host }}:{{ port }}/catalog/{{ other }}"),
+            item("Different scheme", "HTTPS://{{ host }}:{{ port }}/catalog/{{ segment }}")
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), [0]);
+    for id in 1..4 {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("destinations disagree")
+        );
+    }
+    let root = plan
+        .publish(
+            dir.path(),
+            "catalog",
+            &[0],
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let loaded = load_request(&root, review["items"][0]["path"].as_str().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded.request.value()["http"]["url"],
+        "http://{{host}}:{{port}}/catalog/{{segment}}"
+    );
+    let wire =
+        support::received_request_line(&listener, prepare(&loaded, &Default::default()).unwrap())
+            .await;
+    assert_eq!(wire, "GET /catalog/current HTTP/1.1\r\n");
+}
+
+#[tokio::test]
+async fn postman_compares_the_suffix_of_a_runtime_host_even_with_a_declared_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let item = |name, url: Value| json!({"name":name,"request":{"method":"GET","url":url}});
+    let structured =
+        |raw: &str, path| json!({"raw":raw,"protocol":"http","host":"{{runtimeHost}}","path":path});
+    let mut source = json!({
+        "info":{"name":"Runtime authority","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "item":[
+            item("Both forms", structured("HTTP://{{ runtimeHost }}/catalog", json!(["catalog"]))),
+            item("Raw only", json!("HTTP://{{runtimeHost}}/catalog")),
+            item("Structured only", json!({"protocol":"http","host":"{{runtimeHost}}","path":["catalog"]})),
+            item("Different scheme", structured("HTTPS://{{runtimeHost}}/catalog", json!(["catalog"]))),
+            item("Different variable case", structured("HTTP://{{RuntimeHost}}/catalog", json!(["catalog"]))),
+            item("Dot segment in a possible injected query", structured("HTTP://{{runtimeHost}}/./catalog", json!(["catalog"]))),
+            item("Slash can change the injected path", structured("HTTP://{{runtimeHost}}", json!("/"))),
+            item("Dot segment raw control", json!("HTTP://{{runtimeHost}}/./catalog")),
+        ]
+    });
+    let ids = [0, 1, 2, 7];
+    let undeclared = preview(&source.to_string(), None);
+    assert_eq!(compatible(&report(&undeclared)), ids);
+    source["variable"] = json!([{"key":"runtimeHost","value":address.to_string()}]);
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    assert_eq!(compatible(&review), ids);
+    for id in [3, 4, 5, 6] {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("destinations disagree")
+        );
+    }
+    let root = plan
+        .publish(
+            dir.path(),
+            "runtime-host",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    for (context, targets) in [
+        (ExecutionContext::default(), ["/catalog"; 4]),
+        (
+            ExecutionContext {
+                overrides: [("runtimeHost".into(), format!("{address}/v1?next="))].into(),
+                ..Default::default()
+            },
+            [
+                "/v1?next=/catalog",
+                "/v1?next=/catalog",
+                "/v1?next=/catalog",
+                "/v1?next=/./catalog",
+            ],
+        ),
+    ] {
+        for (id, target) in ids.into_iter().zip(targets) {
+            let path = review["items"][id]["path"].as_str().unwrap();
+            let loaded = load_request(&root, path, None).await.unwrap();
+            let request = prepare(&loaded, &context).unwrap();
+            assert_eq!(
+                support::received_request_line(&listener, request).await,
+                format!("GET {target} HTTP/1.1\r\n")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn postman_normalizes_literal_authority_without_replacing_path_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let item = |name, raw| {
+        json!({"name":name,"request":{"method":"GET","url":{
+            "raw":raw,"protocol":"https","host":["example","invalid"],"path":["{{slug}}"]
+        }}})
+    };
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"slug","value":"Catalog"},{"key":"other","value":"Catalog"}],
+        "item":[
+            item("Uppercase hostname", "https://EXAMPLE.Invalid/{{slug}}"),
+            item("Explicit default port", "https://example.invalid:443/{{slug}}"),
+            item("Different port", "https://example.invalid:444/{{slug}}"),
+            item("Different hostname", "https://other.invalid/{{slug}}"),
+            item("Different variable", "https://EXAMPLE.Invalid:443/{{other}}"),
+            item("Different path", "https://EXAMPLE.Invalid:443/catalog/{{slug}}")
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let ids = [0, 1];
+    assert_eq!(compatible(&review), ids);
+    let root = plan
+        .publish(
+            dir.path(),
+            "catalog",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    for id in ids {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.request.value()["http"]["url"],
+            "https://example.invalid/{{slug}}"
+        );
+        prepare(&loaded, &Default::default()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn postman_normalizes_hostname_case_only_before_the_first_authority_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let item = |name, raw_host, host| {
+        json!({"name":name,"request":{"method":"GET","url":{
+            "raw":format!("HTTP://{raw_host}:{{{{port}}}}/catalog"),
+            "protocol":"http","host":host,"port":"{{port}}","path":["catalog"]
+        }}})
+    };
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"suffix","value":"host"},{"key":"Suffix","value":"host"},
+            {"key":"prefix","value":"local"},{"key":"port","value":port}],
+        "item":[
+            item("Literal prefix", "LOCAL{{ suffix }}", "local{{suffix}}"),
+            item("Case after the variable changes a possible path or query", "{{ prefix }}HOST", "{{prefix}}host"),
+            item("Different key case", "LOCAL{{Suffix}}", "local{{suffix}}"),
+            item("Different literal", "REMOTE{{suffix}}", "local{{suffix}}"),
+            item("Literal suffix agrees", "{{ prefix }}host", "{{prefix}}host")
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let ids = [0, 4];
+    assert_eq!(compatible(&review), ids);
+    for id in [1, 2, 3] {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("destinations disagree")
+        );
+    }
+    let root = plan
+        .publish(
+            dir.path(),
+            "catalog",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    for id in ids {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        let request = prepare(&loaded, &Default::default()).unwrap();
+        let wire = support::received_request_line(&listener, request).await;
+        assert_eq!(wire, "GET /catalog HTTP/1.1\r\n");
+    }
+}
+
+#[tokio::test]
+async fn postman_keeps_the_port_spelling_after_hostname_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let item = |name: &str, raw: &str, protocol: &str, structured_port: Option<&str>| {
+        let mut url =
+            json!({"raw":raw,"protocol":protocol,"host":"local{{suffix}}","path":["catalog"]});
+        if let Some(port) = structured_port {
+            url["port"] = json!(port);
+        }
+        json!({"name":name,"request":{"method":"GET","url":url}})
+    };
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"suffix","value":"host"},{"key":"scheme","value":"http"},{"key":"port","value":"80"}],
+        "item":[
+            item("Explicit HTTP port in raw", "HTTP://LOCAL{{suffix}}:80/catalog", "http", None),
+            item("Explicit HTTPS port in raw", "https://LOCAL{{suffix}}:443/catalog", "https", None),
+            item("Explicit default in structured", "http://LOCAL{{suffix}}/catalog", "http", Some("080")),
+            item("Explicit same port under variable scheme", "{{scheme}}://local{{suffix}}:80/catalog", "{{scheme}}", Some("80")),
+            item("Different port", "https://LOCAL{{suffix}}:444/catalog", "https", None),
+            item("Port variable", "http://LOCAL{{suffix}}:{{port}}/catalog", "http", None),
+            item("Scheme variable", "{{scheme}}://LOCAL{{suffix}}:80/catalog", "{{scheme}}", None),
+            item("Malformed raw port", "http://LOCAL{{suffix}}:+80/catalog", "http", None),
+            item("Explicit same port under literal scheme", "HTTP://LOCAL{{suffix}}:80/catalog", "http", Some("80"))
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let ids = [3, 8];
+    assert_eq!(compatible(&review), ids);
+    for id in [0, 1, 2, 4, 5, 6, 7] {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("destinations disagree")
+        );
+    }
+    let root = plan
+        .publish(
+            dir.path(),
+            "defaults",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    for id in ids {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        prepare(&loaded, &Default::default()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn postman_matches_only_unchanged_paths_after_a_templated_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let item = |name, raw, path| {
+        json!({"name":name,"request":{"method":"GET","url":{
+            "raw":raw,"protocol":"http","host":"local{{suffix}}","port":"{{port}}","path":path
+        }}})
+    };
+    let source = json!({
+        "info":{"name":"Root","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"suffix","value":"host"},{"key":"port","value":port},{"key":"route","value":"one/two"}],
+        "item":[
+            item("Implicit raw root", "http://LOCAL{{suffix}}:{{port}}", json!("/")),
+            item("Implicit structured root", "http://LOCAL{{suffix}}:{{port}}/", Value::Null),
+            item("Different path", "http://LOCAL{{suffix}}:{{port}}/catalog", json!("/")),
+            item("Two slashes", "http://LOCAL{{suffix}}:{{port}}//", json!("/")),
+            item("Dot in raw", "http://LOCAL{{suffix}}:{{port}}/./catalog", json!(["catalog"])),
+            item("Encoded dot segments in structured", "http://LOCAL{{suffix}}:{{port}}/catalog", json!(["obsolete","%2e%2e","catalog"])),
+            item("Do not normalize through a variable", "http://LOCAL{{suffix}}:{{port}}/{{route}}/../catalog", json!(["catalog"])),
+            item("Identical root", "HTTP://LOCAL{{suffix}}:{{port}}/", json!("/")),
+            item("Identical dot segment", "HTTP://LOCAL{{suffix}}:{{port}}/./catalog", json!([".","catalog"]))
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let ids = [7, 8];
+    assert_eq!(compatible(&review), ids);
+    for id in [0, 1, 2, 3, 4, 5, 6] {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("destinations disagree")
+        );
+    }
+    let root = plan
+        .publish(
+            dir.path(),
+            "root",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    for (id, target) in ids.into_iter().zip(["/", "/catalog"]) {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        let request = prepare(&loaded, &Default::default()).unwrap();
+        assert_eq!(
+            support::received_request_line(&listener, request).await,
+            format!("GET {target} HTTP/1.1\r\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn postman_rejects_paths_that_can_differ_after_a_templated_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let item = |name, url| json!({"name":name,"request":{"method":"GET","url":url}});
+    let source = json!({
+        "info":{"name":"Path prefixes","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"host","value":format!("{address}/v1")},{"key":"base","value":format!("http://{address}/v1")},
+            {"key":"queryHost","value":format!("{address}/v1?next=")},{"key":"plainHost","value":address.to_string()}],
+        "item":[
+            item("Different parent path", json!({"raw":"http://{{host}}/../catalog","protocol":"http","host":"{{host}}","path":["catalog"]})),
+            item("Different encoded parent path", json!({"raw":"http://{{host}}/%2e%2E/catalog","protocol":"http","host":"{{host}}","path":["catalog"]})),
+            item("Raw parent control", json!("http://{{host}}/../catalog")),
+            item("Structured path control", json!({"protocol":"http","host":"{{host}}","path":["catalog"]})),
+            item("Dot under a base URL", json!({"raw":"{{base}}/./catalog","host":"{{base}}","path":["catalog"]})),
+            item("Balanced parent under a base URL", json!({"raw":"{{base}}/other/../catalog","host":"{{base}}","path":["catalog"]})),
+            item("Different parent under a base URL", json!({"raw":"{{base}}/../catalog","host":"{{base}}","path":["catalog"]})),
+            item("Different path with marker segment", json!({"raw":"{{base}}/../postman-path-a/catalog","host":"{{base}}","path":["catalog"]})),
+            item("Slash changes the injected path", json!({"raw":"http://{{host}}","protocol":"http","host":"{{host}}","path":"/"})),
+            item("Bare raw control", json!("http://{{host}}")),
+            item("Explicit structured slash control", json!({"protocol":"http","host":"{{host}}","path":"/"})),
+            item("Dot segment is inside the injected query", json!({"raw":"http://{{queryHost}}/./catalog","protocol":"http","host":"{{queryHost}}","path":["catalog"]})),
+            item("Raw query suffix control", json!("http://{{queryHost}}/./catalog")),
+            item("Structured query suffix control", json!({"protocol":"http","host":"{{queryHost}}","path":["catalog"]})),
+            item("A declared hostname can be overridden", json!({"raw":"http://{{plainHost}}","protocol":"http","host":"{{plainHost}}","path":"/"})),
+            item("Dot segment after an injected path", json!({"raw":"http://{{host}}/./catalog","protocol":"http","host":"{{host}}","path":["catalog"]})),
+            item("Unresolved variable does not guarantee a root", json!({"raw":"http://{{unbound}}","protocol":"http","host":"{{unbound}}","path":"/"})),
+            item("Literal origin normalizes dot segments", json!({"raw":format!("HTTP://{address}/other/../catalog"),"protocol":"http","host":address.ip().to_string(),"port":address.port().to_string(),"path":["catalog"]})),
+            item("Identical suffix under a base URL", json!({"raw":"{{base}}/./catalog","host":"{{base}}","path":[".","catalog"]})),
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let ids = [2, 3, 9, 10, 12, 13, 17, 18];
+    assert_eq!(compatible(&review), ids);
+    for id in [0, 1, 4, 5, 6, 7, 8, 11, 14, 15, 16] {
+        assert!(
+            review["items"][id]["blocked"]
+                .as_str()
+                .unwrap()
+                .contains("destinations disagree")
+        );
+    }
+    let root = plan
+        .publish(
+            dir.path(),
+            "paths",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let targets = [
+        "/catalog",
+        "/v1/catalog",
+        "/v1",
+        "/v1/",
+        "/v1?next=/./catalog",
+        "/v1?next=/catalog",
+        "/catalog",
+        "/v1/catalog",
+    ];
+    for (id, path) in ids.into_iter().zip(targets) {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        let request = prepare(&loaded, &Default::default()).unwrap();
+        assert_eq!(
+            support::received_request_line(&listener, request).await,
+            format!("GET {path} HTTP/1.1\r\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn postman_normalizes_literal_hosts_with_variable_or_implicit_scheme_and_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let item = |name: &str, raw: &str, protocol: &str, port: &str| {
+        json!({"name":name,"request":{"method":"GET","url":{
+            "raw":raw,"protocol":protocol,"host":"localhost","port":port,"path":["{{part}}"]
+        }}})
+    };
+    let source = json!({
+        "info":{"name":"Review","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"protocol","value":"http"},{"key":"otherProtocol","value":"http"},
+            {"key":"port","value":port},{"key":"otherPort","value":port},
+            {"key":"part","value":"daily"},{"key":"otherPart","value":"daily"}],
+        "item":[
+            item("Variable port", "http://LOCALHOST:{{port}}/{{part}}", "http", "{{port}}"),
+            item("Variable scheme", &format!("{{{{protocol}}}}://localhost:{port}/{{{{part}}}}"), "{{protocol}}", &port),
+            item("Implicit HTTP", "LOCALHOST:{{port}}/{{part}}", "", "{{port}}"),
+            item("Different host", "http://other.invalid:{{port}}/{{part}}", "http", "{{port}}"),
+            item("Different port variable", "http://LOCALHOST:{{otherPort}}/{{part}}", "http", "{{port}}"),
+            item("Different scheme variable", "{{otherProtocol}}://LOCALHOST:{{port}}/{{part}}", "{{protocol}}", "{{port}}"),
+            item("Different path variable", "http://LOCALHOST:{{port}}/{{otherPart}}", "http", "{{port}}"),
+            item("Port for unknown scheme", "{{protocol}}://LOCALHOST:443/{{part}}", "{{protocol}}", "")
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let ids = [0, 1, 2];
+    assert_eq!(compatible(&review), ids);
+    let root = plan
+        .publish(
+            dir.path(),
+            "catalog",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let urls = [
+        "http://localhost:{{port}}/{{part}}".to_owned(),
+        format!("{{{{protocol}}}}://localhost:{port}/{{{{part}}}}"),
+        "http://localhost:{{port}}/{{part}}".to_owned(),
+    ];
+    for (id, url) in ids.into_iter().zip(urls) {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(loaded.request.value()["http"]["url"], url);
+        let wire = support::received_request_line(
+            &listener,
+            prepare(&loaded, &Default::default()).unwrap(),
+        )
+        .await;
+        assert_eq!(wire, "GET /daily HTTP/1.1\r\n");
+    }
+}
+
+#[tokio::test]
+async fn postman_query_matches_slot_spacing_without_reinterpreting_encoded_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let item = |name, raw, structured| {
+        json!({"name":name,"request":{"method":"GET","url":{
+            "raw":format!("http://{address}/catalog?filter={raw}"),
+            "query":[{"key":"filter","value":structured}]
+        }}})
+    };
+    let source = json!({
+        "info":{"name":"Catalog","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "variable":[{"key":"term","value":"red & blue"},{"key":"other","value":"red & blue"}],
+        "item":[
+            item("Spaces in raw", "{{ term }}", "{{term}}"),
+            item("Spaces in row", "{{term}}", "{{ term }}"),
+            item("SDK encoded prefix", "A%2BB-{{ term }}", "A%2BB-{{term}}"),
+            item("Different variable", "{{ term }}", "{{other}}"),
+            item("Changed literal", "new-{{ term }}", "old-{{term}}"),
+            item("Raw braces encoded", "%7B%7B%20term%20%7D%7D", "{{term}}"),
+            item("Structured braces encoded", "{{ term }}", "%7B%7Bterm%7D%7D")
+        ]
+    });
+    let plan = preview(&source.to_string(), None);
+    let review = report(&plan);
+    let ids = [0, 1, 2];
+    assert_eq!(compatible(&review), ids);
+    let root = plan
+        .publish(
+            dir.path(),
+            "catalog",
+            &ids,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    for (id, prefix) in ids.into_iter().zip(["", "", "A%2BB-"]) {
+        let loaded = load_request(&root, review["items"][id]["path"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+        let wire = support::received_request_line(
+            &listener,
+            prepare(&loaded, &Default::default()).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            wire,
+            format!("GET /catalog?filter={prefix}red+%26+blue HTTP/1.1\r\n")
+        );
+    }
+}

@@ -137,7 +137,8 @@ editor cannot edit.
 After 400 ms without changes, the app writes a synced temporary file and
 replaces `recovery.json` outside the collections. On Unix the file uses
 mode 0600. It captures request configuration, including bodies and literal
-values. Use placeholders for credentials. Responses, runtime secrets,
+values. Request sources are stored as JSON objects to preserve exact numbers
+without escaping the document twice. Use placeholders for credentials. Responses, runtime secrets,
 the base URL override, and environment drafts are excluded. The backup is
 limited to 128 tabs and 16 MiB. A corrupt, incompatible, symlinked, or
 externally changed backup is preserved and the app shows a warning. One
@@ -151,10 +152,11 @@ response body from the tab. A partial response stays available when another tab 
 the download or closing the tab releases its native body buffer.
 
 **Delete** in the request tree menu deletes a request file at the collection
-root or in a folder and closes its tab. The confirmation also identifies
-unsaved edits that would be lost. Cancelling or a failed delete keeps the
-request and its edits. Deletion respects read-only access and blocks files
-changed since the opened revision. It preserves folders and other requests.
+root or in a folder. The confirmation identifies any unsaved edits it will
+discard. If a restored draft's source changed, Delete keeps that draft in an
+unsaved copy. Preparing or cancelling Delete preserves the other editors'
+revisions. The confirmation checks the file's revision before deleting.
+Deletion respects read-only access and preserves folders and other requests.
 
 ## Editing and sending
 

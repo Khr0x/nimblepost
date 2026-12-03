@@ -9,7 +9,7 @@ use serde_json::Value;
 use yaml_edit::{AsYaml, path::YamlPath};
 
 use crate::{
-    CollectionIndex, Document, DocumentKind, Error, LoadedRequest, Result,
+    CollectionIndex, Document, DocumentKind, Error, FieldEdit, LoadedRequest, Result,
     storage::save_atomic,
     workspace::{is_yaml, skip_folder_entry},
 };
@@ -42,11 +42,28 @@ impl Target {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Backing {
     path: PathBuf,
     source: Arc<str>,
     target: Target,
+    edits: Vec<FieldEdit>,
+}
+
+impl Backing {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.path == other.path && self.target == other.target && self.source == other.source
+    }
+
+    pub(crate) fn with_edits(&self, edits: &[FieldEdit]) -> Self {
+        let mut backing = self.clone();
+        backing.edits.extend_from_slice(edits);
+        backing
+    }
 }
 
 pub(crate) async fn reject_mixed(root: &Path, collection: &Document) -> Result<()> {
@@ -236,11 +253,12 @@ fn projection(
     source: Arc<str>,
 ) -> Result<Document> {
     let path = collection.path().parent().unwrap().join(relative);
-    let mut document = Document::from_yaml(path, value.to_string())?;
+    let mut document = Document::from_generated_value(path, value)?;
     document.backing = Some(Backing {
         path: collection.path().into(),
         source,
         target,
+        edits: Vec::new(),
     });
     Ok(document)
 }
@@ -298,6 +316,44 @@ pub(crate) fn save(original: Document, mut edited: Document) -> Result<Document>
         return Ok(original);
     }
     let (yaml_path, pointer) = backing.target.paths();
+    let mut expected = collection.value().clone();
+    let target = expected
+        .pointer_mut(&pointer)
+        .ok_or_else(|| collection.error("items", "Bundled item position is missing"))?;
+    let source = if let Some(pending) = edited
+        .backing
+        .as_ref()
+        .filter(|pending| pending.same_revision(backing) && !pending.edits.is_empty())
+    {
+        let kind = match backing.target {
+            Target::Item(_) => DocumentKind::HttpRequest,
+            Target::Environment(_) => DocumentKind::Environment,
+        };
+        let source = collection.edit_yaml(target, kind, &yaml_path, &pending.edits)?;
+        if target != edited.value() {
+            return Err(collection.error("yaml", "The edit differs from the bundled request"));
+        }
+        source
+    } else {
+        *target = edited.value().clone();
+        replace_item(&collection, &yaml_path, edited.value())?
+    };
+    let updated = Document::from_yaml(collection.path(), source)?;
+    if updated.value() != &expected {
+        return Err(collection.error("yaml", "The change would modify another bundled item"));
+    }
+    updated.validate(DocumentKind::Collection)?;
+    let saved = save_atomic(collection, updated)?;
+    edited.backing = Some(Backing {
+        path: backing.path.clone(),
+        source: Arc::from(saved.original()),
+        target: backing.target.clone(),
+        edits: Vec::new(),
+    });
+    Ok(edited)
+}
+
+fn replace_item(collection: &Document, yaml_path: &str, value: &Value) -> Result<String> {
     let syntax = yaml_edit::YamlFile::from_str(collection.original())
         .map_err(|_| collection.error("yaml", "Cannot preserve the bundled document"))?;
     if syntax.to_string() != collection.original() {
@@ -307,7 +363,7 @@ pub(crate) fn save(original: Document, mut edited: Document) -> Result<Document>
         .document()
         .ok_or_else(|| collection.error("yaml", "Document is missing"))?;
     let node = document
-        .try_get_path(&yaml_path)
+        .try_get_path(yaml_path)
         .map_err(|_| collection.error("items", "Bundled item position is missing"))?;
     let span = node
         .as_node()
@@ -318,22 +374,7 @@ pub(crate) fn save(original: Document, mut edited: Document) -> Result<Document>
     let old = source
         .get(start..end)
         .ok_or_else(|| collection.error("items", "Bundled item position is invalid"))?;
-    let replacement = format!("{}{}", edited.value(), &old[old.trim_end().len()..]);
+    let replacement = format!("{}{}", value, &old[old.trim_end().len()..]);
     source.replace_range(start..end, &replacement);
-    let updated = Document::from_yaml(collection.path(), source)?;
-    let mut expected = collection.value().clone();
-    *expected
-        .pointer_mut(&pointer)
-        .ok_or_else(|| collection.error("items", "Bundled item position is missing"))? =
-        edited.value().clone();
-    if updated.value() != &expected {
-        return Err(collection.error("yaml", "The change would modify another bundled item"));
-    }
-    updated.validate(DocumentKind::Collection)?;
-    let saved = save_atomic(collection, updated)?;
-    edited.backing = Some(Backing {
-        source: Arc::from(saved.original()),
-        ..backing.clone()
-    });
-    Ok(edited)
+    Ok(source)
 }

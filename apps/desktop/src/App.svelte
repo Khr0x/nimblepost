@@ -10,18 +10,19 @@
   import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
   import { fileTree, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
   import { environmentSecrets } from '$lib/features/environments/secrets';
-  import { refreshDefaultsTabs } from '$lib/features/collections/defaults';
+  import { defaultsFilePath, refreshDefaultsTabs, refreshDescendantDefaults } from '$lib/features/collections/defaults';
   import CollectionImport from '$lib/features/collections/CollectionImport.svelte';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
   import { recordStage } from '$lib/desktop/native-profile';
   import { draftFrom, editDraft, type Draft, type Config } from '$lib/features/requests/draft';
-  import { untitledDraft, refreshTabDraft, refreshExternalTab, type RequestTab } from '$lib/features/requests/request-tabs';
+  import { invalidateGitIndex } from '$lib/features/collections/git-index';
+  import { gitDraftMatcher, gitFilePath, isGitPathWithin } from '$lib/features/collections/git-drafts';
+  import { comparableRequestDocument, untitledDraft, discardUntitledTab, refreshTabDraft, refreshExternalTab, type RequestTab } from '$lib/features/requests/request-tabs';
   import { captureRecovery, restoreRecovery, recoverAsUntitled, type RecoverySnapshot } from '$lib/features/requests/recovery';
   import UrlInput from '$lib/features/requests/UrlInput.svelte';
   import { editRequestUrl, requestUrlWithParams } from '$lib/features/requests/request-url';
   import RequestEditor from '$lib/features/requests/RequestEditor.svelte';
   import RequestTabs from '$lib/features/requests/RequestTabs.svelte';
-  import CurlImportForm from '$lib/features/requests/CurlImportForm.svelte';
   let validationHideResponseView = $state(false);
   import ResponseText from '$lib/features/responses/ResponseText.svelte';
   import brandLight from './assets/nimblepost-glyph-light.svg';
@@ -236,7 +237,9 @@
   const methodOptions = $derived(Array.from(new Set([method, 'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])).map(value => ({ value, label: value })));
   let url = $state('');
   let urlTyping = $state<string | null>(null);
-  $effect(() => { activeRequestTab; urlTyping = null; });
+  let urlEditIssue = $state('');
+  function restoreUrlInput() { urlTyping = null; urlEditIssue = ''; }
+  $effect(() => { activeRequestTab; restoreUrlInput(); });
   let environment = $state('');
   const environmentOptions = $derived([{ value: '0', label: 'No environment' }, ...(collection?.environments ?? []).map((name, index) => ({ value: String(index + 1), label: name }))]);
   let baseUrl = $state('');
@@ -293,13 +296,13 @@
   let environmentError = $state('');
   let variableContextVersion = $state(0);
   let DefaultsEditor = $state<typeof import('$lib/features/collections/DefaultsEditor.svelte').default | null>(null);
-  type DefaultsTab = { id: string; folder: string; pending: boolean; dirty: boolean; editor?: { save: () => Promise<boolean>; refreshFromDisk: () => Promise<void> } };
+  type DefaultsTab = { id: string; folder: string; pending: boolean; dirty: boolean; editor?: { save: () => Promise<boolean>; refreshFromDisk: () => Promise<void>; refreshSources: () => Promise<void> } };
   let defaultsTabs = $state<DefaultsTab[]>([]);
   let nextDefaultsTab = 0;
   let closingTool = $state<{ id: string; title: string } | null>(null);
   const collectionEditorsDirty = $derived(!!envDraft?.edits.length || defaultsTabs.some(tab => tab.dirty));
   let GitChanges = $state<typeof import('$lib/features/collections/GitChanges.svelte').default | null>(null);
-  type GitTab = { id: string; collection: Collection; filesVersion: number; operating: boolean; panel?: { cancel: () => Promise<void> } };
+  type GitTab = { id: string; collection: Collection; repoRoot: string | null; filesVersion: number; operating: boolean; panel?: { cancel: () => Promise<void> } };
   let gitTabs = $state<GitTab[]>([]);
   const gitOperating = $derived(gitTabs.some(tab => tab.operating));
   const workspaceBusy = $derived(busy || loading || gitOperating || defaultsTabs.some(tab => tab.pending));
@@ -395,6 +398,7 @@
   const titles = { 'rename-workspace': 'Rename workspace', 'rename-folder': 'Rename folder', workspace: 'New workspace', collection: 'New collection', folder: 'New folder', request: 'New request', 'untitled-request': 'New request', rename: 'Rename request', duplicate: 'Duplicate request', 'save-request': 'Save request' };
   let saveRoot = $state('');
   let creatingSaveCollection = false;
+  let savingExternalCopy = false;
   let pendingSaveName = '';
   const saveCollections = $derived((workspace?.collections ?? []).filter(item => !item.readOnly && !item.bundled && !item.warning));
   const saveCollection = $derived(saveCollections.find(item => item.root === saveRoot));
@@ -472,7 +476,6 @@
     clearTimeout(externalTimer);
     externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 300);
   }
-  const gitCheckoutRoots = new Set<string>();
   async function refreshExternalCollections() {
     if (externalDisposed || closingWindow) return;
     if (workspaceBusy || chunkLoading || creation || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
@@ -508,46 +511,47 @@
         } else if (owner.warning) {
           item.externalChange = 'The collection is unavailable. Your request is preserved; Save copy to choose another location.';
         } else {
-          try { updated = refreshExternalTab(item, await api.inspectRequest(item.root, item.path, item.draft.revision)); }
+          try { updated = refreshExternalTab(item, await api.inspectRequest(item.root, item.path, item.draft.revision), { bundled: owner.bundled }); }
           catch { item.externalChange = 'The original file could not be read. Your request is preserved. Reload from disk after fixing it, or Save copy.'; }
         }
         if (externalDisposed) return;
         if (item.id === activeRequestTab && updated) {
           selected = item.path; draft = item.draft;
           requestName = draft.value.info?.name ?? 'Untitled'; method = draft.value.http?.method ?? 'GET'; url = draft.value.http?.url ?? '';
-          response = null; body = ''; offset = 0;
+          response = item.path ? item.response : null; body = item.path ? item.body : '';
+          offset = item.path ? item.offset : 0; decoder = (item.path ? item.decoder : undefined) ?? new TextDecoder();
           if (item.path) {
             try { accept(await api.request(item.path)); notice = 'Reloaded from disk.'; }
             catch { item.externalChange = 'The file changed again before it could be reopened. Your request is preserved; Refresh collections to retry.'; }
           } else notice = item.recoveryNotice ?? '';
         }
       }
-      if (environment && collection && !collection.warning && !collection.environments.includes(environment)) {
-        applyRequestEnvironment('', null);
-      }
-      if (managedEnvironment && collection && !collection.warning && !collection.environments.includes(managedEnvironment) && !envDraft?.edits.length) {
-        managedEnvironment = ''; envDraft = null;
-      }
-      if (collection && roots.has(collection.root) && gitCheckoutRoots.has(collection.root)) {
+      if (collection && roots.has(collection.root) && !collection.warning) {
+        if (environment && !collection.environments.includes(environment)) applyRequestEnvironment('', null);
+        let activeEnvironment: RequestInfo | undefined;
+        if (managedEnvironment && !envDraft?.edits.length) {
+          if (!collection.environments.includes(managedEnvironment)) {
+            managedEnvironment = ''; envDraft = null; environmentError = '';
+          } else {
+            try {
+              const view = await api.environment(managedEnvironment);
+              envDraft = draftFrom(view); environmentError = '';
+              if (managedEnvironment === environment) activeEnvironment = view;
+            } catch {
+              envDraft = null;
+              environmentError = 'The environment could not be reloaded. Refresh collections to retry.';
+            }
+          }
+        }
+        const reloadError = 'The request environment could not be reloaded. Refresh collections to retry.';
+        if (error === reloadError) error = '';
         if (environment) {
-          try {
-            if (collection.warning) applyRequestEnvironment('', null);
-            else applyRequestEnvironment(environment, await api.inspectEnvironment(environment), secrets);
-          } catch {
-            applyRequestEnvironment('', null);
-            error = 'The request environment could not be reloaded. Select it again to retry.';
-          }
+          try { applyRequestEnvironment(environment, activeEnvironment ?? await api.inspectEnvironment(environment), secrets); }
+          catch { error = reloadError; }
         }
-        if (!collection.warning) {
-          if (managedEnvironment && !envDraft?.edits.length) {
-            try { envDraft = draftFrom(await api.environment(managedEnvironment)); environmentError = ''; }
-            catch { envDraft = null; environmentError = 'The environment could not be reloaded. Select it again to retry.'; }
-          }
-          await refreshDefaultsTabs(defaultsTabs);
-          variableContextVersion++;
-        }
+        await refreshDefaultsTabs(defaultsTabs);
+        variableContextVersion++;
       }
-      for (const root of roots) gitCheckoutRoots.delete(root);
     } catch (e) {
       watchWarning = `External changes could not be loaded: ${String(e)}. Use Refresh collections to retry.`;
     } finally {
@@ -555,14 +559,10 @@
       if (pendingExternalRoots.size && !externalDisposed) queueExternalRefresh([...pendingExternalRoots]);
     }
   }
-  async function saveExternalCopy() {
-    if (busy || loading) return;
-    stashRequestTab();
-    const item = requestTabs.find(item => item.id === activeRequestTab);
-    if (!item || !draft) return;
-    recoverAsUntitled(item, 'The original file remains unchanged.');
-    selected = ''; draft = item.draft; notice = item.recoveryNotice ?? ''; error = '';
-    await saveRequest();
+  function saveExternalCopy() {
+    if (workspaceBusy || !draft || !activeExternalChange || urlEditIssue) return;
+    finishRequestName();
+    beginSaveLocation(true);
   }
   async function persistRecovery(snapshot: RecoverySnapshot) {
     if (recoveryBlocked) return false;
@@ -631,11 +631,20 @@
       let environmentView: RequestInfo | null = null;
       try { environmentView = nextEnvironment ? await api.inspectEnvironment(nextEnvironment) : null; }
       catch (e) { error = String(e); }
-      if (item.path && !item.externalChange) {
+      if (item.root && item.path && (item.restored || !item.externalChange)) {
         try {
-          const fresh = await api.request(item.path);
-          try { item.draft = refreshTabDraft(item, fresh); item.source = fresh; item.restored = false; }
-          catch (e) { if (item.restored) recoverAsUntitled(item, 'The original file changed while NimblePost was closed.'); else error = String(e); }
+          const restoringDraft = item.restored && item.draft.edits.length > 0;
+          const snapshot = restoringDraft || !item.draft.edits.length;
+          const inspection = await api.inspectRequest(item.root, item.path, item.draft.revision, snapshot);
+          if (restoringDraft) {
+            try {
+              refreshTabDraft(item, inspection.request);
+            } catch {
+              recoverAsUntitled(item, 'The original file changed while NimblePost was closed.');
+            }
+          } else {
+            refreshExternalTab(item, inspection, { bundled: collection?.bundled, reopen: true });
+          }
         } catch (e) { if (item.restored) recoverAsUntitled(item, 'The original file could not be opened.'); else throw e; }
       }
       activeRequestTab = id; selected = item.path; draft = item.draft;
@@ -698,9 +707,10 @@
     if (id === null || busy || loading) return;
     closingRequestTab = null; await removeRequestTab(id);
   }
-  function cancelCreation() { curlImportOpen = false; creation = null; closeAfterSave = null; creatingSaveCollection = false; }
-  function accept(view: RequestInfo) {
-    draft = draftFrom(view); requestName = view.name; method = view.method; url = view.url;
+  function cancelCreation() { curlImportOpen = false; creation = null; closeAfterSave = null; creatingSaveCollection = false; savingExternalCopy = false; }
+  function accept(view: RequestInfo, nextDraft = draftFrom(view)) {
+    restoreUrlInput();
+    draft = nextDraft; requestName = view.name; method = view.method; url = view.url;
     const existing = requestTabs.find(item => item.id === activeRequestTab);
     if (existing) Object.assign(existing, { root: collection?.root ?? null, path: selected, source: view, draft, restored: false, recoveryNotice: '', externalChange: '' });
     else if (selected) {
@@ -728,12 +738,12 @@
   }
   function change(path: string[], value: unknown) {
     if (!draft || updatingWorkspace) return;
-    if (path[0] === 'http' && ['url', 'params'].includes(path[1])) urlTyping = null;
+    if (path[0] === 'http' && ['url', 'params'].includes(path[1])) restoreUrlInput();
     editDraft(draft, path, value); requestName = draft.value.info?.name ?? requestName; method = draft.value.http?.method ?? method; url = draft.value.http?.url ?? url; notice = '';
   }
   function changeRequestUrl(text: string) {
     if (!draft || busy || loading) return;
-    editRequestUrl(draft, text);
+    urlEditIssue = editRequestUrl(draft, text) ?? '';
     url = draft.value.http?.url ?? '';
     urlTyping = text;
     notice = '';
@@ -756,15 +766,20 @@
     if (event.key === 'Enter') finishRequestName(); else requestNameEdit = null;
     void tick().then(() => document.querySelector<HTMLButtonElement>('.request-name-trigger')?.focus());
   }
+  function beginSaveLocation(copy: boolean) {
+    creatingSaveCollection = false; savingExternalCopy = copy;
+    stashRequestTab(); creationReturnFocus = rememberTreeFocus(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    creationName = requestName === 'Untitled' ? '' : requestName; creationError = '';
+    saveRoot = saveCollections.find(item => item.root === collection?.root)?.root ?? saveCollections[0]?.root ?? '';
+    creationFolder = ''; creation = 'save-request';
+  }
   async function saveRequest() {
-    if (!draft || busy || loading) return false;
+    if (!draft || busy || loading || urlEditIssue) return false;
     if (activeExternalChange) { error = activeExternalChange; return false; }
     finishRequestName();
     if (untitled) {
-      creatingSaveCollection = false;
-      stashRequestTab(); creationReturnFocus = rememberTreeFocus(document.activeElement instanceof HTMLElement ? document.activeElement : null);
-      creationName = requestName === 'Untitled' ? '' : requestName; creationError = ''; saveRoot = saveCollections.find(item => item.root === collection?.root)?.root ?? saveCollections[0]?.root ?? '';
-      creationFolder = ''; creation = 'save-request'; return false;
+      beginSaveLocation(false);
+      return false;
     }
     const root = collection?.root;
     loading = true; updatingWorkspace = true; error = ''; notice = '';
@@ -779,8 +794,24 @@
   }
   async function discard() {
     if (busy || loading) return;
-    if (untitled) { draft = untitledDraft(); requestName = 'Untitled'; method = 'GET'; url = ''; error = ''; notice = ''; stashRequestTab(); return; }
-    if (selected) { loading = true; try { accept(await api.request(selected)); bodyEditorReset++; error = ''; notice = 'Reloaded from disk.'; } catch (e) { error = String(e); } finally { loading = false; } }
+    const item = requestTabs.find(tab => tab.id === activeRequestTab);
+    if (untitled && item) {
+      discardUntitledTab(item);
+      draft = item.draft; requestName = 'Untitled'; method = 'GET'; url = '';
+      response = item.response; body = item.body; offset = item.offset; decoder = new TextDecoder();
+      restoreUrlInput(); bodyEditorReset++; error = ''; notice = ''; stashRequestTab(); return;
+    }
+    if (!item?.root || !selected || !draft) return;
+    stashRequestTab();
+    loading = true;
+    try {
+      const inspection = await api.inspectRequest(item.root, selected, draft.revision, true);
+      refreshExternalTab(item, inspection, { bundled: collection?.bundled, discardEdits: true });
+      accept(inspection.request, item.draft);
+      response = item.response; body = item.body; offset = item.offset; decoder = item.decoder ?? new TextDecoder();
+      urlTyping = null; bodyEditorReset++; error = ''; notice = 'Reloaded from disk.';
+    } catch (e) { error = String(e); }
+    finally { loading = false; }
   }
   function applyRequestEnvironment(name: string, view: RequestInfo | null, supplied?: Record<string, string>) {
     const { names, values } = environmentSecrets(view?.document.variables ?? [], supplied);
@@ -923,7 +954,7 @@
         loading = true;
         try {
           GitChanges ??= (await import('$lib/features/collections/GitChanges.svelte')).default;
-          gitTabs.push({ id: 'git-changes-' + ++nextGitTab, collection: owner, filesVersion: 0, operating: false });
+          gitTabs.push({ id: 'git-changes-' + ++nextGitTab, collection: owner, repoRoot: null, filesVersion: 0, operating: false });
         } finally { loading = false; }
       }
       const tab = gitTabs.find(item => item.collection.root === root);
@@ -951,37 +982,34 @@
     (trigger && !trigger.matches(':disabled') ? trigger : fallback)?.focus();
   }
 
-  function gitHasDraft(owner: Collection, paths: string[]) {
-    const bundleSelected = paths.includes('opencollection.yml');
-    return requestTabs.some(item => item.root === owner.root && item.path && (owner.bundled ? bundleSelected : paths.includes(item.path))
-      && (item.id === activeRequestTab ? !!draft?.edits.length : !!item.draft.edits.length))
-      || (collection?.root === owner.root && (
-        (!!envDraft?.edits.length && (owner.bundled ? bundleSelected : paths.some(path => path.startsWith('environments/'))))
-        || defaultsTabs.some(tab => tab.dirty && paths.includes(tab.folder ? tab.folder + '/folder.yml' : 'opencollection.yml'))
-      ));
-  }
-
-  function inGitRepository(repo: string, root: string) {
-    const separator = repo.startsWith('/') ? '/' : '\\';
-    return root === repo || root.startsWith(repo.endsWith(separator) ? repo : repo + separator);
-  }
-
-  function gitHasCheckoutDraft(repo: string) {
-    return requestTabs.some(item => item.root && inGitRepository(repo, item.root)
-      && (item.id === activeRequestTab ? isEdited || requestNameChanged : !!item.draft.edits.length))
-      || (!!collection && inGitRepository(repo, collection.root) && collectionEditorsDirty);
-  }
+  const gitDraftFiles = $derived.by(() => {
+    const files = new Set<string>();
+    for (const item of requestTabs) {
+      if (!item.root || !item.path) continue;
+      const current = item.id === activeRequestTab;
+      const editor = current ? draft : item.draft;
+      if (!editor?.edits.length && !(current && requestNameChanged)) continue;
+      if (editor?.filePath) { files.add(editor.filePath); continue; }
+      // Restored tabs acquire a physical path when first opened.
+      const bundled = workspace?.collections.find(collection => collection.root === item.root)?.bundled;
+      files.add(gitFilePath(item.root, bundled ? 'opencollection.yml' : item.path));
+    }
+    if (envDraft?.edits.length && envDraft.filePath) files.add(envDraft.filePath);
+    if (collection) for (const tab of defaultsTabs) {
+      if (tab.dirty) files.add(defaultsFilePath(collection.root, tab.folder));
+    }
+    return [...files];
+  });
 
   function invalidateGitTabs(roots: string[], source?: GitTab) {
     for (const tab of gitTabs) if (tab !== source && roots.includes(tab.collection.root)) tab.filesVersion++;
   }
 
   function gitCheckoutChanged(repo: string, source: GitTab, reloadCollections: boolean) {
-    const roots = (workspace?.collections ?? []).filter(owner => inGitRepository(repo, owner.root)).map(owner => owner.root);
+    const roots = (workspace?.collections ?? []).filter(owner =>
+      isGitPathWithin(repo, owner.root) || isGitPathWithin(owner.root, repo)).map(owner => owner.root);
     invalidateGitTabs(roots, source);
-    if (!reloadCollections) return;
-    for (const root of roots) gitCheckoutRoots.add(root);
-    queueExternalRefresh(roots);
+    if (reloadCollections) queueExternalRefresh(roots);
   }
 
   async function requestCloseTool(id: string) {
@@ -1021,7 +1049,6 @@
     creationName = ''; creationFile = ''; creationMethod = 'GET'; creationUrl = ''; creationError = ''; creationFolder = folder; creationSource = ''; creation = kind;
   }
   async function createSaveCollection() {
-    if (collectionEditorsDirty || requestTabs.some(item => item.path && item.draft.edits.length)) { creationError = 'Save or discard collection edits before creating another collection.'; return; }
     pendingSaveName = creationName; creatingSaveCollection = true;
     creationName = ''; creationFile = ''; creationError = ''; creation = 'collection';
     await tick(); document.querySelector<HTMLInputElement>('dialog input[aria-label="Collection name"]')?.focus();
@@ -1055,10 +1082,27 @@
     creationReturnFocus = menuInvoker;
     loading = true; error = ''; deletionError = '';
     try {
-      const view = path === selected && draft ? { revision: draft.revision, name: requestName } : await api.request(path);
-      deletingRequest = { root, path, name: view.name, revision: view.revision };
+      stashRequestTab();
+      const tab = requestTabs.find(item => item.root === root && item.path === path);
+      const edited = !!tab?.draft.edits.length;
+      const restoringDraft = !!tab?.restored && edited;
+      const view = await api.prepareRequestDelete(path, tab?.draft.revision ?? 0, restoringDraft, !edited);
+      if (tab && restoringDraft && tab.draft.sourceDocument !== view.sourceDocument) {
+        recoverAsUntitled(tab, 'The original file changed since the draft was backed up.');
+        if (tab.id === activeRequestTab) {
+          selected = tab.path; draft = tab.draft; notice = tab.recoveryNotice ?? '';
+        }
+      }
+      const name = tab?.path && edited ? (tab.draft.value.info?.name ?? view.name) : view.name;
+      deletingRequest = { root, path, name, revision: view.revision };
     } catch (e) { error = String(e); }
     finally { loading = false; }
+  }
+  function cancelRequestDelete() {
+    const target = deletingRequest;
+    if (!target || loading) return;
+    deletingRequest = null;
+    void api.cancelRequestDelete(target.revision).catch(() => {});
   }
   async function deleteRequest() {
     const target = deletingRequest;
@@ -1103,18 +1147,18 @@
     creationName = name;
     if (creation === 'collection' || creation === 'folder') creationFile = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
   }
-  function updateCollection(result: Collection) {
-    if (collection && collection.root !== result.root) resetCollectionEditors();
+  function updateCollection(result: Collection, activate = true) {
+    if (activate && collection && collection.root !== result.root) resetCollectionEditors();
     const previous = workspace?.collections.find(owner => owner.root === result.root);
     if (previous && !samePaths(result.requests, previous.requests)) {
       summaryAttempts.delete(result.root);
       const retained = new Set(result.requests);
       for (const path of Object.keys(requestSummaries[result.root] ?? {})) if (!retained.has(path)) delete requestSummaries[result.root][path];
     }
-    collection = result;
+    if (activate) collection = result;
     if (workspace) {
       workspace.collections = workspace.collections.some(item => item.root === result.root) ? workspace.collections.map(item => item.root === result.root ? result : item) : [...workspace.collections, result];
-      workspace.activeCollection = result.root;
+      if (activate) workspace.activeCollection = result.root;
     }
   }
   function goHome() {
@@ -1317,23 +1361,36 @@
     try {
       if (creation === 'save-request') {
         if (!draft || !saveCollection) throw new Error('Choose a writable collection to save this request.');
-        if (saveRoot !== collection?.root) {
-          if (collectionEditorsDirty || requestTabs.some(item => item.path && item.draft.edits.length)) throw new Error('Save or discard collection edits before choosing another collection.');
-          updateCollection(await api.selectCollection(saveRoot));
-          environment = ''; secrets = {}; secretNames = [];
+        const switching = saveRoot !== collection?.root;
+        if (switching && (collectionEditorsDirty || requestTabs.some(item => item.path && item.draft.edits.length
+          && !(savingExternalCopy && item.id === activeRequestTab)))) {
+          throw new Error('Save or discard collection edits before choosing another collection.');
         }
-        const result = await api.createRequest({ name: creationName.trim(), folder: creationFolder, document: draft.value });
-        updateCollection(result.collection); selected = result.path; accept(result.request); notice = 'Request saved.';
+        const result = await api.createRequest({ name: creationName.trim(), folder: creationFolder,
+          document: draft.sourceDocument ?? draft.value, edits: draft.sourceDocument ? draft.edits : undefined, collectionRoot: saveRoot });
+        updateCollection(result.collection, !result.activationWarning);
+        if (result.activationWarning) {
+          closeAfterSave = null;
+          error = `Request saved as ${result.path} in ${result.collection.name}, but the collection could not be opened. ${result.activationWarning}`;
+        } else {
+          if (switching) applyRequestEnvironment('', null);
+          if (switching || savingExternalCopy) {
+            response = null; body = ''; offset = 0; decoder = new TextDecoder();
+            const item = requestTabs.find(tab => tab.id === activeRequestTab);
+            if (item) item.responseDraft = undefined;
+          }
+          selected = result.path; accept(result.request); stashRequestTab(); notice = 'Request saved.';
+        }
       } else if (creation === 'rename-workspace') {
         workspace = await api.renameWorkspace(workspaceActionId, creationName.trim());
         notice = 'Workspace renamed.';
       } else if (creation === 'workspace') {
         await applyWorkspace(await api.createWorkspace(creationName.trim()));
       } else if (creation === 'collection') {
-        const result = await api.createCollection(creationName.trim(), creationFile);
+        const result = await api.createCollection(creationName.trim(), creationFile, !creatingSaveCollection);
         if (!result) return;
         if (creatingSaveCollection) {
-          updateCollection(result); saveRoot = result.root; creationFolder = ''; creationName = pendingSaveName;
+          updateCollection(result, false); saveRoot = result.root; creationFolder = ''; creationName = pendingSaveName;
           creatingSaveCollection = false; creation = 'save-request'; return;
         }
         await useCollection(result); manageWorkspacesOpen = false;
@@ -1364,7 +1421,7 @@
         home = false; manageWorkspacesOpen = false; updateCollection(result.collection); selected = result.path; response = null; body = ''; offset = 0;
         accept(result.request); notice = creation === 'rename' ? 'Request renamed.' : creation === 'duplicate' ? 'Request duplicated.' : 'Request created and saved.';
       }
-      creation = null;
+      creation = null; savingExternalCopy = false;
     } catch (e) { creationError = String(e); }
     finally { loading = false; }
     if (!creation && closeAfterSave !== null) {
@@ -1417,14 +1474,18 @@
   }
 
   async function send() {
-    if (!draft || activeToolId || workspaceBusy || chunkLoading || addingEnvironment || creation || deletingWorkspace || deletingRequest) return;
+    if (!draft || urlEditIssue || activeToolId || workspaceBusy || chunkLoading || addingEnvironment || creation || deletingWorkspace || deletingRequest) return;
     if (activeExternalChange) { error = activeExternalChange; return; }
     const allowScripts = hasRequestScripts && scriptsForTab === activeRequestTab;
     scriptsForTab = null;
     busy = true; error = ''; response = null; body = ''; offset = 0; decoder = new TextDecoder();
     stashRequestTab();
+    const tab = requestTabs.find(item => item.id === activeRequestTab);
+    if (tab) tab.responseDraft = draft.edits.length ? comparableRequestDocument(draft.value) : undefined;
     try {
-      response = await api.send({ tabId: activeRequestTab, path: selected || 'Untitled', environment: environment || null, method, url, baseUrl, revision: untitled ? undefined : draft.revision, edits: untitled ? [] : draft.edits, secrets, allowScripts, ...(untitled ? {document:draft.value} : {}) });
+      response = await api.send({ tabId: activeRequestTab, path: selected || 'Untitled', environment: environment || null, method, url, baseUrl,
+        revision: untitled ? undefined : draft.revision, edits: untitled && !draft.sourceDocument ? [] : draft.edits,
+        secrets, allowScripts, ...(untitled ? { document: draft.sourceDocument ?? draft.value } : {}) });
       pendingResponseBodies.add(response.id);
       await loadMore();
     } catch (e) { error = String(e); }
@@ -1573,17 +1634,18 @@
         <div class="request-inputs">
         <div class="request-heading">
           <Breadcrumb.Root class="request-breadcrumb" aria-label="Request path"><Breadcrumb.List class="flex-nowrap">{#if !untitled && collection}<Breadcrumb.Item><span title={collection.name}>{collection.name}</span></Breadcrumb.Item>{#each requestFolderLabels(selected, collection.folderNames) as folder}<Breadcrumb.Separator /><Breadcrumb.Item><span title={folder}>{folder}</span></Breadcrumb.Item>{/each}{:else}<Breadcrumb.Item><span>Draft</span></Breadcrumb.Item>{/if}<Breadcrumb.Separator /><Breadcrumb.Item aria-current="page">{#if requestNameEdit !== null}<Input class="request-name-input" aria-label="Edit request name" value={requestNameEdit} maxlength={128} oninput={(event) => requestNameEdit = event.currentTarget.value} onblur={finishRequestName} onkeydown={requestNameKey} />{:else}<h1 aria-label={requestName || 'Untitled'}><Button variant="ghost" class="request-name-trigger" title={`${requestName || 'Untitled'} · Double-click to rename`} aria-label="Edit request name" disabled={busy || loading || (!untitled && collection?.readOnly)} ondblclick={editRequestName} onkeydown={(event) => { if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); void editRequestName(); } }}>{requestName || 'Untitled'}</Button></h1>{/if}</Breadcrumb.Item></Breadcrumb.List></Breadcrumb.Root>
-          <div class="save-actions">{#if notice && !environmentSaved}<span class="request-save-notice" class:sr-only={iconNotice} role="status" title={notice}>{notice}</span>{/if}{#if !untitled && collection?.readOnly}<span class="request-readonly">Read-only</span>{/if}<Button variant="ghost" size="sm" class="text-[12px] font-normal" title="Save request (⌘ / Ctrl + S)" disabled={busy || loading || !!activeExternalChange || !draft || (!untitled && ((!isEdited && !requestNameChanged) || collection?.readOnly))} onclick={saveRequest}>{#if requestSaved}<Check class="action-confirmation" aria-hidden="true" />{:else}<Save aria-hidden="true" />{/if}Save</Button>{#if isEdited || requestNameChanged || requestReloaded}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label="Discard changes" title="Discard changes" disabled={busy || loading || requestReloaded} onclick={discard}>{#if requestReloaded}<Check class="action-confirmation" aria-hidden="true" />{:else}<RotateCcw aria-hidden="true" />{/if}</Button>{/if}</div>
+          <div class="save-actions">{#if notice && !environmentSaved}<span class="request-save-notice" class:sr-only={iconNotice} role="status" title={notice}>{notice}</span>{/if}{#if !untitled && collection?.readOnly}<span class="request-readonly">Read-only</span>{/if}<Button variant="ghost" size="sm" class="text-[12px] font-normal" title="Save request (⌘ / Ctrl + S)" disabled={busy || loading || !!urlEditIssue || !!activeExternalChange || !draft || (!untitled && ((!isEdited && !requestNameChanged) || collection?.readOnly))} onclick={saveRequest}>{#if requestSaved}<Check class="action-confirmation" aria-hidden="true" />{:else}<Save aria-hidden="true" />{/if}Save</Button>{#if isEdited || requestNameChanged || requestReloaded}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label="Discard changes" title="Discard changes" disabled={busy || loading || requestReloaded} onclick={discard}>{#if requestReloaded}<Check class="action-confirmation" aria-hidden="true" />{:else}<RotateCcw aria-hidden="true" />{/if}</Button>{/if}</div>
         </div>
-        {#if activeExternalChange}<div class="error external-change" role="alert"><span>{activeExternalChange}</span><div class="save-actions"><Button variant="outline" size="sm" onclick={discard} disabled={busy || loading}>Reload from disk</Button><Button variant="outline" size="sm" onclick={saveExternalCopy} disabled={busy || loading}>Save copy</Button></div></div>{/if}
+        {#if activeExternalChange}<div class="error external-change" role="alert"><span>{activeExternalChange}</span><div class="save-actions"><Button variant="outline" size="sm" onclick={discard} disabled={busy || loading}>Reload from disk</Button><Button variant="outline" size="sm" onclick={saveExternalCopy} disabled={busy || loading || !!urlEditIssue}>Save copy</Button></div></div>{/if}
         <form class="request-bar" oninvalidcapture={(event) => reportInvalidField(event, (message) => error = message)} onsubmit={(e) => { e.preventDefault(); void send(); }}>
           <div class="request-target">
           <Select.Root type="single" value={method} items={methodOptions} allowDeselect={false} disabled={busy || loading} onValueChange={(value) => change(['http', 'method'], value)}><Select.Trigger class="request-method-select" aria-label="HTTP method" data-method={method.toUpperCase()}><Select.Value class="http-method" data-method={method.toUpperCase()} /></Select.Trigger><Select.Content align="start">{#each methodOptions as option}<Select.Item value={option.value} label={option.label}><span class="http-method" data-method={option.value.toUpperCase()}>{option.label}</span></Select.Item>{/each}</Select.Content></Select.Root>
-          <UrlInput value={displayedUrl} {variables} onvariableedit={editVariable} disabled={busy || loading} onchange={changeRequestUrl} onblur={() => urlTyping = null} />
+          <UrlInput value={displayedUrl} {variables} onvariableedit={editVariable} disabled={busy || loading} onchange={changeRequestUrl} onblur={() => { if (!urlEditIssue) urlTyping = null; }} />
           </div>
           {#if hasRequestScripts}<label class="request-script-toggle"><Checkbox checked={scriptsForTab === activeRequestTab} onCheckedChange={(enabled) => scriptsForTab = enabled ? activeRequestTab : null} disabled={busy || loading} /><span>Run scripts</span></label>{/if}
-          {#if busy}<Button type="button" variant="secondary" size="lg" onclick={cancel}><LoaderCircle class="animate-spin" aria-hidden="true" />Cancel</Button>{:else}<Button type="submit" size="lg" class={updatingWorkspace && !chunkLoading && !activeExternalChange ? 'request-send-updating' : undefined} disabled={loading || chunkLoading || !!activeExternalChange}><Send aria-hidden="true" />Send</Button>{/if}
+          {#if busy}<Button type="button" variant="secondary" size="lg" onclick={cancel}><LoaderCircle class="animate-spin" aria-hidden="true" />Cancel</Button>{:else}<Button type="submit" size="lg" class={updatingWorkspace && !chunkLoading && !activeExternalChange ? 'request-send-updating' : undefined} disabled={loading || chunkLoading || !!urlEditIssue || !!activeExternalChange}><Send aria-hidden="true" />Send</Button>{/if}
         </form>
+        {#if urlEditIssue}<div class="error external-change" role="alert"><span>{urlEditIssue}</span><Button variant="outline" size="sm" onclick={restoreUrlInput}>Restore URL</Button></div>{/if}
         {#if error}<div class="error" role="alert">{error}</div>{/if}
         {#if draft?.diagnostics.length}<div class="error">{draft.diagnostics.join('\n')} · Incompatible fields are retained; execution may be blocked.</div>{/if}
         {#if draft}<RequestEditor value={draft.value} requestId={activeRequestTab} {bodyEditorReset} disabled={workspaceBusy && !updatingWorkspace} inert={updatingWorkspace} onedit={change}
@@ -1636,10 +1698,11 @@
       {#if GitChanges}
         {#each gitTabs as tab (tab.id)}
           <GitChanges id={tab.id} collection={tab.collection} filesVersion={tab.filesVersion}
-            hasDraft={(paths) => gitHasDraft(tab.collection, paths)} hidden={tab.id !== activeToolId}
-            hasCheckoutDraft={gitHasCheckoutDraft} oncheckout={(repo, reloadCollections) => gitCheckoutChanged(repo, tab, reloadCollections)}
+            hasDraft={(paths) => gitDraftFiles.some(gitDraftMatcher(tab.collection.root, paths))} hidden={tab.id !== activeToolId}
+            {gitDraftFiles} oncheckout={(repo, reloadCollections) => gitCheckoutChanged(repo, tab, reloadCollections)}
             blocked={busy || loading || chunkLoading || defaultsTabs.some(item => item.pending) || (gitOperating && !tab.operating)}
-            bind:operating={tab.operating} bind:this={tab.panel} />
+            onindexchange={(repo) => invalidateGitIndex(gitTabs, repo, tab.id)}
+            bind:repoRoot={tab.repoRoot} bind:operating={tab.operating} bind:this={tab.panel} />
         {/each}
       {/if}
       {#if activeToolId && error}<div class="workspace-tool-alert error" role="alert">{error}</div>{/if}
@@ -1656,7 +1719,10 @@
           <section id={tab.id} class="workspace-tool-panel" aria-labelledby={tab.id + '-tab'} hidden={activeToolId !== tab.id}>
             <DefaultsEditor bind:this={tab.editor} bind:pending={tab.pending} bind:dirty={tab.dirty}
               id={tab.id} {collection} folder={tab.folder} disabled={busy || loading || gitOperating || chunkLoading}
-              onsaved={() => variableContextVersion++} />
+              onsaved={async () => {
+                await refreshDescendantDefaults(tab.folder, defaultsTabs);
+                variableContextVersion++;
+              }} />
           </section>
         {/each}
       {/if}
@@ -1732,7 +1798,18 @@
       onOpenAutoFocus={(event) => { event.preventDefault(); creationDialog?.querySelector<HTMLElement>('[autofocus]')?.focus(); }}
       onCloseAutoFocus={(event) => { event.preventDefault(); if (manageWorkspacesOpen) restoreWorkspaceManagerFocus(); else void restoreTreeFocus(creationReturnFocus); }}>
     {#if curlImportOpen}
-      <CurlImportForm onback={closeCurlImport} onclose={cancelCreation} onaccept={newUntitled} />
+      {#await import('$lib/features/requests/CurlImportForm.svelte')}
+        <Dialog.Header heading="Import cURL" onclose={cancelCreation}>
+          <Dialog.Description>Loading editor…</Dialog.Description>
+        </Dialog.Header>
+      {:then importer}
+        <importer.default onback={closeCurlImport} onclose={cancelCreation} onaccept={newUntitled} />
+      {:catch}
+        <Dialog.Header heading="Import cURL" onclose={cancelCreation}>
+          <Dialog.Description>The cURL editor could not be loaded.</Dialog.Description>
+        </Dialog.Header>
+        <Button variant="outline" onclick={closeCurlImport}>Back</Button>
+      {/await}
     {:else}
     <Dialog.Header heading={titles[creation]} onclose={cancelCreation} closeDisabled={loading}>
       {#snippet actions()}
@@ -1792,12 +1869,12 @@
 {/if}
 
 {#if deletingRequest}
-  <Dialog.Root open={true} onOpenChange={(open) => { if (!open && !loading) deletingRequest = null; }}><Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false} aria-label="Delete request" onInteractOutside={(event) => event.preventDefault()} onEscapeKeydown={(event) => { if (loading) event.preventDefault(); }} onOpenAutoFocus={(event) => { event.preventDefault(); document.querySelector<HTMLElement>('.shadcn-modal [autofocus]')?.focus(); }} onCloseAutoFocus={async (event) => { event.preventDefault(); await tick(); if (!await restoreTreeFocus(creationReturnFocus)) (document.querySelector<HTMLElement>('.file.active') ?? collectionActionsTrigger)?.focus(); }}>
-    <Dialog.Header heading="Delete request" onclose={() => deletingRequest = null} closeDisabled={loading}>
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open) cancelRequestDelete(); }}><Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false} aria-label="Delete request" onInteractOutside={(event) => event.preventDefault()} onEscapeKeydown={(event) => { if (loading) event.preventDefault(); }} onOpenAutoFocus={(event) => { event.preventDefault(); document.querySelector<HTMLElement>('.shadcn-modal [autofocus]')?.focus(); }} onCloseAutoFocus={async (event) => { event.preventDefault(); await tick(); if (!await restoreTreeFocus(creationReturnFocus)) (document.querySelector<HTMLElement>('.file.active') ?? collectionActionsTrigger)?.focus(); }}>
+    <Dialog.Header heading="Delete request" onclose={cancelRequestDelete} closeDisabled={loading}>
       <Dialog.Description>Delete “{deletingRequest.name}” from {collection?.name}{deletingRequest.path.includes('/') ? ` / ${deletingRequest.path.split('/').slice(0, -1).join('/')}` : ''}? The file {deletingRequest.path} will be permanently deleted.{deletingRequestEdited ? ' Its unsaved changes will also be discarded.' : ''}</Dialog.Description>
     </Dialog.Header>
     {#if deletionError}<div class="error" role="alert">{deletionError}</div>{/if}
-    <div class="creation-actions"><Button autofocus variant="ghost" onclick={() => deletingRequest = null} disabled={loading}>Cancel</Button><Button variant="destructive" onclick={deleteRequest} disabled={loading}>{#if loading}<LoaderCircle class="animate-spin" aria-hidden="true" />{:else}<Trash2 aria-hidden="true" />{/if}Delete request</Button></div>
+    <div class="creation-actions"><Button autofocus variant="ghost" onclick={cancelRequestDelete} disabled={loading}>Cancel</Button><Button variant="destructive" onclick={deleteRequest} disabled={loading}>{#if loading}<LoaderCircle class="animate-spin" aria-hidden="true" />{:else}<Trash2 aria-hidden="true" />{/if}Delete request</Button></div>
   </Dialog.Content></Dialog.Root>
 {/if}
 

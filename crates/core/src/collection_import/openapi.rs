@@ -224,7 +224,6 @@ impl OpenApiSource {
             Issue::Fatal(error) => error,
         })?;
         let mut preview = CollectionImportPreview::new(&self.catalog.name, "openapi-collection");
-        let mut bytes = 0;
         let mut files = vec![PlanFile::prepare(
             "opencollection.yml".into(),
             DocumentKind::Collection,
@@ -234,8 +233,8 @@ impl OpenApiSource {
                 "info": { "name": &self.catalog.name },
             }),
             None,
-            &mut bytes,
         )?];
+        let mut bytes = files[0].source.len();
         if self.omits_metadata {
             preview.notice(
                 "Collection",
@@ -263,19 +262,20 @@ impl OpenApiSource {
             } else {
                 operation::convert(self, &mut documents, operation, &base, id + 1, cancel)
             };
-            match converted {
-                Ok(request) => {
+            let prepared = converted.and_then(|request| {
+                let file =
+                    PlanFile::prepare(path, DocumentKind::HttpRequest, &request.document, Some(id))
+                        .map_err(|error| Issue::Blocked(error.message))?;
+                Ok((file, request))
+            });
+            match prepared {
+                Ok((file, request)) => {
                     for warning in request.warnings {
                         preview.notice(&location, warning);
                     }
                     item.secret_names = request.secrets;
-                    files.push(PlanFile::prepare(
-                        path,
-                        DocumentKind::HttpRequest,
-                        &request.document,
-                        Some(id),
-                        &mut bytes,
-                    )?);
+                    super::account_output(&mut bytes, file.source.len())?;
+                    files.push(file);
                 }
                 Err(Issue::Blocked(message)) => {
                     item.blocked = Some(message);
@@ -310,14 +310,14 @@ pub(super) fn prepare_environment<'a>(
     if variables.is_empty() {
         return Ok(None);
     }
-    PlanFile::prepare(
+    let file = PlanFile::prepare(
         "environments/openapi.yml".into(),
         DocumentKind::Environment,
         &json!({ "name": IMPORTED_SECRETS, "variables": variables }),
         None,
-        &mut bytes,
-    )
-    .map(Some)
+    )?;
+    super::account_output(&mut bytes, file.source.len())?;
+    Ok(Some(file))
 }
 
 fn scope_servers(

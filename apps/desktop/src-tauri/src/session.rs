@@ -6,10 +6,11 @@ use base64::Engine;
 use nimblepost_core::{
     CancellationToken, CollectionIndex, Document, DocumentKind, ExecutionContext, FieldEdit,
     History, HistoryEntry, LoadedRequest, VariablePreview, collection_index, create_collection,
-    create_environment, create_folder, create_folder_defaults, create_request_from_draft,
-    create_request_with_edits, delete_request, duplicate_request, inherited_variables,
-    load_defaults, load_environment, load_request, read_collection_request, rename_folder,
-    rename_request, run_request, save_document, visit_collection_requests,
+    create_environment, create_folder, create_folder_defaults,
+    create_request_from_draft_with_edits, create_request_with_edits, delete_request,
+    duplicate_request, inherited_variables, load_defaults, load_environment, load_request,
+    read_collection_request, rename_folder, rename_request, run_request, save_document,
+    visit_collection_requests,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,6 +44,7 @@ struct Inner {
     active: Option<(u64, CancellationToken)>,
     responses: BTreeMap<u64, ResponseBody>,
     snapshots: BTreeMap<u64, (DocumentKind, Document)>,
+    pending_delete: Option<(u64, Document)>,
 }
 
 struct ResponseBody {
@@ -85,18 +87,25 @@ pub struct WorkspaceView {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestInspection {
     request: RequestView,
     changed: Option<bool>,
+    content_changed: Option<bool>,
 }
 
 #[derive(Serialize)]
 pub struct RequestView {
+    #[serde(rename = "filePath")]
+    file_path: String,
     name: String,
     method: String,
     url: String,
     revision: u64,
     document: serde_json::Value,
+    // WebView JSON numbers cannot round-trip every OpenCollection integer.
+    #[serde(rename = "sourceDocument", skip_serializing_if = "Option::is_none")]
+    source_document: Option<String>,
     diagnostics: Vec<String>,
 }
 
@@ -104,6 +113,14 @@ pub struct RequestView {
 pub struct RequestSummary {
     name: String,
     method: String,
+}
+
+#[derive(Serialize)]
+pub struct RequestDeletion {
+    revision: u64,
+    name: String,
+    #[serde(rename = "sourceDocument", skip_serializing_if = "Option::is_none")]
+    source_document: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -143,6 +160,7 @@ pub struct SendInput {
     pub edits: Vec<FieldEdit>,
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
+    /// An untitled document, or a serialized Rust source with pending field edits.
     #[serde(default)]
     pub document: Option<serde_json::Value>,
     #[serde(default)]
@@ -161,6 +179,8 @@ pub struct SaveInput {
 pub struct CreateRequestInput {
     pub name: String,
     #[serde(default)]
+    pub collection_root: Option<PathBuf>,
+    #[serde(default)]
     pub file_name: String,
     #[serde(default = "default_request_method")]
     pub method: String,
@@ -170,6 +190,7 @@ pub struct CreateRequestInput {
     pub folder: String,
     #[serde(default)]
     pub edits: Vec<FieldEdit>,
+    /// An untitled document, or a serialized Rust source with pending field edits.
     #[serde(default)]
     pub document: Option<serde_json::Value>,
 }
@@ -191,6 +212,8 @@ pub struct RequestUpdate {
     collection: CollectionView,
     path: String,
     request: RequestView,
+    #[serde(rename = "activationWarning", skip_serializing_if = "Option::is_none")]
+    activation_warning: Option<String>,
 }
 
 impl CollectionView {
@@ -299,6 +322,7 @@ impl Session {
         inner.read_only = false;
         inner.responses.clear();
         inner.snapshots.clear();
+        inner.pending_delete = None;
     }
     async fn edit_workspaces(
         &self,
@@ -355,6 +379,7 @@ impl Session {
             if inner.root != root {
                 inner.responses.retain(|_, body| body.tab_id.is_some());
                 inner.snapshots.clear();
+                inner.pending_delete = None;
             }
             inner.root = root;
             inner.read_only = selected.is_some_and(|collection| collection.read_only);
@@ -401,7 +426,7 @@ impl Session {
                 "Another collection operation is running. Try again.",
             )
         })?;
-        let allowed = self
+        let roots = self
             .workspaces
             .lock()
             .unwrap()
@@ -409,8 +434,10 @@ impl Session {
             .active()
             .collections
             .iter()
-            .any(|owner| owner.root == input.root && !owner.read_only);
-        if !allowed {
+            .filter(|owner| !owner.read_only)
+            .map(|owner| owner.root.clone())
+            .collect::<Vec<_>>();
+        if !roots.contains(&input.root) {
             return Err(git::Error::new(
                 "invalid-path",
                 "Choose a writable collection in this workspace.",
@@ -425,7 +452,20 @@ impl Session {
             }
         }
         let _active = ClearOnDrop(&self.active_git);
-        git::execute(&input.root, input.action, token).await
+        let drafts = input
+            .checkout_draft_files
+            .into_iter()
+            .filter(|file| {
+                roots.iter().any(|root| file.strip_prefix(root).is_ok_and(|relative| {
+                    !relative.as_os_str().is_empty() && relative.components().all(|part| {
+                        matches!(part, std::path::Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))
+                    })
+                }))
+            })
+            .collect::<Vec<_>>();
+        let mut reply = git::execute(&input.root, input.action, token, &drafts).await?;
+        reply.set_checkout_drafts(&drafts);
+        Ok(reply)
     }
 
     pub fn cancel_git(&self, operation_id: u32) {
@@ -441,7 +481,20 @@ impl Session {
         root: PathBuf,
         path: String,
         revision: u64,
+        reopen: bool,
     ) -> Result<RequestInspection, String> {
+        let _operation = if reopen {
+            let operation = self
+                .operation
+                .try_lock()
+                .map_err(|_| "Another operation is running")?;
+            if self.root()? != root {
+                return Err("Collection is not selected".into());
+            }
+            Some(operation)
+        } else {
+            None
+        };
         if !self
             .workspaces
             .lock()
@@ -475,17 +528,29 @@ impl Session {
         if document.value()["info"]["type"] != "http" {
             return Err("Select an HTTP request".into());
         }
-        let changed = self
+        let (changed, content_changed) = self
             .inner
             .lock()
             .unwrap()
             .snapshots
             .get(&revision)
             .filter(|(_, original)| original.path() == document.path())
-            .map(|(_, original)| !original.same_revision(&document));
+            .map(|(_, original)| {
+                (
+                    Some(!original.same_revision(&document)),
+                    Some(original.value() != document.value()),
+                )
+            })
+            .unwrap_or_default();
+        let request = if reopen {
+            self.snapshot(DocumentKind::HttpRequest, document)
+        } else {
+            Self::request_view(DocumentKind::HttpRequest, &document, 0)
+        };
         Ok(RequestInspection {
-            request: Self::request_view(DocumentKind::HttpRequest, &document, 0),
+            request,
             changed,
+            content_changed,
         })
     }
     pub async fn read_workspace(&self) -> Result<WorkspaceView, String> {
@@ -637,6 +702,16 @@ impl Session {
         index: CollectionIndex,
         read_only: bool,
     ) -> Result<CollectionView, String> {
+        self.register_collection(&index, read_only, true).await?;
+        Ok(CollectionView::from_index(index, read_only))
+    }
+
+    async fn register_collection(
+        &self,
+        index: &CollectionIndex,
+        read_only: bool,
+        activate: bool,
+    ) -> Result<(), String> {
         self.ensure_idle()?;
         let reference = CollectionRef {
             root: index.root.clone(),
@@ -644,16 +719,23 @@ impl Session {
             read_only,
         };
         self.edit_workspaces(move |registry| {
-            registry.attach(reference);
+            if activate {
+                registry.attach(reference);
+            } else {
+                registry.register(reference);
+            }
             Ok(())
         })
         .await?;
-        let mut inner = self.inner.lock().unwrap();
-        inner.root = Some(index.root.clone());
-        inner.read_only = read_only;
-        inner.responses.retain(|_, body| body.tab_id.is_some());
-        inner.snapshots.clear();
-        Ok(CollectionView::from_index(index, read_only))
+        if activate {
+            let mut inner = self.inner.lock().unwrap();
+            inner.root = Some(index.root.clone());
+            inner.read_only = read_only;
+            inner.responses.retain(|_, body| body.tab_id.is_some());
+            inner.snapshots.clear();
+            inner.pending_delete = None;
+        }
+        Ok(())
     }
 
     pub async fn create_collection(
@@ -661,6 +743,7 @@ impl Session {
         parent: PathBuf,
         name: String,
         folder: String,
+        activate: bool,
     ) -> Result<CollectionView, String> {
         let _operation = self
             .operation
@@ -677,7 +760,8 @@ impl Session {
             .map_err(|e| e.to_string())?;
         let index = collection_index(root).await.map_err(|e| e.to_string())?;
         let created_path = index.root.display().to_string();
-        self.adopt_collection(index, false).await.map_err(|error| format!("Collection created at {created_path}, but could not be added to the workspace: {error}"))
+        self.register_collection(&index, false, activate).await.map_err(|error| format!("Collection created at {created_path}, but could not be added to the workspace: {error}"))?;
+        Ok(CollectionView::from_index(index, false))
     }
 
     pub async fn import_collection(
@@ -714,16 +798,44 @@ impl Session {
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running")?;
-        let root = self.writable_root()?;
+        let (root, activate) = if let Some(root) = input.collection_root {
+            self.ensure_idle()?;
+            if !self
+                .workspaces
+                .lock()
+                .unwrap()
+                .registry
+                .active()
+                .collections
+                .iter()
+                .any(|owner| owner.root == root && !owner.read_only)
+            {
+                return Err("Choose a writable collection in this workspace".into());
+            }
+            let activate = self.inner.lock().unwrap().root.as_ref() != Some(&root);
+            (root, activate)
+        } else {
+            (self.writable_root()?, false)
+        };
         let index = collection_index(&root).await.map_err(|e| e.to_string())?;
+        if index.root != root {
+            return Err("Collection folder now points to a different location".into());
+        }
         if index.requests.len() >= 10_000 {
             return Err("This version indexes up to 10,000 requests".into());
         }
         let document = if let Some(document) = input.document {
-            if !input.edits.is_empty() || !input.file_name.is_empty() {
+            if (!document.is_string() && !input.edits.is_empty()) || !input.file_name.is_empty() {
                 return Err("A complete draft cannot also supply field edits or a filename".into());
             }
-            create_request_from_draft(root, input.folder, input.name, document).await
+            create_request_from_draft_with_edits(
+                root,
+                input.folder,
+                input.name,
+                document,
+                input.edits,
+            )
+            .await
         } else {
             create_request_with_edits(
                 root,
@@ -737,7 +849,12 @@ impl Session {
             .await
         }
         .map_err(|e| e.to_string())?;
-        Ok(self.request_update(index, document, None))
+        let activation_warning = if activate {
+            self.register_collection(&index, false, true).await.err()
+        } else {
+            None
+        };
+        Ok(self.request_update(index, document, None, activation_warning))
     }
 
     fn writable_root(&self) -> Result<PathBuf, String> {
@@ -759,6 +876,7 @@ impl Session {
         mut index: CollectionIndex,
         document: Document,
         replaced: Option<&Path>,
+        activation_warning: Option<String>,
     ) -> RequestUpdate {
         let path = document
             .path()
@@ -778,10 +896,16 @@ impl Session {
             index.requests.push(path.clone());
         }
         index.requests.sort();
+        let request = if activation_warning.is_some() {
+            Self::request_view(DocumentKind::HttpRequest, &document, 0)
+        } else {
+            self.snapshot(DocumentKind::HttpRequest, document)
+        };
         RequestUpdate {
             collection: CollectionView::from_index(index, false),
             path,
-            request: self.snapshot(DocumentKind::HttpRequest, document),
+            request,
+            activation_warning,
         }
     }
 
@@ -857,6 +981,65 @@ impl Session {
         self.copy_request(input, true).await
     }
 
+    pub async fn prepare_request_delete(
+        &self,
+        path: &str,
+        editor_revision: u64,
+        inspect_source: bool,
+        allow_expired: bool,
+    ) -> Result<RequestDeletion, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        let root = self.writable_root()?;
+        let snapshot = if editor_revision == 0 {
+            None
+        } else {
+            let inner = self.inner.lock().unwrap();
+            match inner.snapshots.get(&editor_revision) {
+                Some((DocumentKind::HttpRequest, original)) => Some(original.clone()),
+                Some(_) => return Err("Select an HTTP request".into()),
+                None if allow_expired => None,
+                None => return Err("This document revision expired. Reload it".into()),
+            }
+        };
+        let document = match snapshot {
+            Some(document) => document,
+            None => read_collection_request(&root, Path::new(path))
+                .await
+                .map_err(|e| e.to_string())?,
+        };
+        if document.path() != root.join(path) || document.value()["info"]["type"] != "http" {
+            return Err("Select an HTTP request".into());
+        }
+        let name = document.value()["info"]["name"]
+            .as_str()
+            .unwrap_or("Untitled")
+            .to_owned();
+        let source_document = inspect_source.then(|| document.value().to_string());
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_id += 1;
+        let revision = inner.next_id;
+        inner.pending_delete = Some((revision, document));
+        Ok(RequestDeletion {
+            revision,
+            name,
+            source_document,
+        })
+    }
+
+    pub fn cancel_request_delete(&self, revision: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .pending_delete
+            .as_ref()
+            .is_some_and(|(id, _)| *id == revision)
+        {
+            inner.pending_delete = None;
+        }
+    }
+
     pub async fn delete_request(&self, revision: u64) -> Result<CollectionView, String> {
         let _operation = self
             .operation
@@ -864,14 +1047,19 @@ impl Session {
             .map_err(|_| "Another operation is running")?;
         let root = self.writable_root()?;
         let mut index = collection_index(&root).await.map_err(|e| e.to_string())?;
-        let (kind, original, _) = self.draft(revision, &[])?;
-        if kind != DocumentKind::HttpRequest {
-            return Err("Select an HTTP request".into());
-        }
+        let original = self
+            .inner
+            .lock()
+            .unwrap()
+            .pending_delete
+            .as_ref()
+            .filter(|(id, _)| *id == revision)
+            .map(|(_, document)| document.clone())
+            .ok_or("This delete confirmation expired. Reopen it")?;
         let path = original.path().to_owned();
         let relative = path
             .strip_prefix(&root)
-            .unwrap()
+            .map_err(|_| "The request belongs to another collection")?
             .to_string_lossy()
             .replace('\\', "/");
         if !index.requests.contains(&relative) {
@@ -880,6 +1068,7 @@ impl Session {
         delete_request(root, original)
             .await
             .map_err(|e| e.to_string())?;
+        self.cancel_request_delete(revision);
         index.requests.retain(|request| *request != relative);
         self.inner
             .lock()
@@ -924,7 +1113,7 @@ impl Session {
         if rename {
             self.inner.lock().unwrap().snapshots.remove(&input.revision);
         }
-        Ok(self.request_update(index, document, rename.then_some(old.as_path())))
+        Ok(self.request_update(index, document, rename.then_some(old.as_path()), None))
     }
 
     fn root(&self) -> Result<PathBuf, String> {
@@ -1046,6 +1235,8 @@ impl Session {
     fn request_view(kind: DocumentKind, document: &Document, revision: u64) -> RequestView {
         let value = document.value().clone();
         RequestView {
+            source_document: (kind == DocumentKind::HttpRequest).then(|| value.to_string()),
+            file_path: document.file_path().to_string_lossy().into(),
             revision,
             name: value["info"]["name"]
                 .as_str()
@@ -1142,7 +1333,11 @@ impl Session {
             .map_err(|e| e.to_string())?;
         inherited_variables(&loaded).map_err(|e| e.to_string())
     }
-    pub async fn read_defaults(&self, folder: &Path) -> Result<DefaultsView, String> {
+    pub async fn read_defaults(
+        &self,
+        folder: &Path,
+        inspect_only: bool,
+    ) -> Result<DefaultsView, String> {
         let _operation = self
             .operation
             .try_lock()
@@ -1191,7 +1386,7 @@ impl Session {
         } else {
             DocumentKind::Folder
         };
-        let document = if scope.missing {
+        let document = if scope.missing || inspect_only {
             Self::request_view(kind, &scope.document, 0)
         } else {
             self.snapshot(kind, scope.document)
@@ -1368,7 +1563,8 @@ impl Session {
                 let transient = input.document.is_some();
                 let mut loaded = if let Some(value) = input.document {
                     let path = root.as_ref().map(|root|root.join("Untitled.yml")).unwrap_or_else(||PathBuf::from("Untitled.yml"));
-                    let document = Document::from_yaml(path, value.to_string())?;
+                    let edits = if value.is_string() { input.edits.as_slice() } else { &[] };
+                    let document = Document::from_request_draft(path, value, edits)?;
                     match &root {
                         Some(root) => LoadedRequest::in_collection(root, document, input.environment.as_deref()).await?,
                         None => LoadedRequest::standalone(document)?,

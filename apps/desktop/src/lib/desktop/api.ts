@@ -14,9 +14,9 @@ const invoke = import.meta.env.VITE_NATIVE_VALIDATION === '1'
 export interface Collection { name: string; root: string; requests: string[]; folders: string[]; folderNames?: Record<string, string>; environments: string[]; bundled?: boolean; readOnly: boolean; warning?: string | null }
 export interface WorkspaceView { workspaces: { id: number; name: string }[]; activeWorkspaceId: number; collections: Collection[]; activeCollection: string | null; warning: string | null; watchWarning?: string | null; validationPlan?: { url: string; responses?: boolean; responseDiagnostics?: boolean; fineProfile?: boolean; heapProfile?: boolean; profileReady?: boolean; treeOnly?: boolean; responseOnly?: boolean; heapInspector?: boolean; hideResponseView?: boolean } | null }
 export interface CollectionChange { roots: string[]; warning: string | null }
-export interface RequestInspection { request: RequestInfo; changed: boolean | null }
+export interface RequestInspection { request: RequestInfo; changed: boolean | null; contentChanged: boolean | null }
 export interface FieldEdit { path: string[]; value: unknown }
-export interface RequestInfo { name: string; method: string; url: string; revision: number; document: Record<string, any>; diagnostics: string[] }
+export interface RequestInfo { filePath?: string; name: string; method: string; url: string; revision: number; document: Record<string, any>; sourceDocument?: string; diagnostics: string[] }
 export interface RequestSummary { name: string; method: string }
 export interface CurlImport {
   document: {
@@ -44,17 +44,17 @@ export interface ResponseMeta {
   bodyBytes: number; elapsedMs: number; text: boolean; historyWarning: string | null;
   assertions?: { kind: 'declarative' | 'script'; index: number; status: 'passed' | 'failed' | 'error'; message: string }[];
 }
-export interface SendInput { tabId: number; path: string; environment: string | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any>; allowScripts?: boolean }
+export interface SendInput { tabId: number; path: string; environment: string | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; allowScripts?: boolean }
 export interface HistoryEntry { timestamp: number; requestPath: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
 export interface HistoryView { entries: HistoryEntry[]; warning: string | null }
-export interface CreateRequestInput { name: string; fileName?: string; method?: string; url?: string; folder?: string; edits?: FieldEdit[]; document?: Record<string, any> }
+export interface CreateRequestInput { name: string; collectionRoot?: string; fileName?: string; method?: string; url?: string; folder?: string; edits?: FieldEdit[]; document?: Record<string, any> | string }
 export interface RenameRequestInput { revision: number; name: string; fileName: string }
-export interface RequestUpdate { collection: Collection; path: string; request: RequestInfo }
+export interface RequestUpdate { collection: Collection; path: string; request: RequestInfo; activationWarning?: string }
 export interface GitIssue { code: string; message: string }
 export interface GitEntry { path: string; index: string; worktree: string; conflict: boolean; blockedReason: string | null }
 export interface GitLocalBranch { name: string; oid: string; upstreamGone: boolean; checkedOut: boolean; merged: boolean }
 export interface GitStatus {
-  repoRoot: string; branch: string | null; headOid: string | null; revision: string; syncRevision: string;
+  repoRoot: string; hasCheckoutDrafts: boolean; branch: string | null; headOid: string | null; revision: string; syncRevision: string;
   entries: GitEntry[]; outsideStagedCount: number; mutationBlock: GitIssue | null; commitBlock: GitIssue | null;
   upstream: string | null; ahead: number; behind: number;
   sync: {
@@ -93,13 +93,13 @@ export const api = {
   cancelCollectionImport: (id: number) => invoke<void>('cancel_collection_import', { id }),
   importCollection: (id: number, selection: CollectionImportSelection) => invoke<Collection | null>('import_collection', { id, selection }),
   previewCurlImport: (source: string) => invoke<CurlImport>('preview_curl_import', { source }),
-  git: (root: string, operationId: number, action: GitAction) => invoke<GitReply>('git_operation', { input: { root, operationId, action } }),
+  git: (root: string, operationId: number, action: GitAction, checkoutDraftFiles: string[]) => invoke<GitReply>('git_operation', { input: { root, operationId, action, checkoutDraftFiles } }),
   cancelGit: (operationId: number) => invoke<void>('git_cancel', { operationId }),
   recovery: () => invoke<RecoveryView>('read_recovery'),
   saveRecovery: (snapshot: RecoverySnapshot) => invoke<void>('save_recovery', { snapshot }),
   workspace: () => invoke<WorkspaceView>('read_workspace'),
   refreshCollections: () => invoke<WorkspaceView>('refresh_collections'),
-  inspectRequest: (root: string, path: string, revision: number) => invoke<RequestInspection>('inspect_request', { root, path, revision }),
+  inspectRequest: (root: string, path: string, revision: number, reopen = false) => invoke<RequestInspection>('inspect_request', { root, path, revision, reopen }),
   createWorkspace: (name: string) => invoke<WorkspaceView>('create_workspace', { name }),
   renameWorkspace: (id: number, name: string) => invoke<WorkspaceView>('rename_workspace', { id, name }),
   removeWorkspace: (id: number) => invoke<WorkspaceView>('remove_workspace', { id }),
@@ -108,11 +108,14 @@ export const api = {
   removeCollection: (root: string) => invoke<WorkspaceView>('remove_collection', { root }),
   open: () => invoke<Collection | null>('choose_collection'),
   example: () => invoke<Collection>('open_example'),
-  createCollection: (name: string, folder: string) => invoke<Collection | null>('create_collection', { name, folder }),
+  createCollection: (name: string, folder: string, activate = true) => invoke<Collection | null>('create_collection', { name, folder, activate }),
   createRequest: (input: CreateRequestInput) => invoke<RequestUpdate>('create_request', { input }),
   createFolder: (parent: string, name: string, folder: string) => invoke<Collection>('create_folder', { parent, name, folder }),
   renameFolder: (folder: string, name: string) => invoke<Collection>('rename_folder', { folder, name }),
   renameRequest: (input: RenameRequestInput) => invoke<RequestUpdate>('rename_request', { input }),
+  prepareRequestDelete: (path: string, editorRevision: number, inspectSource: boolean, allowExpired: boolean) =>
+    invoke<{ revision: number; name: string; sourceDocument?: string }>('prepare_request_delete', { path, editorRevision, inspectSource, allowExpired }),
+  cancelRequestDelete: (revision: number) => invoke<void>('cancel_request_delete', { revision }),
   deleteRequest: (revision: number) => invoke<Collection>('delete_request', { revision }),
   duplicateRequest: (input: RenameRequestInput) => invoke<RequestUpdate>('duplicate_request', { input }),
   request: (path: string) => invoke<RequestInfo>('read_request', { path }),
@@ -122,7 +125,7 @@ export const api = {
   chunk: (id: number, offset: number) => invoke<string>('read_response', { id, offset }),
   releaseResponse: (id: number) => invoke<void>('release_response', { id }),
   save: (revision: number, edits: FieldEdit[]) => invoke<RequestInfo>('save_document', { input: { revision, edits } }),
-  defaults: (folder: string) => invoke<DefaultsView>('read_defaults', { folder }),
+  defaults: (folder: string, inspectOnly = false) => invoke<DefaultsView>('read_defaults', { folder, inspectOnly }),
   createFolderDefaults: (folder: string, edits: FieldEdit[]) => invoke<RequestInfo>('create_folder_defaults', { folder, edits }),
   environment: (name: string) => invoke<RequestInfo>('read_environment', { name }),
   inspectEnvironment: (name: string) => invoke<RequestInfo>('read_environment', { name, inspectOnly: true }),

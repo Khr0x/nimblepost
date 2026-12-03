@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { defaultsProvenance, editableDefaults, refreshDefaultsTabs } from '../../src/lib/features/collections/defaults.ts';
+import { defaultsProvenance, editableDefaults, refreshDefaultsTabs, refreshDescendantDefaults } from '../../src/lib/features/collections/defaults.ts';
 
 test('structurally invalid defaults stay retained and cannot receive structured field edits', () => {
   assert.equal(editableDefaults({}), true);
@@ -34,13 +34,42 @@ test('defaults provenance keeps duplicate rows and reports explicit auth overrid
   assert.doesNotThrow(() => defaultsProvenance([], 'folder.yml', {request:{headers:'retained invalid field',variables:[null]}}));
 });
 
-test('checkout refreshes each mounted Defaults editor after the previous read finishes', async () => {
+test('external changes reload clean collection and folder Defaults in sequence', async () => {
   const reads = [];
-  const tab = name => ({ editor: { async refreshFromDisk() {
+  const tab = (folder, name) => ({ folder, dirty: false, editor: { async refreshFromDisk() {
     reads.push('start ' + name);
     await Promise.resolve();
     reads.push('end ' + name);
   } } });
-  await refreshDefaultsTabs([tab('collection'), {}, tab('folder')]);
+  await refreshDefaultsTabs([tab('', 'collection'), {folder: 'empty', dirty: false}, tab('folder', 'folder')]);
   assert.deepEqual(reads, ['start collection', 'end collection', 'start folder', 'end folder']);
+});
+
+test('external changes refresh the sources of dirty folders and keep all dirty revisions', async () => {
+  const reads = [];
+  const tabs = ['', 'child', 'child/items'].map(folder => ({
+    folder, dirty: true,
+    editor: {
+      async refreshFromDisk() { assert.fail('The draft must be kept'); },
+      async refreshSources() { reads.push(folder); }
+    }
+  }));
+  await refreshDefaultsTabs(tabs);
+  assert.deepEqual(reads, ['child', 'child/items']);
+});
+
+test('saving Defaults refreshes only descendant Sources reads and runs each read in order', async () => {
+  const reads = [];
+  const folders = ['', 'team', 'team/users', 'team/users/admin', 'team-old', 'team-old/users'];
+  const tabs = folders.map(folder => ({ folder, dirty: true, editor: { async refreshSources() {
+    reads.push('start ' + folder);
+    await Promise.resolve();
+    reads.push('end ' + folder);
+  } } }));
+  const expected = folders => folders.flatMap(folder => ['start ' + folder, 'end ' + folder]);
+
+  await refreshDescendantDefaults('team', tabs);
+  assert.deepEqual(reads.splice(0), expected(['team/users', 'team/users/admin']));
+  await refreshDescendantDefaults('', tabs);
+  assert.deepEqual(reads, expected(folders.slice(1)));
 });

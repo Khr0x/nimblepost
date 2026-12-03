@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { captureRecovery, restoreRecovery, recoverAsUntitled } from '../../src/lib/features/requests/recovery.ts';
-import { untitledDraft, refreshTabDraft } from '../../src/lib/features/requests/request-tabs.ts';
+import { untitledDraft, refreshTabDraft, refreshExternalTab } from '../../src/lib/features/requests/request-tabs.ts';
 import { draftFrom, editDraft } from '../../src/lib/features/requests/draft.ts';
 
 const owner = { root: '/tmp/api', requests: ['saved.yml'], environments: ['local'] };
 const source = { name: 'Saved', method: 'GET', url: 'https://example.com', revision: 42, diagnostics: [], document: { info: { name: 'Saved', type: 'http' }, http: { method: 'GET', url: 'https://example.com', headers: [{ name: 'X-Demo', value: '{{token}}' }] }, foreign: { keep: true } } };
+source.sourceDocument = JSON.stringify(source.document);
 function tab(id, path = '') {
   return { id, root: owner.root, path, source: path ? source : null, draft: path ? draftFrom(source) : untitledDraft(), environment: 'local', baseUrl: 'transient-override', response: { headers: ['sensitive-response'] }, body: 'sensitive-response', offset: 50, secrets: { token: 'execution-secret' } };
 }
@@ -22,7 +23,8 @@ test('recovery keeps tab order, active draft, full configuration and environment
   assert.deepEqual(snapshot.tabs.map(tab => tab.id), [1, 2]);
   assert.equal(snapshot.activeTab, 2);
   assert.equal(snapshot.tabs[1].value.info.name, 'Active draft');
-  assert.equal(snapshot.tabs[0].value.foreign.keep, true);
+  assert.equal(snapshot.tabs[0].value, undefined);
+  assert.equal(JSON.parse(snapshot.tabs[0].sourceDocument).foreign.keep, true);
   const bytes = JSON.stringify(snapshot);
   for (const text of ['execution-secret', 'sensitive-response', 'transient-override', 'revision', 'diagnostics', 'decoder']) assert.equal(bytes.includes(text), false);
   activeDraft.value.info.name = 'Later';
@@ -46,7 +48,8 @@ test('missing files and conflicts become unsaved copies without losing fields or
   assert.equal(missing.draft.value.foreign.keep, true);
   assert.ok(missing.draft.edits.length, 'Recovered copy must be protected when closing its tab');
   editDraft(saved.draft, ['http', 'url'], 'https://example.com/edited');
-  const changed = { ...source, document: { ...source.document, foreign: { keep: false } } };
+  const document = { ...source.document, foreign: { keep: false } };
+  const changed = { ...source, document, sourceDocument: JSON.stringify(document) };
   assert.throws(() => refreshTabDraft(saved, changed), /changed on disk/);
   recoverAsUntitled(saved, 'File changed.');
   assert.equal(saved.path, '');
@@ -54,4 +57,66 @@ test('missing files and conflicts become unsaved copies without losing fields or
   assert.equal(saved.draft.value.http.url, 'https://example.com/edited');
   assert.equal(changed.document.foreign.keep, false);
   assert.deepEqual(captureRecovery(1, [], 0, null, '', false).tabs, []);
+});
+
+test('recovery distinguishes original integers that round to the same JavaScript number', () => {
+  const saved = tab(1, 'saved.yml');
+  const exact = '{"info":{"type":"http","name":"Saved","seq":9007199254740993},"http":{"method":"GET","url":"https://example.com"}}';
+  const view = { ...source, sourceDocument: exact, document: JSON.parse(exact) };
+  saved.source = view;
+  saved.draft = draftFrom(view);
+  editDraft(saved.draft, ['http', 'url'], 'https://example.com/pending');
+  const snapshot = captureRecovery(1, [saved], 1, saved.draft, 'local', false);
+  assert.equal(snapshot.tabs[0].sourceDocument, exact);
+  const [restored] = restoreRecovery(snapshot, [owner]);
+  assert.equal(refreshTabDraft(restored, view).value.http.url, 'https://example.com/pending');
+  const changed = exact.replace('9007199254740993', '9007199254740992');
+  assert.deepEqual(JSON.parse(exact), JSON.parse(changed));
+  assert.throws(() => refreshTabDraft(restored, { ...view, sourceDocument: changed }), /changed on disk/);
+  const [orphan] = restoreRecovery(snapshot, []);
+  assert.equal(orphan.path, '');
+  assert.equal(orphan.draft.sourceDocument, exact);
+  assert.equal(orphan.draft.value.http.url, 'https://example.com/pending');
+});
+
+test('a legacy edited snapshot opens as a copy and retains its edits', () => {
+  const value = { ...source.document, http: { ...source.document.http, url: 'https://example.com/pending' } };
+  const request = { id: 1, root: owner.root, path: 'saved.yml', environment: 'local', value, source: source.document };
+  const edited = { ...request, edits: [{ path: ['http', 'url'], value: value.http.url }] };
+  const snapshot = { version: 1, workspaceId: 1, activeTab: 1, home: false, tabs: [edited] };
+  const [restored] = restoreRecovery(snapshot, [owner]);
+  assert.equal(restored.path, '');
+  assert.equal(restored.draft.value.http.url, value.http.url);
+  assert.match(restored.recoveryNotice, /original revision could not be verified/);
+  const [clean] = restoreRecovery({ ...snapshot, tabs: [{ ...request, edits: [] }] }, [owner]);
+  assert.equal(clean.path, 'saved.yml');
+  assert.ok(clean.restored);
+});
+
+test('activating a recovered background draft clears a stale conflict only after checking its exact source', () => {
+  const saved = tab(1, 'saved.yml');
+  const active = tab(2);
+  editDraft(saved.draft, ['http', 'url'], 'https://example.com/pending');
+  const snapshot = captureRecovery(1, [saved, active], 2, active.draft, 'local', false);
+  const document = { ...source.document, foreign: { keep: false } };
+  const changed = { ...source, document, sourceDocument: JSON.stringify(document), revision: 0 };
+
+  for (const bundled of [false, true]) {
+    const [restored] = restoreRecovery(snapshot, [owner]);
+    refreshExternalTab(restored, { request: changed, changed: null, contentChanged: null }, { bundled });
+    assert.match(restored.externalChange, /changed outside NimblePost/);
+    assert.throws(() => refreshTabDraft(restored, { ...changed, revision: 90 }), /changed on disk/);
+    assert.ok(restored.restored);
+    assert.equal(restored.draft.revision, 0);
+
+    const fresh = { ...source, revision: 91 };
+    refreshExternalTab(restored, { request: source, changed: null, contentChanged: null }, { bundled });
+    refreshTabDraft(restored, fresh);
+    assert.equal(restored.externalChange, '');
+    assert.equal(restored.restored, false);
+    assert.equal(restored.source, fresh);
+    assert.equal(restored.draft.revision, 91);
+    assert.equal(restored.draft.value.http.url, 'https://example.com/pending');
+    assert.deepEqual(restored.draft.edits, snapshot.tabs[0].edits);
+  }
 });

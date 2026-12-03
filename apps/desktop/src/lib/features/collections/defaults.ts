@@ -1,5 +1,6 @@
 import type { DefaultsSource } from '../../desktop/api';
 import type { Config } from '../requests/draft';
+import { gitFilePath } from './git-drafts.ts';
 
 export function editableDefaults(value: Config) {
   return value.request === undefined || (!!value.request && typeof value.request === 'object' && !Array.isArray(value.request));
@@ -24,7 +25,22 @@ export function defaultsProvenance(ancestors: DefaultsSource[], path: string, va
   });
 }
 
-export async function refreshDefaultsTabs(tabs: { editor?: { refreshFromDisk(): Promise<void> } }[]) {
+export function defaultsFilePath(root: string, folder: string) {
+  return gitFilePath(root, folder ? folder + '/folder.yml' : 'opencollection.yml');
+}
+
+export async function refreshDefaultsTabs(tabs: {
+  folder: string; dirty: boolean; editor?: { refreshFromDisk(): Promise<void>; refreshSources(): Promise<void> }
+}[]) {
   // Each read needs the same collection operation lock.
-  for (const tab of tabs) await tab.editor?.refreshFromDisk();
+  for (const tab of tabs) {
+    if (!tab.dirty) await tab.editor?.refreshFromDisk();
+    else if (tab.folder) await tab.editor?.refreshSources();
+  }
+}
+
+export async function refreshDescendantDefaults(folder: string, tabs: { folder: string; editor?: { refreshSources(): Promise<void> } }[]) {
+  for (const tab of tabs) {
+    if (folder ? tab.folder.startsWith(folder + '/') : tab.folder) await tab.editor?.refreshSources();
+  }
 }

@@ -2,8 +2,8 @@ use crate::git;
 use crate::recovery::{RecoverySnapshot, RecoveryView};
 use crate::session::{
     CollectionView, CreateRequestInput, DefaultsView, HistoryView, RenameRequestInput,
-    RequestInspection, RequestSummary, RequestUpdate, RequestView, ResponseMeta, SaveInput,
-    SendInput, Session, WorkspaceView,
+    RequestDeletion, RequestInspection, RequestSummary, RequestUpdate, RequestView, ResponseMeta,
+    SaveInput, SendInput, Session, WorkspaceView,
 };
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -64,9 +64,12 @@ pub(crate) async fn inspect_request(
     root: std::path::PathBuf,
     path: String,
     revision: u64,
+    reopen: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<RequestInspection, String> {
-    session.inspect_request(root, path, revision).await
+    session
+        .inspect_request(root, path, revision, reopen.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 pub(crate) async fn create_workspace(
@@ -155,6 +158,7 @@ pub(crate) async fn create_collection(
     session: State<'_, Session>,
     name: String,
     folder: String,
+    activate: Option<bool>,
 ) -> Result<Option<CollectionView>, String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
@@ -172,6 +176,7 @@ pub(crate) async fn create_collection(
                 parent.into_path().map_err(|_| "Invalid folder path")?,
                 name,
                 folder,
+                activate.unwrap_or(true),
             )
             .await
             .map(Some),
@@ -212,6 +217,24 @@ pub(crate) async fn rename_request(
     input: RenameRequestInput,
 ) -> Result<RequestUpdate, String> {
     session.rename_request(input).await
+}
+
+#[tauri::command]
+pub(crate) async fn prepare_request_delete(
+    session: State<'_, Session>,
+    path: String,
+    editor_revision: u64,
+    inspect_source: bool,
+    allow_expired: bool,
+) -> Result<RequestDeletion, String> {
+    session
+        .prepare_request_delete(&path, editor_revision, inspect_source, allow_expired)
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn cancel_request_delete(session: State<'_, Session>, revision: u64) {
+    session.cancel_request_delete(revision);
 }
 
 #[tauri::command]
@@ -294,9 +317,12 @@ pub(crate) async fn read_variable_context(
 #[tauri::command]
 pub(crate) async fn read_defaults(
     folder: std::path::PathBuf,
+    inspect_only: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<DefaultsView, String> {
-    session.read_defaults(&folder).await
+    session
+        .read_defaults(&folder, inspect_only.unwrap_or_default())
+        .await
 }
 
 #[tauri::command]

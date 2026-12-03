@@ -1,7 +1,11 @@
 use crate::{Document, DocumentKind, Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{
+    Value,
+    ser::{CharEscape, CompactFormatter, Formatter},
+};
 use std::{
+    fmt::Write as _,
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
@@ -13,6 +17,7 @@ use yaml_edit::path::YamlPath;
 
 // ponytail: one writer lock for the initial single-request app; per-file locks if contention matters.
 pub(crate) static WRITER: Mutex<()> = Mutex::new(());
+const MAX_EDITS: usize = 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -23,10 +28,111 @@ pub struct FieldEdit {
 }
 
 impl Document {
-    pub fn edited(&self, kind: DocumentKind, edits: &[FieldEdit]) -> Result<Self> {
-        if edits.len() > 1024 {
+    /// Rebuild a generated request from a value or the exact JSON carried by Desktop.
+    pub fn from_request_draft(
+        path: impl Into<PathBuf>,
+        value: Value,
+        edits: &[FieldEdit],
+    ) -> Result<Self> {
+        let path = path.into();
+        let value = match value {
+            Value::String(source) => crate::json::JsonReader::parse(source.as_bytes())
+                .map_err(|_| Error::config(&path, "request", "Invalid draft JSON"))?,
+            value => value,
+        };
+        if !value.is_object() {
+            return Err(Error::config(path, "yaml", "The root must be an object"));
+        }
+        let mut draft = Self {
+            path,
+            source: String::new(),
+            value,
+            backing: None,
+        };
+        draft.check_edit_count(edits)?;
+        let kind = DocumentKind::HttpRequest;
+        if !edits.is_empty() {
+            let before = draft.validation_signatures(kind);
+            for edit in edits {
+                apply_field_edit(&draft.path, kind, &mut draft.value, edit)?;
+            }
+            if !draft.validation_signatures(kind).is_subset(&before) {
+                return Err(draft.error("edits", "The edit introduces schema errors"));
+            }
+        }
+        Self::from_generated_value(draft.path, &draft.value)
+    }
+
+    pub(crate) fn from_generated_value(path: PathBuf, value: &Value) -> Result<Self> {
+        let mut source = value.to_string();
+        compact_generated_yaml(&mut source, value);
+        Self::from_generated_yaml(path, source, value)
+    }
+
+    pub(crate) fn from_generated_yaml(
+        path: PathBuf,
+        source: String,
+        value: &Value,
+    ) -> Result<Self> {
+        let document = Self::from_yaml(path, source)?;
+        if document.value() != value {
+            return Err(document.error("yaml", "The generated YAML would change document values"));
+        }
+        Ok(document)
+    }
+
+    fn check_edit_count(&self, edits: &[FieldEdit]) -> Result<()> {
+        if edits.len() > MAX_EDITS {
             return Err(self.error("edits", "You can save up to 1,024 edits at once"));
         }
+        Ok(())
+    }
+
+    pub fn edited(&self, kind: DocumentKind, edits: &[FieldEdit]) -> Result<Self> {
+        self.check_edit_count(edits)?;
+        if edits.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut expected = self.value.clone();
+        let edited = if let Some(backing) = &self.backing {
+            for edit in edits {
+                apply_field_edit(self.path(), kind, &mut expected, edit)?;
+            }
+            if expected == self.value {
+                return Ok(self.clone());
+            }
+            let mut edited = Self::from_generated_value(self.path.clone(), &expected)?;
+            edited.backing = Some(backing.with_edits(edits));
+            edited
+        } else {
+            let source = self.edit_yaml(&mut expected, kind, "", edits)?;
+            if expected == self.value {
+                return Ok(self.clone());
+            }
+            Self::from_yaml(self.path.clone(), source)?
+        };
+        if edited.value != expected {
+            return Err(self.error(
+                "yaml",
+                "The edit would change other values and cannot be saved",
+            ));
+        }
+        if !edited
+            .validation_signatures(kind)
+            .is_subset(&self.validation_signatures(kind))
+        {
+            return Err(self.error("edits", "The edit introduces schema errors"));
+        }
+        Ok(edited)
+    }
+
+    pub(crate) fn edit_yaml(
+        &self,
+        expected: &mut Value,
+        kind: DocumentKind,
+        prefix: &str,
+        edits: &[FieldEdit],
+    ) -> Result<String> {
         let mut syntax = yaml_edit::YamlFile::from_str(self.original())
             .map_err(|_| self.error("yaml", "This YAML cannot be edited safely"))?;
         if syntax.to_string() != self.original() {
@@ -35,15 +141,16 @@ impl Document {
                 "The editor cannot preserve this document byte for byte",
             ));
         }
-        let mut expected = self.value.clone();
         for edit in edits {
             let tree = syntax
                 .document()
                 .ok_or_else(|| self.error("yaml", "Document is missing"))?;
-            if !allowed(kind, &edit.path) {
-                return Err(self.error("edits.path", "This field cannot be edited in this version"));
+            let before = expected.clone();
+            apply_field_edit(self.path(), kind, expected, edit)?;
+            if *expected == before {
+                continue;
             }
-            let mut path = String::new();
+            let mut path = prefix.to_owned();
             for segment in &edit.path {
                 if segment.bytes().all(|b| b.is_ascii_digit()) {
                     path.push_str(&format!("[{segment}]"));
@@ -53,12 +160,6 @@ impl Document {
                     }
                     path.push_str(segment);
                 }
-            }
-            let before = expected.clone();
-            change_value(&mut expected, &edit.path, edit.value.as_ref())
-                .map_err(|_| self.error("edits.path", "Invalid path or index"))?;
-            if expected == before {
-                continue;
             }
             if let Some(value) = &edit.value {
                 // Existing values are replaced only at their exact CST span. Preserve
@@ -84,7 +185,39 @@ impl Document {
                 let end = usize::from(range.end());
                 let old = &rendered[start..end];
                 let trivia = &old[old.trim_end().len()..];
-                let mut replacement = format!("{}{trivia}", value);
+                let mut replacement = value.to_string();
+                let budget =
+                    crate::collection::MAX_YAML_BYTES.saturating_sub(rendered.len() - old.len());
+                if replacement.len() + trivia.len() > budget
+                    && let Some(text) = value.as_str()
+                {
+                    replacement = quote_yaml_string(text);
+                }
+                let compact = if replacement.len() + trivia.len() > budget
+                    && let Some(text) = value.as_str()
+                {
+                    let block_mapping = path.rsplit_once('.').is_some_and(|(parent, _)| {
+                        tree.try_get_path(parent).ok().is_some_and(|node| {
+                            node.as_mapping()
+                                .is_some_and(|mapping| !mapping.is_flow_style())
+                        })
+                    });
+                    compact_text_patch(
+                        self.path(),
+                        text,
+                        &rendered,
+                        start..end,
+                        block_mapping,
+                        budget,
+                    )
+                } else {
+                    None
+                };
+                if let Some(compact) = compact {
+                    replacement = compact;
+                } else {
+                    replacement.push_str(trivia);
+                }
                 // The library omits a separator after an appended block-sequence item.
                 if is_new
                     && edit
@@ -112,23 +245,226 @@ impl Document {
                 }
             }
         }
-        if expected == self.value {
-            return Ok(self.clone());
-        }
-        let mut edited = Self::from_yaml(self.path.clone(), syntax.to_string())?;
-        edited.backing = self.backing.clone();
-        if edited.value != expected {
-            return Err(self.error(
-                "yaml",
-                "The edit would change other values and cannot be saved",
-            ));
-        }
-        let old = self.validation_signatures(kind);
-        if !edited.validation_signatures(kind).is_subset(&old) {
-            return Err(self.error("edits", "The edit introduces schema errors"));
-        }
-        Ok(edited)
+        Ok(syntax.to_string())
     }
+}
+
+fn apply_field_edit(
+    path: &Path,
+    kind: DocumentKind,
+    value: &mut Value,
+    edit: &FieldEdit,
+) -> Result<()> {
+    if !allowed(kind, &edit.path) {
+        return Err(Error::config(
+            path,
+            "edits.path",
+            "This field cannot be edited in this version",
+        ));
+    }
+    change_value(value, &edit.path, edit.value.as_ref())
+        .map_err(|_| Error::config(path, "edits.path", "Invalid path or index"))
+}
+
+pub(crate) fn compact_generated_yaml(source: &mut String, value: &Value) {
+    if source.len() > crate::collection::MAX_YAML_BYTES {
+        // YAML scalars can represent text with fewer escapes than JSON.
+        source.clear();
+        write_draft_yaml(source, value, 0);
+    }
+}
+
+fn write_draft_yaml(output: &mut String, value: &Value, indent: usize) {
+    match value {
+        Value::Object(entries) if !entries.is_empty() => {
+            output.push('\n');
+            for (key, value) in entries {
+                let quoted = serde_json::to_string(key).unwrap();
+                if quoted.chars().count() > 1024 {
+                    writeln!(output, "{:indent$}? {quoted}", "").unwrap();
+                    write!(output, "{:indent$}:", "").unwrap();
+                } else {
+                    write!(output, "{:indent$}{quoted}:", "").unwrap();
+                }
+                write_draft_yaml(output, value, indent + 1);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            output.push('\n');
+            for item in items {
+                write!(output, "{:indent$}-", "").unwrap();
+                write_draft_yaml(output, item, indent + 1);
+            }
+        }
+        Value::String(text) => {
+            output.push(' ');
+            write_yaml_string(output, text, indent);
+        }
+        _ => writeln!(output, " {value}").unwrap(),
+    }
+}
+
+pub(crate) fn write_yaml_string(output: &mut String, text: &str, indent: usize) {
+    let quoted = quote_yaml_string(text);
+    if !write_block_scalar(output, text, indent, quoted.len()) {
+        writeln!(output, "{quoted}").unwrap();
+    }
+}
+
+fn quote_yaml_string(text: &str) -> String {
+    struct YamlStringFormatter;
+
+    impl Formatter for YamlStringFormatter {
+        fn write_char_escape<W: Write + ?Sized>(
+            &mut self,
+            writer: &mut W,
+            escape: CharEscape,
+        ) -> std::io::Result<()> {
+            match escape {
+                CharEscape::Tab => writer.write_all(b"\t"),
+                CharEscape::AsciiControl(byte) => write!(writer, "\\x{byte:02x}"),
+                escape => CompactFormatter.write_char_escape(writer, escape),
+            }
+        }
+    }
+
+    let mut serializer = serde_json::Serializer::with_formatter(Vec::new(), YamlStringFormatter);
+    text.serialize(&mut serializer).unwrap();
+    String::from_utf8(serializer.into_inner()).unwrap()
+}
+
+fn printable_yaml_text(ch: char) -> bool {
+    (matches!(ch, '\n' | '\t' | '\u{0085}') || !ch.is_control())
+        && !matches!(ch, '\u{fffe}' | '\u{ffff}')
+}
+
+fn write_block_scalar(output: &mut String, text: &str, indent: usize, limit: usize) -> bool {
+    let lines = text.split_inclusive('\n');
+    let content_len = text.len() + lines.clone().filter(|line| *line != "\n").count() * indent;
+    let needs_newline = !text.is_empty() && !text.ends_with('\n');
+    if content_len + 4 + usize::from(needs_newline) > limit
+        || !text.chars().all(printable_yaml_text)
+    {
+        return false;
+    }
+    let chomp = if text.ends_with('\n') { '+' } else { '-' };
+    writeln!(output, "|1{chomp}").unwrap();
+    for line in lines {
+        if line == "\n" {
+            output.push('\n');
+        } else {
+            write!(output, "{:indent$}{line}", "").unwrap();
+        }
+        if !line.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    true
+}
+
+fn compact_text_patch(
+    path: &Path,
+    text: &str,
+    source: &str,
+    span: std::ops::Range<usize>,
+    block_mapping: bool,
+    budget: usize,
+) -> Option<String> {
+    let old = &source[span.clone()];
+    let before = source[..span.start].rsplit('\n').next().unwrap_or_default();
+    let after = &source[span.end..];
+    let was_block = old.starts_with(['|', '>']);
+    let next_line = after.starts_with(['\n', '\r']);
+    let mut key = before.trim_start_matches(' ');
+    while let Some(item) = key.strip_prefix("- ") {
+        key = item.trim_start_matches(' ');
+    }
+    let indent = before.len() - key.len() + 1;
+    if block_mapping
+        && before.trim_end().ends_with(':')
+        && (was_block || next_line || after.is_empty())
+    {
+        let mut block = String::new();
+        if write_block_scalar(&mut block, text, indent, budget + usize::from(next_line)) {
+            if was_block
+                && let Some((_, comment)) =
+                    old.lines().next().and_then(|header| header.split_once('#'))
+            {
+                block.insert_str(3, &format!(" #{comment}"));
+            }
+            if next_line {
+                block.pop();
+            }
+            if block.len() <= budget {
+                return Some(block);
+            }
+        }
+    }
+    let trivia = &old[old.trim_end().len()..];
+    let limit = budget.checked_sub(trivia.len())?;
+    if text.len() > limit || !text.chars().all(printable_yaml_text) {
+        return None;
+    }
+    let quoted_len = text.len() + text.bytes().filter(|byte| *byte == b'\'').count() + 2;
+
+    if quoted_len <= limit
+        && let Some(mut quoted) = folded_flow_scalar(text, indent, limit, true)
+    {
+        quoted.push_str(trivia);
+        return Some(quoted);
+    }
+    let mut plain = folded_flow_scalar(text, indent, limit, false)?;
+    // The parser checks both the flow syntax and the implicit type of a plain scalar.
+    let parsed = crate::collection::parse_yaml(path, &format!("[{plain}]")).ok()?;
+    let items = parsed.as_array()?;
+    if items.len() != 1 || items[0].as_str() != Some(text) {
+        return None;
+    }
+    plain.push_str(trivia);
+    Some(plain)
+}
+
+fn folded_flow_scalar(text: &str, indent: usize, limit: usize, quoted: bool) -> Option<String> {
+    let mut scalar = String::with_capacity(text.len());
+    if quoted {
+        scalar.push('\'');
+    }
+    let mut continuation = false;
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let more = lines.peek().is_some();
+        // YAML flow folding trims spaces and tabs next to physical line breaks.
+        if (continuation && line.starts_with([' ', '\t'])) || (more && line.ends_with([' ', '\t']))
+        {
+            return None;
+        }
+        if continuation && (!line.is_empty() || !more) {
+            if scalar.len() + indent > limit {
+                return None;
+            }
+            write!(scalar, "{:indent$}", "").unwrap();
+        }
+        if quoted {
+            scalar.push_str(&line.replace('\'', "''"));
+        } else {
+            scalar.push_str(line);
+        }
+        if more {
+            // One extra physical break per run preserves the logical line breaks.
+            if !continuation || !line.is_empty() {
+                scalar.push('\n');
+            }
+            scalar.push('\n');
+            continuation = true;
+        }
+        if scalar.len() > limit {
+            return None;
+        }
+    }
+    if quoted {
+        scalar.push('\'');
+    }
+    (scalar.len() <= limit).then_some(scalar)
 }
 
 fn allowed(kind: DocumentKind, path: &[String]) -> bool {
@@ -671,7 +1007,16 @@ pub async fn create_request_with_edits(
         serde_json::to_string(&method).unwrap(),
         serde_json::to_string(url.trim()).unwrap()
     );
-    create_request_from_source(root, folder, name, file_name, source, edits, true).await
+    create_request_from_source(
+        root,
+        folder,
+        name,
+        file_name,
+        move |path| Document::from_yaml(path, source),
+        edits,
+        true,
+    )
+    .await
 }
 
 /// Save the complete configuration of an untitled or recovered request.
@@ -681,9 +1026,26 @@ pub async fn create_request_from_draft(
     name: String,
     value: Value,
 ) -> Result<Document> {
-    let source = serde_json::to_string(&value)
-        .map_err(|_| Error::config(&root, "request", "Invalid draft"))?;
-    create_request_from_source(root, folder, name, String::new(), source, vec![], false).await
+    create_request_from_draft_with_edits(root, folder, name, value, vec![]).await
+}
+
+pub async fn create_request_from_draft_with_edits(
+    root: PathBuf,
+    folder: String,
+    name: String,
+    value: Value,
+    edits: Vec<FieldEdit>,
+) -> Result<Document> {
+    create_request_from_source(
+        root,
+        folder,
+        name,
+        String::new(),
+        move |path| Document::from_request_draft(path, value, &edits),
+        vec![],
+        false,
+    )
+    .await
 }
 
 async fn create_request_from_source(
@@ -691,7 +1053,7 @@ async fn create_request_from_source(
     folder: String,
     name: String,
     file_name: String,
-    source: String,
+    source: impl FnOnce(PathBuf) -> Result<Document> + Send + 'static,
     mut edits: Vec<FieldEdit>,
     validate_new: bool,
 ) -> Result<Document> {
@@ -720,10 +1082,7 @@ async fn create_request_from_source(
             file_name
         };
         request_name(&root, &name, &file_name)?;
-        let doc = Document::from_yaml(
-            directory_within(&root, &folder)?.join(format!("{file_name}.yml")),
-            source,
-        )?;
+        let doc = source(directory_within(&root, &folder)?.join(format!("{file_name}.yml")))?;
         let method = doc.value()["http"]["method"]
             .as_str()
             .ok_or_else(|| doc.error("method", "Invalid HTTP method"))?;

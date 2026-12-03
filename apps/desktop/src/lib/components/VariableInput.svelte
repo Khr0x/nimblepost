@@ -5,7 +5,7 @@
   import type { HTMLInputAttributes } from 'svelte/elements';
   import { Input } from '$lib/components/ui/input';
   import { Button } from '$lib/components/ui/button';
-  import { isVariablePlaceholder, urlHighlightParts } from '$lib/features/requests/url-completion';
+  import { isVariablePlaceholder, placeholderName, urlHighlightParts, variablePlaceholderPattern } from '$lib/features/requests/url-completion';
 
   let { ref = $bindable(null), value = '', type = 'text', disabled = false, variables = [], onvariableedit, class: className = '', ...props }: Omit<HTMLInputAttributes, 'value' | 'type' | 'files'> & {
     ref?: HTMLInputElement | null; value?: string; type?: 'text' | 'password'; variables?: VariablePreview[];
@@ -91,8 +91,9 @@
         if (event.key === 'Escape' && hovered) { hovered = null; event.preventDefault(); event.stopPropagation(); }
         else if (event.altKey && event.key === 'ArrowDown') {
           const cursor = ref?.selectionStart ?? 0;
-          const match = Array.from(value.matchAll(/\{\{[ \t]*([\w.-]+)[ \t]*\}\}/g)).find(match => cursor >= match.index! && cursor <= match.index! + match[0].length);
-          const span = Array.from(ref?.parentElement?.querySelectorAll<HTMLElement>('[data-variable]') ?? []).find(node => node.dataset.variable === match?.[1]);
+          const match = Array.from(value.matchAll(variablePlaceholderPattern)).find(match => cursor >= match.index! && cursor <= match.index! + match[0].length);
+          const name = match && placeholderName(match[0]);
+          const span = Array.from(ref?.parentElement?.querySelectorAll<HTMLElement>('[data-variable]') ?? []).find(node => node.dataset.variable === name);
           if (span) { event.preventDefault(); showVariable(span); void tick().then(() => document.getElementById(tooltipId)?.focus()); }
         }
         else props.onkeydown?.(event);

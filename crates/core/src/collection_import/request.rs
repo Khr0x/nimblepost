@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use reqwest::{Method, Url, header::HeaderValue};
 use serde_json::{Value, json};
 
 use super::{
-    Converter, GENERATED_SECRET_PREFIX, credential_key, row_enabled, scope_issue,
+    Converter, GENERATED_SECRET_PREFIX, UrlVariableKind, credential_key, row_enabled, scope_issue,
     supported_variable, validate_header_name,
 };
 use crate::collection::nonempty;
@@ -12,6 +12,8 @@ use crate::collection::nonempty;
 type Converted<T> = Result<T, &'static str>;
 const QUERY_MISMATCH: &str =
     "The URL and its query rows disagree. Review the export before importing this request.";
+const VALUELESS_QUERY: &str =
+    "A query key without an equals sign cannot be represented as a query row.";
 const BAD_TEMPLATE: &str = "A placeholder is dynamic, malformed, or unsupported.";
 
 // Classification also covers scopes and requests that conversion later skips.
@@ -83,6 +85,17 @@ pub(super) fn classify_credentials(request: &Value, secrets: &mut BTreeSet<Strin
     {
         classify_slots(userinfo, secrets);
     }
+    for host in url["host"].as_str().into_iter().chain(
+        url["host"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    ) {
+        if let Some((userinfo, _)) = host.rsplit_once('@') {
+            classify_slots(userinfo, secrets);
+        }
+    }
     if let Some(auth) = url["auth"].as_object() {
         for field in ["user", "username", "password"] {
             if let Some(text) = auth.get(field).and_then(Value::as_str) {
@@ -135,7 +148,7 @@ pub(super) fn convert(
         request_id: scan.preview.items.len() + 1,
         generated: 0,
     };
-    let (url, params) = result.url(url)?;
+    let (url, params) = result.url(url, |name| scan.url_variable(&variables, name))?;
     let headers = result.headers(&request["header"])?;
     let body = body(&request["body"])?;
     let auth = result.auth(
@@ -180,8 +193,8 @@ impl RequestConverter {
     fn credential(&mut self, original: &str) -> Converted<String> {
         substitute_slots(
             original,
-            "np-value",
-            |name| {
+            |out, name| {
+                out.push_str("np-value");
                 self.secrets.insert(name.into());
             },
             false,
@@ -237,34 +250,48 @@ impl RequestConverter {
             .collect()
     }
 
-    fn url(&mut self, input: &Value) -> Converted<(String, Vec<Value>)> {
+    fn url(
+        &mut self,
+        input: &Value,
+        variable_kind: impl Fn(&str) -> UrlVariableKind,
+    ) -> Converted<(String, Vec<Value>)> {
         let raw = input
             .as_str()
             .or_else(|| input["raw"].as_str())
-            .ok_or("Use an HTTP or HTTPS URL with a raw value.")?;
-        if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains(['#', '\\']) {
-            return Err("The URL contains unsupported characters or a fragment.");
-        }
+            .filter(|value| !value.is_empty());
         if nonempty(&input["variable"]) || nonempty(&input["auth"]) {
             return Err("URL path variables and embedded credentials cannot be imported.");
         }
-        let (base, raw_query) = raw
-            .split_once('?')
-            .map_or((raw, None), |(base, query)| (base, Some(query)));
-        let mut example = sample(base, false)?;
+        if nonempty(&input["hash"])
+            || raw.is_some_and(|value| {
+                value.chars().any(char::is_control) || value.contains(['#', '\\'])
+            })
+        {
+            return Err("The URL contains unsupported characters or a fragment.");
+        }
+        let (raw_base, raw_query) = raw.map_or((None, None), |raw| {
+            raw.split_once('?')
+                .map_or((Some(raw), None), |(base, query)| (Some(base), Some(query)))
+        });
+        let structured_base = structured_url_base(input, raw_base, &variable_kind)?;
+        if structured_base.is_some() && raw_query.is_some() && input["query"].is_null() {
+            return Err(QUERY_MISMATCH);
+        }
+        let base = match (raw_base, structured_base.as_deref()) {
+            (Some(raw), Some(structured)) if !matching_url_bases(raw, structured) => {
+                return Err(
+                    "The raw and structured URL destinations disagree. Review the export before importing this request.",
+                );
+            }
+            (_, Some(structured)) => structured,
+            (Some(raw), None) => raw,
+            (None, None) => {
+                return Err("Use an HTTP or HTTPS URL with a raw value or structured host.");
+            }
+        };
+        let example = sample_url(base)?;
         if example.chars().any(char::is_whitespace) {
             return Err("The URL contains unsupported whitespace.");
-        }
-        if let Some(end) = base
-            .strip_prefix("{{")
-            .and_then(|tail| tail.find("}}"))
-            .map(|end| end + 4)
-        {
-            if !base[end..].contains("://") {
-                example.replace_range(.."np-value".len(), "https://postman.invalid");
-            } else if base[end..].starts_with("://") {
-                example.replace_range(.."np-value".len(), "https");
-            }
         }
         let parsed = Url::parse(&example)
             .map_err(|_| "Use an absolute HTTP or HTTPS URL or an HTTP base URL variable.")?;
@@ -296,7 +323,12 @@ impl RequestConverter {
                 .iter()
                 .position(|row| row.encoded_value().contains("{{") || credential_key(&row.name))
             else {
-                return Ok((raw.to_owned(), vec![]));
+                let url = if let Some(query) = raw_query {
+                    format!("{base}?{query}")
+                } else {
+                    base.to_owned()
+                };
+                return Ok((url, vec![]));
             };
             let mut url = base.to_owned();
             for (index, row) in raw_rows[..first].iter().enumerate() {
@@ -306,6 +338,7 @@ impl RequestConverter {
             }
             let mut params = Vec::new();
             for row in &raw_rows[first..] {
+                row.require_value()?;
                 let value = if credential_key(&row.name) {
                     // An encoded credential literal gets a fresh secret declaration.
                     row.encoded_value()
@@ -338,9 +371,15 @@ impl RequestConverter {
                     .next()
                     .filter(|pair| pair.matches(name, value))
                     .ok_or(QUERY_MISMATCH)?;
+                if enabled {
+                    pair.require_value()?;
+                }
                 params.push(self.query(&pair.name, pair.param_value()?, enabled)?);
             } else {
                 // Without a matching raw field, the structured text is authoritative.
+                if enabled && row["value"].is_null() {
+                    return Err(VALUELESS_QUERY);
+                }
                 params.push(self.query(name, value, enabled)?);
             }
         }
@@ -481,6 +520,13 @@ struct RawQueryPair<'a> {
 }
 
 impl RawQueryPair<'_> {
+    fn require_value(&self) -> Converted<()> {
+        if !self.raw.contains('=') {
+            return Err(VALUELESS_QUERY);
+        }
+        Ok(())
+    }
+
     fn encoded_value(&self) -> &str {
         self.raw.split_once('=').map_or("", |(_, value)| value)
     }
@@ -494,9 +540,24 @@ impl RawQueryPair<'_> {
         let matches_field = |field: &str, decoded: &str| {
             field == decoded || decode_query_field(field).is_ok_and(|text| text == decoded)
         };
-        matches_field(name, &self.name)
-            && matches_field(value, &self.value)
+        if !matches_field(name, &self.name) {
+            return false;
+        }
+        if matches_field(value, &self.value)
             && (value == self.value || param_value(value, &self.value).is_ok())
+        {
+            return true;
+        }
+        // Compare real slots without treating percent-encoded literal braces as slots.
+        let Ok(raw) = self.param_value().and_then(normalized_slots) else {
+            return false;
+        };
+        normalized_slots(value).is_ok_and(|direct| raw == direct)
+            || decode_query_field(value).is_ok_and(|decoded| {
+                param_value(value, &decoded)
+                    .and_then(normalized_slots)
+                    .is_ok_and(|structured| raw == structured)
+            })
     }
 }
 
@@ -541,14 +602,265 @@ fn literal_query_key(name: &str) -> Converted<()> {
     Ok(())
 }
 
+fn structured_url_base(
+    input: &Value,
+    raw_base: Option<&str>,
+    variable_kind: impl Fn(&str) -> UrlVariableKind,
+) -> Converted<Option<String>> {
+    if ["host", "protocol", "port", "path"]
+        .iter()
+        .all(|field| input[*field].is_null())
+    {
+        return Ok(None);
+    }
+    let host = match &input["host"] {
+        Value::String(host) => host.clone(),
+        Value::Array(labels) => labels
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("Use strings for the URL host labels.")?
+            .join("."),
+        _ => return Err("The structured URL needs a host."),
+    };
+    if host.is_empty()
+        || host.contains(['/', '?', '#', '@', '\\'])
+        || (host.contains(':') && !(host.starts_with('[') && host.ends_with(']')))
+    {
+        return Err("Use a URL host without embedded credentials, port or path.");
+    }
+    let protocol = optional_url_text(&input["protocol"])?;
+    let protocol = protocol.strip_suffix("://").unwrap_or(protocol);
+    if !protocol.is_empty()
+        && !protocol.eq_ignore_ascii_case("http")
+        && !protocol.eq_ignore_ascii_case("https")
+        && url_variable_name(protocol).is_none()
+    {
+        return Err("The structured URL needs an HTTP or HTTPS protocol.");
+    }
+    let port = optional_url_text(&input["port"])?;
+    if port.contains([':', '/', '?', '#', '@', '\\']) {
+        return Err("The URL port must be numeric or use variables.");
+    }
+    let path = match &input["path"] {
+        Value::String(path) => path.strip_prefix('/').unwrap_or(path).to_owned(),
+        Value::Array(segments) => segments
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("Use literal strings for URL path segments.")?
+            .join("/"),
+        Value::Null => String::new(),
+        _ => return Err("The structured URL path is invalid."),
+    };
+    if path.contains(['?', '#', '\\']) {
+        return Err("Use a URL path without query or fragment delimiters.");
+    }
+    let mut url = if protocol.is_empty()
+        && let Some(name) = url_variable_name(&host)
+    {
+        match variable_kind(name) {
+            UrlVariableKind::Base => host,
+            UrlVariableKind::Host => format!("http://{host}"),
+            UrlVariableKind::Unknown
+                if raw_base.is_some_and(|raw| {
+                    raw.strip_prefix("{{")
+                        .and_then(|tail| tail.split_once("}}"))
+                        .is_some_and(|(slot, _)| slot.trim() == name)
+                }) =>
+            {
+                host
+            }
+            UrlVariableKind::Unknown => format!("http://{host}"),
+            UrlVariableKind::HostWithPath | UrlVariableKind::Invalid => {
+                return Err("The URL host variable needs a hostname or an HTTP or HTTPS base URL.");
+            }
+        }
+    } else if protocol.is_empty() {
+        format!("http://{host}")
+    } else {
+        format!("{protocol}://{host}")
+    };
+    if !port.is_empty() {
+        url.push(':');
+        url.push_str(port);
+    }
+    if !path.is_empty()
+        || matches!(&input["path"], Value::String(text) if text == "/")
+        || input["path"]
+            .as_array()
+            .is_some_and(|segments| !segments.is_empty())
+    {
+        url.push('/');
+        url.push_str(&encode_template_spaces(&path));
+    }
+    if url.chars().any(char::is_control) {
+        return Err("The URL contains unsupported characters or a fragment.");
+    }
+    Ok(Some(url))
+}
+
+fn url_variable_name(text: &str) -> Option<&str> {
+    text.strip_prefix("{{")
+        .and_then(|name| name.strip_suffix("}}"))
+        .map(str::trim)
+        .filter(|name| supported_variable(name))
+}
+
+fn encode_template_spaces(template: &str) -> Cow<'_, str> {
+    if !template.contains(' ') {
+        return Cow::Borrowed(template);
+    }
+    let mut encoded = String::with_capacity(template.len());
+    for part in template.split_inclusive("}}") {
+        let (literal, slot) = part
+            .split_once("{{")
+            .map_or((part, None), |(literal, slot)| (literal, Some(slot)));
+        encoded.push_str(&literal.replace(' ', "%20"));
+        if let Some(slot) = slot {
+            encoded.push_str("{{");
+            encoded.push_str(slot);
+        }
+    }
+    Cow::Owned(encoded)
+}
+
+fn optional_url_text(value: &Value) -> Converted<&str> {
+    value
+        .as_str()
+        .or_else(|| value.is_null().then_some(""))
+        .ok_or("Use strings for the URL protocol and port.")
+}
+
+fn matching_url_bases(raw: &str, structured: &str) -> bool {
+    let (Ok(raw), Ok(structured)) = (normalized_url_base(raw), normalized_url_base(structured))
+    else {
+        return false;
+    };
+    raw == structured
+        || (structured.starts_with("http://")
+            && !raw.starts_with(['/', '{'])
+            && url_scheme(&raw).is_none()
+            && normalized_url_base(&format!("http://{raw}")).is_ok_and(|raw| raw == structured))
+        || (!raw.contains(['{', '}'])
+            && !structured.contains(['{', '}'])
+            && Url::parse(&raw)
+                .ok()
+                .zip(Url::parse(&structured).ok())
+                .is_some_and(|(a, b)| a == b))
+}
+
+fn url_scheme(base: &str) -> Option<(&str, &str)> {
+    base.split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'))
+}
+
+fn host_and_port(authority: &str) -> (&str, Option<&str>) {
+    authority
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.contains(['@', ']']))
+        .map_or((authority, None), |(host, port)| (host, Some(port)))
+}
+
+fn normalized_url_base(base: &str) -> Converted<String> {
+    let base = normalized_slots(&encode_template_spaces(base))?;
+    let Some((scheme, rest)) = url_scheme(&base) else {
+        return Ok(base);
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return Ok(base);
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    let path = &rest[authority.len()..];
+    if let Some(slot) = authority.find("{{") {
+        // A runtime value can supply a path or query, even when its declared value is a hostname.
+        return Ok(format!(
+            "{scheme}://{}{}",
+            rest[..slot].to_ascii_lowercase(),
+            &rest[slot..]
+        ));
+    }
+    if !authority.contains('@')
+        && let Ok(origin) = Url::parse(&format!("{scheme}://{authority}"))
+    {
+        let origin = origin.as_str().trim_end_matches('/');
+        if !path.contains(['{', '}'])
+            && let Ok(url) = Url::parse(&format!("{origin}{path}"))
+        {
+            return Ok(url.into());
+        }
+        return Ok(format!("{origin}{path}"));
+    }
+    Ok(base)
+}
+
+fn normalized_slots(text: &str) -> Converted<String> {
+    substitute_slots(
+        text,
+        |out, name| {
+            out.push_str("{{");
+            out.push_str(name);
+            out.push_str("}}");
+        },
+        false,
+    )
+}
+
+fn sample_url(base: &str) -> Converted<String> {
+    let mut candidate = base.to_owned();
+    if let Some((name, tail)) = base
+        .strip_prefix("{{")
+        .and_then(|rest| rest.split_once("}}"))
+    {
+        if !supported_variable(name.trim()) {
+            return Err(BAD_TEMPLATE);
+        }
+        if tail.starts_with("://") {
+            candidate = format!("https{tail}");
+        } else if tail
+            .split_once("://")
+            .is_none_or(|(before, _)| before.contains('/'))
+        {
+            candidate = format!("https://postman.invalid{tail}");
+        }
+    }
+    if let Some((_, rest)) = candidate.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        let (host, port) = host_and_port(authority);
+        let start = candidate.len() - rest.len();
+        let end = start + authority.len();
+        let host_end = start + host.len();
+        let last_label = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+        // A numeric final label is parsed as IPv4, so an alphabetic stand-in would make it invalid.
+        let numeric_host = (host.contains("{{")
+            && !host.contains('@')
+            && !last_label.is_empty()
+            && last_label.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| substitute_slots(host, |out, _| out.push('1'), false))
+        .transpose()?;
+        if let Some(port) = port.filter(|port| port.contains("{{")) {
+            let numeric = substitute_slots(port, |out, _| out.push('0'), false)?;
+            if !numeric.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("The URL port must be numeric or use variables.");
+            }
+            // The actual port is range-checked after interpolation at send time.
+            candidate.replace_range(end - port.len()..end, "1");
+        }
+        if let Some(host) = numeric_host {
+            candidate.replace_range(start..host_end, &host);
+        }
+    }
+    sample(&candidate, false)
+}
+
 fn sample(text: &str, body: bool) -> Converted<String> {
-    substitute_slots(text, "np-value", |_| {}, body)
+    substitute_slots(text, |out, _| out.push_str("np-value"), body)
 }
 
 fn substitute_slots(
     mut text: &str,
-    replacement: &str,
-    mut visit: impl FnMut(&str),
+    mut slot: impl FnMut(&mut String, &str),
     allow_closing_braces: bool,
 ) -> Converted<String> {
     let mut out = String::with_capacity(text.len());
@@ -561,9 +873,8 @@ fn substitute_slots(
         if !supported_variable(name) {
             return Err(BAD_TEMPLATE);
         }
-        visit(name);
         out.push_str(before);
-        out.push_str(replacement);
+        slot(&mut out, name);
         text = remainder;
     }
     if !allow_closing_braces && text.contains("}}") {

@@ -16,13 +16,15 @@
   import { indexGitDiff } from './git-diff';
   import { TREE_ROW_HEIGHT } from './tree';
 
-  let { id, collection, filesVersion, hasDraft, hasCheckoutDraft, oncheckout, hidden, blocked, operating = $bindable(false) }: {
+  let { id, collection, filesVersion, hasDraft, gitDraftFiles, oncheckout, onindexchange, hidden, blocked, repoRoot = $bindable(null), operating = $bindable(false) }: {
     id: string;
     collection: Collection;
     filesVersion: number;
     hasDraft: (paths: string[]) => boolean;
-    hasCheckoutDraft: (repo: string) => boolean;
+    gitDraftFiles: string[];
     oncheckout: (repo: string, reloadCollections: boolean) => void;
+    onindexchange: (repo: string) => void;
+    repoRoot: string | null;
     hidden: boolean;
     blocked: boolean;
     operating?: boolean;
@@ -58,6 +60,8 @@
   let refreshing = $state(false);
   let cancelling = $state(false);
   let observedVersion = $state(-1);
+  let observedDrafts = $state('');
+  const draftKey = $derived(JSON.stringify(gitDraftFiles));
   let confirmation = $state<{ action: GitAction; text: string } | null>(null);
   let pushConfirmation = $state<{ branch: string; action: PushAction } | null>(null);
   let deleteConfirmation = $state<{ base: string; action: DeleteBranchAction } | null>(null);
@@ -104,7 +108,8 @@
   const canCommit = $derived(commitReady && operation === null);
   const gitBusy = $derived(!available || operation !== null);
   const branchBlock = $derived(status?.sync?.worktreeBlock?.message ?? status?.mutationBlock?.message ?? null);
-  const draftBlock = $derived(status && hasCheckoutDraft(status.repoRoot) ? 'Save your drafts in this repository before switching branches or pulling.' : null);
+  const draftBlock = $derived(observedDrafts !== draftKey ? 'Checking drafts in this repository…'
+    : status?.hasCheckoutDrafts ? 'Save your drafts in this repository before switching branches or pulling.' : null);
   const switchBlock = $derived(branchBlock ?? draftBlock);
   const remoteBlock = $derived(status?.sync?.remoteBlock?.message ?? (status?.sync ? null : 'Refresh Git status to load remotes.'));
   const upstream = $derived(status?.sync?.upstream);
@@ -274,7 +279,7 @@
 
   $effect(() => {
     const filesChanged = filesVersion !== observedVersion;
-    if ((!refreshOnFocus && !filesChanged) || hidden || operation !== null || blocked || confirmation || pushConfirmation || deleteConfirmation) return;
+    if ((!refreshOnFocus && !filesChanged && observedDrafts === draftKey) || hidden || operation !== null || blocked || confirmation || pushConfirmation || deleteConfirmation) return;
     const timer = setTimeout(() => {
       refreshOnFocus = false;
       void perform({ kind: 'status' }, { automatic: true });
@@ -282,9 +287,11 @@
     return () => clearTimeout(timer);
   });
 
-  function updateStatus(next: GitStatus | null, version: number) {
+  function updateStatus(next: GitStatus | null, version: number, checkedDrafts: string) {
+    if (next) repoRoot = next.repoRoot;
     status = next ? { ...next, sync: next.sync ?? status?.sync ?? null } : null;
     observedVersion = version;
+    observedDrafts = checkedDrafts;
   }
 
   function refreshPreview(next: GitStatus): DiffAction | undefined {
@@ -303,6 +310,7 @@
   async function perform(action: GitAction, { keepDiff = false, automatic = false } = {}) {
     if (operation !== null || blocked) return;
     const version = filesVersion;
+    const checkedDrafts = draftKey;
     const id = nextGitOperationId();
     operation = id;
     const syncAction = action.kind === 'switchBranch' || action.kind === 'deleteBranch' || action.kind === 'fetch'
@@ -322,19 +330,20 @@
     if (action.kind === 'diff' && !keepDiff) preview = { path: action.path, side: action.side };
     let reloadDiff: DiffAction | undefined;
     try {
-      const result = await api.git(collection.root, id, action);
+      const result = await api.git(collection.root, id, action, action.kind === 'diff' ? [] : gitDraftFiles);
       if (disposed || (action.kind === 'status' && version !== filesVersion)) return;
       if (result.kind === 'status') {
-        updateStatus(result.status, version);
+        updateStatus(result.status, version, checkedDrafts);
         reloadDiff = refreshPreview(result.status);
       }
       if (result.kind === 'diff' && action.kind === 'diff' && version === filesVersion && !queuedDiff) {
         preview = { path: action.path, side: action.side, result };
       }
       if (result.kind === 'mutation') {
+        if (repo && result.effect !== 'notApplied') onindexchange(repo);
         const unchanged = result.effect === 'notApplied' && result.status?.revision === status?.revision;
         const keepReview = version === filesVersion && (result.selectionStable || unchanged);
-        updateStatus(result.effect === 'unknown' ? null : result.status, version);
+        updateStatus(result.effect === 'unknown' ? null : result.status, version, checkedDrafts);
         const review = preview;
         const reviewed = status?.entries.find(entry => entry.path === review?.path);
         if (!keepReview || result.issue?.code === 'stale-state' || !status || !review?.result || !reviewed || reviewed.blockedReason || reviewed.conflict) {
@@ -356,7 +365,7 @@
         }
       }
       if (result.kind === 'sync') {
-        updateStatus(result.status, version);
+        updateStatus(result.status, version, checkedDrafts);
         if (result.worktreeChanged && repo) {
           oncheckout(repo, !result.status || result.status.headOid !== previousHead);
           reloadDiff = result.status ? refreshPreview(result.status) : undefined;
@@ -383,7 +392,7 @@
         return;
       }
       if (action.kind === 'status' || revisionChanged) {
-        updateStatus(null, version);
+        updateStatus(null, version, checkedDrafts);
         preview = null;
       }
       if (keepDiff) preview = null;

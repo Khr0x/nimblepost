@@ -9,6 +9,79 @@ struct Fixture {
     executable: PathBuf,
 }
 
+#[tokio::test]
+async fn checkout_drafts_use_the_nearest_repository() {
+    let fixture = Fixture::new();
+    fixture.write("request.yml", b"main");
+    fs::write(
+        fixture.root.join(".gitignore"),
+        b"collection/independent/\n",
+    )
+    .unwrap();
+    fixture.git(&["add", "."]);
+    fixture.git(&["commit", "-qm", "Initial"]);
+    fixture.git(&["branch", "next"]);
+    fixture.git(&["init", "-q", "-b", "main", "collection/independent"]);
+    let independent = fixture.collection.join("independent");
+    let nested_file = independent.join("request.yml");
+    let drafts = [fixture.collection.join("request.yml"), nested_file.clone()];
+    let mut reply = fixture.root_call(Action::Status).await.unwrap();
+    reply.set_checkout_drafts(std::slice::from_ref(&nested_file));
+    assert!(matches!(&reply, Reply::Status { status } if !status.has_checkout_drafts));
+    reply.set_checkout_drafts(&drafts);
+    let Reply::Status { status } = reply else {
+        panic!("expected status");
+    };
+    assert!(status.has_checkout_drafts);
+
+    let mut child = execute(&independent, Action::Status, CancellationToken::new(), &[])
+        .await
+        .unwrap();
+    child.set_checkout_drafts(&drafts);
+    assert!(matches!(child, Reply::Status { status } if status.has_checkout_drafts));
+    let error = execute(
+        &independent,
+        Action::Pull {
+            revision: String::new(),
+        },
+        CancellationToken::new(),
+        std::slice::from_ref(&nested_file),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "checkout-drafts");
+
+    let switch = || Action::SwitchBranch {
+        branch: "next".into(),
+        create: false,
+        revision: status.sync_revision.clone(),
+    };
+    for action in [
+        switch(),
+        Action::Pull {
+            revision: status.sync_revision.clone(),
+        },
+    ] {
+        let error = execute(&fixture.root, action, CancellationToken::new(), &drafts)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "checkout-drafts");
+    }
+    let reply = execute(
+        &fixture.root,
+        switch(),
+        CancellationToken::new(),
+        &[nested_file],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reply, Reply::Sync { issue: None, .. }));
+    assert_eq!(
+        fixture.git(&["branch", "--show-current"]).trim_ascii(),
+        b"next"
+    );
+}
+
 impl Fixture {
     fn new() -> Self {
         let temporary = tempfile::tempdir().unwrap();

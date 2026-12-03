@@ -33,12 +33,19 @@ pub(super) fn convert(
         cancel,
     )?;
     let local = parameters(documents, &node.file, &node.value["parameters"], cancel)?;
-    let mut all = inherited;
+    let mut all = Vec::with_capacity(inherited.len() + local.len());
+    let mut positions = BTreeMap::new();
+    for (key, value) in inherited {
+        check_cancel(cancel)?;
+        positions.insert(key, all.len());
+        all.push(value);
+    }
     for (key, value) in local {
-        if let Some((_, previous)) = all.iter_mut().find(|(candidate, _)| *candidate == key) {
-            *previous = value;
+        check_cancel(cancel)?;
+        if let Some(&position) = positions.get(&key) {
+            all[position] = value;
         } else {
-            all.push((key, value));
+            all.push(value);
         }
     }
     let mut parts = Parts {
@@ -49,7 +56,7 @@ pub(super) fn convert(
         secrets: vec![],
         warnings: BTreeSet::new(),
     };
-    for (_, parameter) in &all {
+    for parameter in &all {
         parts.add_parameter(documents, parameter, cancel)?;
     }
     let route = route(&operation.route, &parts.paths)?;

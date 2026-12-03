@@ -1,7 +1,7 @@
 use nimblepost_core::{
     CancellationToken, Document, DocumentKind, Error, ExecutionContext, FieldEdit,
-    collection_index, create_environment, load_environment, load_request, read_collection_request,
-    run_request, save_document,
+    collection_index, create_environment, load_environment, load_request, prepare,
+    read_collection_request, run_request, save_document,
 };
 use serde_json::json;
 use tokio::{
@@ -126,6 +126,192 @@ async fn bundled_requests_keep_index_order_and_edit_only_the_selected_node() {
         200
     );
     wire.await.unwrap();
+}
+
+#[tokio::test]
+async fn opens_edits_and_saves_large_bundled_requests_with_compact_yaml() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("opencollection.yml");
+    let mut body = "\"".repeat(4_250_000);
+    body.insert(2_000_000, '\u{2028}');
+    let source = format!(
+        "opencollection: 1.0.0\ninfo: {{name: Bundle}}\nbundled: true\nitems:\n - info: {{type: http, name: Large, seq: 9007199254740993}}\n   http:\n    method: POST\n    url: http://localhost/items\n    body:\n     type: text\n     data: |-\n      {body}\n # keep this sibling comment\n - info: {{type: http, name: Neighbor}}\n   http: {{method: GET, url: 'http://localhost/neighbor'}}\n"
+    );
+    let max_bytes = 8 * 1024 * 1024;
+    assert!(source.len() < max_bytes);
+    std::fs::write(&file, &source).unwrap();
+
+    let original = read_collection_request(&root, "00001.yml".as_ref())
+        .await
+        .unwrap();
+    assert_eq!(original.file_path(), file);
+    assert!(original.value().to_string().len() > max_bytes);
+    assert_eq!(original.value()["http"]["body"]["data"], body);
+    assert_eq!(original.value()["info"]["seq"], 9_007_199_254_740_993_u64);
+    let loaded = load_request(&root, "00001.yml", None).await.unwrap();
+    assert_eq!(loaded.request.value(), original.value());
+    prepare(&loaded, &ExecutionContext::default()).unwrap();
+
+    let edited = original
+        .edited(
+            DocumentKind::HttpRequest,
+            &[
+                FieldEdit {
+                    path: vec!["http".into(), "url".into()],
+                    value: Some(json!("http://localhost/edited")),
+                },
+                FieldEdit {
+                    path: vec!["info".into(), "name".into()],
+                    value: Some(json!("Renamed")),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(edited.value()["http"]["body"]["data"], body);
+    let saved = save_document(original, edited).await.unwrap();
+    let reopened = read_collection_request(&root, "00001.yml".as_ref())
+        .await
+        .unwrap();
+    assert!(saved.same_revision(&reopened));
+    assert_eq!(saved.value(), reopened.value());
+    assert_eq!(reopened.value()["http"]["url"], "http://localhost/edited");
+    assert_eq!(reopened.value()["info"]["name"], "Renamed");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        source.replace("name: Large", "name: \"Renamed\"").replace(
+            "url: http://localhost/items",
+            "url: \"http://localhost/edited\""
+        )
+    );
+
+    let edited_body = format!("{body}X\n  last line\n\n");
+    let edited = reopened
+        .edited(
+            DocumentKind::HttpRequest,
+            &[FieldEdit {
+                path: vec!["http".into(), "body".into(), "data".into()],
+                value: Some(json!(edited_body)),
+            }],
+        )
+        .unwrap();
+    let saved = save_document(reopened, edited).await.unwrap();
+    let after = read_collection_request(&root, "00001.yml".as_ref())
+        .await
+        .unwrap();
+    assert!(saved.same_revision(&after));
+    assert_eq!(after.value()["http"]["body"]["data"], edited_body);
+    assert_eq!(after.value()["http"]["url"], "http://localhost/edited");
+    let physical = std::fs::read_to_string(&file).unwrap();
+    assert!(physical.len() < max_bytes);
+    assert_eq!(
+        physical
+            .split_once("# keep this sibling comment")
+            .unwrap()
+            .1,
+        source.split_once("# keep this sibling comment").unwrap().1,
+    );
+
+    let oversized = " ".repeat(max_bytes - source.len() + 1);
+    std::fs::write(&file, source + &oversized).unwrap();
+    assert!(
+        load_request(&root, "00001.yml", None)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("File exceeds 8 MiB")
+    );
+}
+
+#[tokio::test]
+async fn saves_large_multiline_body_inside_a_bundled_flow_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("opencollection.yml");
+    let body = "\"".repeat(4_250_000);
+    let prefix = "opencollection: 1.0.0\ninfo: {name: Flow}\nbundled: true\nitems:\n - info: {type: http, name: Large}\n   http: {method: POST, url: http://localhost/large, body: {type: text, data: ";
+    let suffix = "}} # keep inline comment\n # keep neighboring comment\n - info: {type: http, name: Neighbor}\n   http: {method: GET, url: http://localhost/neighbor}\n";
+    let physical = |scalar: &str| format!("{prefix}{scalar}{suffix}");
+    std::fs::write(&file, physical(&format!("'{body}'"))).unwrap();
+    let original = read_collection_request(&root, "00001.yml".as_ref())
+        .await
+        .unwrap();
+    let new_body = format!("\n{body}\n\nIt's still the same body.\n\n");
+    let equivalent = physical(&format!(
+        "'\n\n    {body}\n\n\n    It''s still the same body.\n\n\n    '"
+    ));
+    assert!(equivalent.len() < 8 * 1024 * 1024);
+    let reference = Document::from_yaml(&file, equivalent).unwrap();
+    assert_eq!(
+        reference.value()["items"][0]["http"]["body"]["data"],
+        new_body
+    );
+    let edited = original
+        .edited(
+            DocumentKind::HttpRequest,
+            &[FieldEdit {
+                path: vec!["http".into(), "body".into(), "data".into()],
+                value: Some(json!(new_body)),
+            }],
+        )
+        .unwrap();
+    let saved = save_document(original, edited).await.unwrap();
+    let reopened = load_request(&root, "00001.yml", None).await.unwrap();
+    assert_eq!(reopened.request.value()["http"]["body"]["data"], new_body);
+    assert!(saved.same_revision(&reopened.request));
+    prepare(&reopened, &ExecutionContext::default()).unwrap();
+    let result = std::fs::read_to_string(&file).unwrap();
+    assert!(result.len() < 8 * 1024 * 1024);
+    assert!(result.starts_with(prefix) && result.ends_with(suffix));
+}
+
+#[tokio::test]
+async fn saves_large_plain_flow_body_when_both_quoted_forms_exceed_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("opencollection.yml");
+    let body = format!("prefix-{}", "\"'".repeat(3_000_000));
+    let prefix = "opencollection: 1.0.0\ninfo: {name: Flow}\nbundled: true\nitems:\n - info: {type: http, name: Large}\n   http: {method: POST, url: http://localhost/large, body: {type: text, data: ";
+    let suffix = "}} # keep inline comment\n # keep neighboring comment\n - info: {type: http, name: Neighbor}\n   http: {method: GET, url: http://localhost/neighbor}\n";
+    std::fs::write(&file, format!("{prefix}{body}{suffix}")).unwrap();
+    let request = "00001.yml";
+    let data = |text: &str| FieldEdit {
+        path: vec!["http".into(), "body".into(), "data".into()],
+        value: Some(json!(text)),
+    };
+    let physical = format!("{prefix}{body}\n\n    X{suffix}");
+    let expected = format!("{body}\nX");
+    let reference = Document::from_yaml(&file, &physical).unwrap();
+    assert_eq!(
+        reference.value()["items"][0]["http"]["body"]["data"],
+        expected
+    );
+    let original = read_collection_request(&root, request.as_ref())
+        .await
+        .unwrap();
+    let edited = original
+        .edited(DocumentKind::HttpRequest, &[data(&expected)])
+        .unwrap();
+    save_document(original, edited).await.unwrap();
+
+    let loaded = load_request(&root, request, None).await.unwrap();
+    assert_eq!(loaded.request.value()["http"]["body"]["data"], expected);
+    prepare(&loaded, &ExecutionContext::default()).unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap() == physical);
+
+    // Flow scalars cannot hold this comma unquoted, and both quoted forms are over budget.
+    let edited = loaded
+        .request
+        .edited(DocumentKind::HttpRequest, &[data(&format!("{body}\nX, Y"))])
+        .unwrap();
+    assert!(
+        save_document(loaded.request, edited)
+            .await
+            .err()
+            .is_some_and(|error| error.to_string().contains("File exceeds 8 MiB"))
+    );
+    assert!(std::fs::read_to_string(&file).unwrap() == physical);
 }
 
 #[tokio::test]

@@ -9,13 +9,16 @@ use std::{
     path::PathBuf,
 };
 
-use reqwest::header::HeaderName;
+use reqwest::{Url, header::HeaderName};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CancellationToken, Document, DocumentKind, collection::nonempty, credentials::credential_key,
+    CancellationToken, Document, DocumentKind,
+    collection::{MAX_YAML_BYTES, nonempty},
+    credentials::credential_key,
     environment::validate_name,
+    storage::{compact_generated_yaml, write_yaml_string},
 };
 
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -174,6 +177,8 @@ pub fn preview_postman_import(
         candidates: vec![],
         secrets: BTreeSet::new(),
         referenced_secrets: BTreeSet::new(),
+        url_scopes: vec![],
+        url_environment: BTreeMap::new(),
         cancel,
     };
     if ["description", "version"]
@@ -187,6 +192,7 @@ pub fn preview_postman_import(
     }
     scan.classify_scope(&collection)?;
     let (variables, invalid) = scan.variables(&collection["variable"], "Collection");
+    scan.url_scopes.push(url_variable_scope(&variables));
     scan.candidates.push(Candidate {
         path: "opencollection.yml".into(), location: "Collection".into(), kind: DocumentKind::Collection,
         value: json!({"opencollection":"1.0.0", "bundled":false, "info":{"name":name}, "request":{"variables":variables}}), request_id: None,
@@ -208,6 +214,7 @@ pub fn preview_postman_import(
             return Err(bad_environment());
         }
         let (variables, invalid) = scan.variables(&environment["values"], "Environment");
+        scan.url_environment = url_variable_scope(&variables);
         inherited_issue = inherited_issue.or(invalid);
         scan.preview.environment = Some(name.into());
         scan.candidates.push(Candidate {
@@ -235,10 +242,79 @@ struct Converter<'a> {
     candidates: Vec<Candidate>,
     secrets: BTreeSet<String>,
     referenced_secrets: BTreeSet<String>,
+    url_scopes: Vec<BTreeMap<String, UrlVariableKind>>,
+    url_environment: BTreeMap<String, UrlVariableKind>,
     cancel: &'a CancellationToken,
 }
 
+#[derive(Clone, Copy)]
+enum UrlVariableKind {
+    Host,
+    HostWithPath,
+    Base,
+    Unknown,
+    Invalid,
+}
+
+fn url_variable_kind(row: &Value) -> UrlVariableKind {
+    let Some(value) = row["value"]["data"].as_str() else {
+        return UrlVariableKind::Unknown;
+    };
+    if value
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+        || value.contains(['?', '#', '\\'])
+    {
+        return UrlVariableKind::Invalid;
+    }
+    if value.contains("://") {
+        return if Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        }) {
+            UrlVariableKind::Base
+        } else {
+            UrlVariableKind::Invalid
+        };
+    }
+    if !value.is_empty() && !value.contains(['/', '@']) {
+        return UrlVariableKind::Host;
+    }
+    if let Some((host, _)) = value.split_once('/')
+        && !host.is_empty()
+        && !host.contains('@')
+        && Url::parse(&format!("http://{value}")).is_ok_and(|url| url.host_str().is_some())
+    {
+        return UrlVariableKind::HostWithPath;
+    }
+    UrlVariableKind::Invalid
+}
+
+fn url_variable_scope(rows: &[Value]) -> BTreeMap<String, UrlVariableKind> {
+    rows.iter()
+        .filter(|row| row["disabled"] != true)
+        .filter_map(|row| Some((row["name"].as_str()?.to_owned(), url_variable_kind(row))))
+        .collect()
+}
+
 impl Converter<'_> {
+    fn url_variable(&self, local: &[Value], name: &str) -> UrlVariableKind {
+        local
+            .iter()
+            .find(|row| row["disabled"] != true && row["name"] == name)
+            .map(url_variable_kind)
+            .or_else(|| self.url_environment.get(name).copied())
+            .or_else(|| {
+                self.url_scopes
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(name).copied())
+            })
+            .unwrap_or(UrlVariableKind::Unknown)
+    }
+
     fn notice(&mut self, location: &str, message: &'static str) {
         self.preview.notice(location, message);
     }
@@ -365,6 +441,7 @@ impl Converter<'_> {
                     );
                 }
                 let (variables, invalid) = self.variables(&item["variable"], &location);
+                self.url_scopes.push(url_variable_scope(&variables));
                 self.preview.items.push(ItemPreview {
                     id,
                     name: name.into(),
@@ -379,6 +456,7 @@ impl Converter<'_> {
                     value: json!({"info":{"name":name,"type":"folder","seq":index + 1},"request":{"variables":variables}}), request_id: None,
                 });
                 self.walk(children, &path, &location, auth, issue.or(invalid))?;
+                self.url_scopes.pop();
             } else {
                 self.preview.request_count += 1;
                 check_count(self.preview.request_count)?;
@@ -510,13 +588,14 @@ impl Converter<'_> {
         let mut bytes = 0;
         for candidate in self.candidates {
             check_cancel(self.cancel)?;
-            files.push(PlanFile::prepare(
+            let file = PlanFile::prepare(
                 candidate.path,
                 candidate.kind,
                 &candidate.value,
                 candidate.request_id,
-                &mut bytes,
-            )?);
+            )?;
+            account_output(&mut bytes, file.source.len())?;
+            files.push(file);
         }
         Ok(CollectionImportPlan {
             preview: self.preview,
@@ -531,16 +610,15 @@ impl PlanFile {
         kind: DocumentKind,
         value: &Value,
         request_id: Option<usize>,
-        bytes: &mut usize,
     ) -> ImportResult<Self> {
         let mut source = String::new();
         render_yaml(value, 0, &mut source);
-        *bytes += source.len();
-        if source.len() > MAX_FILE_BYTES || *bytes > MAX_OUTPUT_BYTES {
+        compact_generated_yaml(&mut source, value);
+        if source.len() > MAX_YAML_BYTES {
             return Err(ImportError::new(
                 "limit",
                 "Preview",
-                "The generated collection exceeds the per-file or 32 MiB total output limit.",
+                "The generated OpenCollection file exceeds 8 MiB.",
             ));
         }
         let invalid = |_| {
@@ -550,21 +628,27 @@ impl PlanFile {
                 "An item cannot be stored as an OpenCollection document.",
             )
         };
-        let document = Document::from_yaml(PathBuf::from(&path), source).map_err(invalid)?;
+        let document =
+            Document::from_generated_yaml(PathBuf::from(&path), source, value).map_err(invalid)?;
         document.validate(kind).map_err(invalid)?;
-        if document.value() != value {
-            return Err(ImportError::new(
-                "unsupported-feature",
-                "Preview",
-                "An item cannot be stored without changing its values.",
-            ));
-        }
         Ok(Self {
             path,
-            source: document.original().to_owned(),
+            source: document.source,
             request_id,
         })
     }
+}
+
+fn account_output(bytes: &mut usize, file_bytes: usize) -> ImportResult<()> {
+    *bytes += file_bytes;
+    if *bytes > MAX_OUTPUT_BYTES {
+        return Err(ImportError::new(
+            "limit",
+            "Preview",
+            "The generated collection exceeds the 32 MiB total output limit.",
+        ));
+    }
+    Ok(())
 }
 
 fn render_yaml(node: &Value, depth: usize, text: &mut String) {
@@ -574,6 +658,9 @@ fn render_yaml(node: &Value, depth: usize, text: &mut String) {
         if (value.is_object() || value.is_array()) && nonempty(value) {
             text.push('\n');
             render_yaml(value, depth + 2, text);
+        } else if let Some(value) = value.as_str() {
+            text.push(' ');
+            write_yaml_string(text, value, depth + 1);
         } else {
             text.push(' ');
             text.push_str(&value.to_string());

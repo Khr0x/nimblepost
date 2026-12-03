@@ -9,6 +9,280 @@ fn example() -> PathBuf {
 }
 
 #[tokio::test]
+async fn inspecting_descendant_sources_keeps_the_open_defaults_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    session
+        .create_collection(dir.path().into(), "API".into(), "api".into(), true)
+        .await
+        .unwrap();
+    session
+        .create_folder("".into(), "Users".into(), "users".into())
+        .await
+        .unwrap();
+    let child = session
+        .read_defaults(Path::new("users"), false)
+        .await
+        .unwrap();
+    let parent = session.read_defaults(Path::new(""), false).await.unwrap();
+    let edit = |name: &str| FieldEdit {
+        path: vec!["request".into(), "headers".into()],
+        value: Some(serde_json::json!([{"name": name, "value": "sample"}])),
+    };
+    session
+        .save(SaveInput {
+            revision: parent.document.revision,
+            edits: vec![edit("X-Inherited")],
+        })
+        .await
+        .unwrap();
+
+    let sources = session
+        .read_defaults(Path::new("users"), true)
+        .await
+        .unwrap();
+    assert_eq!(sources.document.revision, 0);
+    assert_eq!(sources.ancestors[0].headers[0].name, "X-Inherited");
+    let saved = session
+        .save(SaveInput {
+            revision: child.document.revision,
+            edits: vec![edit("X-Local")],
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.document["request"]["headers"][0]["name"], "X-Local");
+}
+
+#[tokio::test]
+async fn saving_a_copy_selects_the_destination_only_after_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let original = session
+        .create_collection(
+            dir.path().into(),
+            "Original".into(),
+            "original".into(),
+            true,
+        )
+        .await
+        .unwrap();
+    let root = PathBuf::from(&original.root);
+    let value = |url| serde_json::json!({"info":{"name":"Request","type":"http"},"http":{"method":"GET","url":url}});
+    let original_path = root.join("request.yml");
+    let original_yaml = value("http://example.invalid/original").to_string();
+    std::fs::write(&original_path, &original_yaml).unwrap();
+    let view = session.read_request("request.yml").await.unwrap();
+
+    let destination = session
+        .create_collection(
+            dir.path().into(),
+            "Destination".into(),
+            "destination".into(),
+            false,
+        )
+        .await
+        .unwrap();
+    let target = PathBuf::from(&destination.root);
+    let collision = target.join("request.yml");
+    let other_yaml = value("http://example.invalid/other").to_string();
+    std::fs::write(&collision, &other_yaml).unwrap();
+    let copy = |name: &str| CreateRequestInput {
+        collection_root: Some(target.clone()),
+        document: Some(value("http://example.invalid/draft")),
+        name: name.into(),
+        file_name: String::new(),
+        method: "GET".into(),
+        url: String::new(),
+        folder: String::new(),
+        edits: Vec::new(),
+    };
+    assert!(session.create_request(copy("Request")).await.is_err());
+    assert_eq!(session.root().unwrap(), root);
+    assert_eq!(
+        session.read_workspace().await.unwrap().active_collection,
+        Some(original.root)
+    );
+    assert!(session.draft(view.revision, &[]).is_ok());
+    assert_eq!(std::fs::read_to_string(&collision).unwrap(), other_yaml);
+
+    let created = session.create_request(copy("Request copy")).await.unwrap();
+    assert!(created.activation_warning.is_none());
+    assert_eq!(session.root().unwrap(), target);
+    assert_eq!(created.path, "request-copy.yml");
+    assert_eq!(created.request.url, "http://example.invalid/draft");
+    assert!(session.draft(created.request.revision, &[]).is_ok());
+    assert_eq!(
+        std::fs::read_to_string(&original_path).unwrap(),
+        original_yaml
+    );
+}
+
+#[tokio::test]
+async fn copying_an_edited_request_preserves_the_exact_original_in_both_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let destination = session
+        .create_collection(dir.path().into(), "Copies".into(), "copies".into(), true)
+        .await
+        .unwrap();
+    let destination = PathBuf::from(destination.root);
+    let request = serde_json::json!({
+        "info":{"type":"http","name":"Original","seq":9_007_199_254_740_993_u64},
+        "http":{"method":"GET","url":"http://example.invalid/original",
+            "headers":[{"name":"X-Remove","value":"old"}]}
+    });
+    for (layout, file_name) in [("filesystem", "request.yml"), ("bundled", "00001.yml")] {
+        let mut collection = serde_json::json!({"opencollection":"1.0.0","info":{"name":layout}});
+        let root = dir.path().join(layout);
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let manifest = root.join("opencollection.yml");
+        let original = if layout == "bundled" {
+            collection["bundled"] = true.into();
+            collection["items"] = serde_json::json!([request]);
+            manifest.clone()
+        } else {
+            root.join(file_name)
+        };
+        std::fs::write(&manifest, collection.to_string()).unwrap();
+        if original != manifest {
+            std::fs::write(&original, request.to_string()).unwrap();
+        }
+        session.open(root.clone()).await.unwrap();
+        let view = session.read_request(file_name).await.unwrap();
+        let source = view.source_document.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&source).unwrap(),
+            request
+        );
+
+        let changed = std::fs::read_to_string(&original)
+            .unwrap()
+            .replace("9007199254740993", "9007199254740992");
+        std::fs::write(&original, &changed).unwrap();
+        let fresh = session
+            .inspect_request(root, file_name.into(), view.revision, false)
+            .await
+            .unwrap();
+        assert_ne!(
+            fresh.request.source_document.as_deref(),
+            Some(source.as_str())
+        );
+        let copied = session
+            .create_request(serde_json::from_value(serde_json::json!({
+                "name":format!("{layout} copy"), "collectionRoot":destination,
+                "document":source, "edits":[
+                    {"path":["http","url"], "value":"http://example.invalid/edited"},
+                    {"path":["http","headers","0"],"value":null},
+                    {"path":["http","params"],"value":[{"type":"query","name":"q","value":"tea"}]}
+                ]
+            })).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(copied.request.url, "http://example.invalid/edited");
+        assert_eq!(
+            copied.request.document["info"]["seq"],
+            request["info"]["seq"]
+        );
+        assert_eq!(
+            copied.request.document["http"]["headers"],
+            serde_json::json!([])
+        );
+        assert_eq!(copied.request.document["http"]["params"][0]["value"], "tea");
+        assert!(
+            std::fs::read_to_string(destination.join(copied.path))
+                .unwrap()
+                .contains("9007199254740993")
+        );
+        assert_eq!(std::fs::read_to_string(original).unwrap(), changed);
+    }
+}
+
+#[tokio::test]
+async fn a_large_recovered_draft_can_be_sent_and_published_after_its_source_disappears() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let directory = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let collection = session
+        .create_collection(directory.path().into(), "API".into(), "api".into(), true)
+        .await
+        .unwrap();
+    let root = PathBuf::from(collection.root);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let expected = format!(
+        "  {}\u{2028}\u{0085}\n\n\tlast\u{feff}\n\n",
+        "\"".repeat(4_250_000)
+    );
+    let yaml = format!(
+        "info: {{name: Large, type: http, seq: 9007199254740993}}\nhttp:\n  method: POST\n  url: http://{address}/original\n  body:\n    type: text\n    data: |2+\n      {}",
+        expected.replace('\n', "\n      ").trim_end_matches(' ')
+    );
+    let original = root.join("request.yml");
+    std::fs::write(&original, yaml).unwrap();
+    let view = session.read_request("request.yml").await.unwrap();
+    assert_eq!(view.document["http"]["body"]["data"], expected);
+    let exact = view.source_document.unwrap();
+    assert!(exact.len() > 8 * 1024 * 1024);
+    std::fs::remove_file(&original).unwrap();
+    let url = format!("http://{address}/edited");
+    let field_edits = serde_json::json!([{"path":["http","url"],"value":url}]);
+    let send: SendInput = serde_json::from_value(serde_json::json!({
+        "path":"Untitled","method":"POST","url":url,"baseUrl":"",
+        "document":exact,"edits":field_edits
+    }))
+    .unwrap();
+    let read = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut head = String::new();
+        loop {
+            let length = stream.read_line(&mut head).await.unwrap();
+            assert_ne!(length, 0);
+            if head.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(head.starts_with("POST /edited HTTP/1.1\r\n"));
+        let mut body = vec![0; expected.len()];
+        stream.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, expected.as_bytes());
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(session.send(send), read)
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.unwrap().status, 200);
+
+    let saved = session
+        .create_request(
+            serde_json::from_value(serde_json::json!({
+                "name":"Recovered", "document":exact, "edits":field_edits
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let file = root.join(saved.path);
+    assert!(std::fs::metadata(&file).unwrap().len() < 8 * 1024 * 1024);
+    let published = Document::read(file).await.unwrap();
+    assert_eq!(published.value()["http"]["url"], url);
+    assert_eq!(published.value()["http"]["body"]["data"], expected);
+    assert_eq!(
+        published.value()["info"]["seq"],
+        serde_json::json!(9_007_199_254_740_993_u64)
+    );
+    assert!(!original.exists());
+}
+
+#[tokio::test]
 async fn defaults_editor_revisions_creation_privacy_and_runtime_inheritance() {
     let dir = tempfile::tempdir().unwrap();
     let root = create_collection(dir.path().into(), "API".into(), "api".into())
@@ -29,7 +303,10 @@ async fn defaults_editor_revisions_creation_privacy_and_runtime_inheritance() {
     .unwrap();
     let session = Session::default();
     session.open(root.clone()).await.unwrap();
-    let scope = session.read_defaults(Path::new("users")).await.unwrap();
+    let scope = session
+        .read_defaults(Path::new("users"), false)
+        .await
+        .unwrap();
     assert!(scope.missing);
     assert_eq!(scope.document.revision, 0);
     let ancestors = serde_json::to_string(&scope.ancestors).unwrap();
@@ -98,7 +375,10 @@ async fn defaults_editor_revisions_creation_privacy_and_runtime_inheritance() {
         .await
         .unwrap();
     server.await.unwrap();
-    let scope = session.read_defaults(Path::new("users")).await.unwrap();
+    let scope = session
+        .read_defaults(Path::new("users"), false)
+        .await
+        .unwrap();
     assert!(!scope.missing);
     std::fs::write(root.join("users/folder.yml"), "# external edit\n").unwrap();
     assert!(
@@ -128,7 +408,7 @@ async fn defaults_editor_revisions_creation_privacy_and_runtime_inheritance() {
         request.original()
     );
     session.open_example(example()).await.unwrap();
-    let readonly = session.read_defaults(Path::new("")).await.unwrap();
+    let readonly = session.read_defaults(Path::new(""), false).await.unwrap();
     assert!(
         session
             .save(SaveInput {
@@ -144,7 +424,12 @@ async fn defaults_editor_revisions_creation_privacy_and_runtime_inheritance() {
             .await
             .is_err()
     );
-    assert!(session.read_defaults(Path::new("../")).await.is_err());
+    assert!(
+        session
+            .read_defaults(Path::new("../"), false)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -163,6 +448,7 @@ async fn variable_context_uses_inherited_scopes_without_secrets_or_snapshot_chan
             directory.path().into(),
             "Variables".into(),
             "variables".into(),
+            true,
         )
         .await
         .unwrap();
@@ -227,11 +513,21 @@ async fn external_refresh_updates_all_trees_without_switching_roots_or_replacing
     let directory = tempfile::tempdir().unwrap();
     let session = Session::default();
     let first = session
-        .create_collection(directory.path().into(), "First".into(), "first".into())
+        .create_collection(
+            directory.path().into(),
+            "First".into(),
+            "first".into(),
+            true,
+        )
         .await
         .unwrap();
     let second = session
-        .create_collection(directory.path().into(), "Second".into(), "second".into())
+        .create_collection(
+            directory.path().into(),
+            "Second".into(),
+            "second".into(),
+            true,
+        )
         .await
         .unwrap();
     let root = PathBuf::from(&second.root);
@@ -251,7 +547,7 @@ async fn external_refresh_updates_all_trees_without_switching_roots_or_replacing
     assert!(session.draft(draft.revision, &[]).is_ok());
     assert_eq!(
         session
-            .inspect_request(root.clone(), "request.yml".into(), draft.revision)
+            .inspect_request(root.clone(), "request.yml".into(), draft.revision, false)
             .await
             .unwrap()
             .changed,
@@ -263,7 +559,7 @@ async fn external_refresh_updates_all_trees_without_switching_roots_or_replacing
     )
     .unwrap();
     let inspected = session
-        .inspect_request(root.clone(), "request.yml".into(), draft.revision)
+        .inspect_request(root.clone(), "request.yml".into(), draft.revision, false)
         .await
         .unwrap();
     assert_eq!(
@@ -305,7 +601,7 @@ async fn external_refresh_updates_all_trees_without_switching_roots_or_replacing
     std::fs::write(root.join("request.yml"), "info: [unterminated").unwrap();
     assert!(
         session
-            .inspect_request(root.clone(), "request.yml".into(), draft.revision)
+            .inspect_request(root.clone(), "request.yml".into(), draft.revision, false)
             .await
             .is_err()
     );
@@ -326,14 +622,15 @@ async fn external_refresh_updates_all_trees_without_switching_roots_or_replacing
             .inspect_request(
                 directory.path().into(),
                 "request.yml".into(),
-                draft.revision
+                draft.revision,
+                false,
             )
             .await
             .is_err()
     );
     assert!(
         session
-            .inspect_request(root, "../first/renamed.yml".into(), draft.revision)
+            .inspect_request(root, "../first/renamed.yml".into(), draft.revision, false)
             .await
             .is_err()
     );
@@ -344,7 +641,7 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
     let directory = tempfile::tempdir().unwrap();
     let session = Session::default();
     let collection = session
-        .create_collection(directory.path().into(), "API".into(), "api".into())
+        .create_collection(directory.path().into(), "API".into(), "api".into(), true)
         .await
         .unwrap();
     session
@@ -354,6 +651,7 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
     for folder in ["", "users"] {
         session
             .create_request(CreateRequestInput {
+                collection_root: None,
                 document: None,
                 name: "List".into(),
                 file_name: "list".into(),
@@ -367,6 +665,17 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
     }
     let keep = session.read_request("list.yml").await.unwrap();
     let target = session.read_request("users/list.yml").await.unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("list.yml", Path::new(&collection.root).join("alias.yml"))
+            .unwrap();
+        assert!(
+            session
+                .prepare_request_delete("alias.yml", 0, false, true)
+                .await
+                .is_err()
+        );
+    }
     assert!(
         session
             .delete_request(u64::MAX)
@@ -375,7 +684,11 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
             .unwrap()
             .contains("expired")
     );
-    let updated = session.delete_request(target.revision).await.unwrap();
+    let confirmation = session
+        .prepare_request_delete("users/list.yml", target.revision, false, false)
+        .await
+        .unwrap();
+    let updated = session.delete_request(confirmation.revision).await.unwrap();
     assert_eq!(updated.requests, ["list.yml"]);
     assert_eq!(updated.folders, ["users"]);
     assert!(!Path::new(&collection.root).join("users/list.yml").exists());
@@ -394,7 +707,11 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
     let original = Path::new(&collection.root).join("list.yml");
     let bytes = std::fs::read_to_string(&original).unwrap();
     std::fs::write(&original, format!("{bytes}# external change\n")).unwrap();
-    assert!(session.delete_request(keep.revision).await.is_err());
+    let confirmation = session
+        .prepare_request_delete("list.yml", keep.revision, false, false)
+        .await
+        .unwrap();
+    assert!(session.delete_request(confirmation.revision).await.is_err());
     assert!(original.exists());
     assert!(session.draft(keep.revision, &[]).is_ok());
     let environment = session
@@ -403,7 +720,7 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
         .unwrap();
     assert!(
         session
-            .delete_request(environment.revision)
+            .prepare_request_delete("environments/local.yml", environment.revision, false, false)
             .await
             .err()
             .unwrap()
@@ -415,15 +732,86 @@ async fn deletes_only_selected_requests_and_invalidates_their_revisions() {
             .exists()
     );
     let read_only = session.open_example(example()).await.unwrap();
-    let request = session.read_request(&read_only.requests[0]).await.unwrap();
     assert!(
         session
-            .delete_request(request.revision)
+            .prepare_request_delete(&read_only.requests[0], 0, false, false)
             .await
             .err()
             .unwrap()
             .contains("read-only")
     );
+}
+
+#[tokio::test]
+async fn delete_confirmation_leaves_a_full_editor_cache_intact() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let collection = session
+        .create_collection(directory.path().into(), "API".into(), "api".into(), true)
+        .await
+        .unwrap();
+    let root = Path::new(&collection.root);
+    for index in 0..=MAX_SNAPSHOTS {
+        std::fs::write(
+            root.join(format!("request-{index}.yml")),
+            "info: { name: Request, type: http }\nhttp: { method: GET, url: 'https://example.com' }\n",
+        )
+        .unwrap();
+    }
+    let first = session.read_request("request-0.yml").await.unwrap();
+    for index in 1..MAX_SNAPSHOTS {
+        session
+            .read_request(&format!("request-{index}.yml"))
+            .await
+            .unwrap();
+    }
+    let closed_path = format!("request-{MAX_SNAPSHOTS}.yml");
+    let confirmation = session
+        .prepare_request_delete(&closed_path, 0, false, false)
+        .await
+        .unwrap();
+    session.cancel_request_delete(confirmation.revision);
+    assert!(session.delete_request(confirmation.revision).await.is_err());
+    assert!(root.join(&closed_path).exists());
+    assert!(session.draft(first.revision, &[]).is_ok());
+
+    let confirmation = session
+        .prepare_request_delete(&closed_path, 0, false, false)
+        .await
+        .unwrap();
+    session.delete_request(confirmation.revision).await.unwrap();
+    assert!(!root.join(&closed_path).exists());
+    assert!(session.draft(first.revision, &[]).is_ok());
+
+    let first_path = root.join("request-0.yml");
+    std::fs::copy(&first_path, root.join(&closed_path)).unwrap();
+    session.read_request(&closed_path).await.unwrap();
+    assert!(session.draft(first.revision, &[]).is_err());
+    assert!(
+        session
+            .prepare_request_delete("request-0.yml", first.revision, false, false)
+            .await
+            .is_err()
+    );
+    let confirmation = session
+        .prepare_request_delete("request-0.yml", first.revision, false, true)
+        .await
+        .unwrap();
+    let before = std::fs::read_to_string(&first_path).unwrap();
+    std::fs::write(
+        &first_path,
+        format!("{before}# changed after confirmation opened\n"),
+    )
+    .unwrap();
+    assert!(session.delete_request(confirmation.revision).await.is_err());
+    assert!(first_path.exists());
+
+    let confirmation = session
+        .prepare_request_delete("request-0.yml", first.revision, false, true)
+        .await
+        .unwrap();
+    session.delete_request(confirmation.revision).await.unwrap();
+    assert!(!first_path.exists());
 }
 
 #[tokio::test]
@@ -433,11 +821,12 @@ async fn renames_and_removes_workspaces_without_touching_collection_files() {
     let session = Session::default();
     session.init_workspaces(storage.clone());
     let one = session
-        .create_collection(directory.path().into(), "One".into(), "one".into())
+        .create_collection(directory.path().into(), "One".into(), "one".into(), true)
         .await
         .unwrap();
     session
         .create_request(CreateRequestInput {
+            collection_root: None,
             document: None,
             edits: Vec::new(),
             folder: String::new(),
@@ -454,11 +843,12 @@ async fn renames_and_removes_workspaces_without_touching_collection_files() {
         .unwrap()
         .active_workspace_id;
     let two = session
-        .create_collection(directory.path().into(), "Two".into(), "two".into())
+        .create_collection(directory.path().into(), "Two".into(), "two".into(), true)
         .await
         .unwrap();
     let request = session
         .create_request(CreateRequestInput {
+            collection_root: None,
             document: None,
             edits: Vec::new(),
             folder: String::new(),
@@ -575,12 +965,13 @@ async fn workspaces_restore_multiple_collections_and_fence_revisions() {
     let mut revisions = vec![];
     for name in ["one", "two", "three"] {
         let collection = session
-            .create_collection(directory.path().into(), name.into(), name.into())
+            .create_collection(directory.path().into(), name.into(), name.into(), true)
             .await
             .unwrap();
         roots.push(PathBuf::from(collection.root));
         let created = session
             .create_request(CreateRequestInput {
+                collection_root: None,
                 document: None,
                 edits: Vec::new(),
                 name: name.into(),
@@ -653,11 +1044,11 @@ async fn relocated_symlink_cannot_silently_change_registered_root() {
     let directory = tempfile::tempdir().unwrap();
     let session = Session::default();
     let one = session
-        .create_collection(directory.path().into(), "One".into(), "one".into())
+        .create_collection(directory.path().into(), "One".into(), "one".into(), true)
         .await
         .unwrap();
     let two = session
-        .create_collection(directory.path().into(), "Two".into(), "two".into())
+        .create_collection(directory.path().into(), "Two".into(), "two".into(), true)
         .await
         .unwrap();
     std::fs::rename(&one.root, directory.path().join("moved")).unwrap();
@@ -709,7 +1100,7 @@ async fn workspace_failures_do_not_replace_active_collection_or_corrupt_files() 
     assert!(session.remove_workspace(1).await.is_err());
     assert!(session.read_request("users/list.yml").await.is_ok());
     let error = session
-        .create_collection(directory.path().into(), "New".into(), "new".into())
+        .create_collection(directory.path().into(), "New".into(), "new".into(), true)
         .await
         .err()
         .unwrap();
@@ -727,7 +1118,12 @@ async fn sidebar_summaries_read_names_and_methods_without_opening_documents() {
     let directory = tempfile::tempdir().unwrap();
     let session = Session::default();
     let collection = session
-        .create_collection(directory.path().into(), "My API".into(), "my-api".into())
+        .create_collection(
+            directory.path().into(),
+            "My API".into(),
+            "my-api".into(),
+            true,
+        )
         .await
         .unwrap();
     let root = PathBuf::from(&collection.root);
@@ -739,6 +1135,7 @@ async fn sidebar_summaries_read_names_and_methods_without_opening_documents() {
     ] {
         session
             .create_request(CreateRequestInput {
+                collection_root: None,
                 document: None,
                 edits: Vec::new(),
                 name: name.into(),
@@ -806,7 +1203,12 @@ async fn creates_and_reopens_request_with_only_a_name() {
     let directory = tempfile::tempdir().unwrap();
     let session = Session::default();
     session
-        .create_collection(directory.path().into(), "My API".into(), "my-api".into())
+        .create_collection(
+            directory.path().into(),
+            "My API".into(),
+            "my-api".into(),
+            true,
+        )
         .await
         .unwrap();
     let input: CreateRequestInput =
@@ -850,7 +1252,7 @@ async fn first_save_keeps_the_entire_untitled_draft_and_failed_creation_writes_n
     let directory = tempfile::tempdir().unwrap();
     let session = Session::default();
     let collection = session
-        .create_collection(directory.path().into(), "API".into(), "api".into())
+        .create_collection(directory.path().into(), "API".into(), "api".into(), true)
         .await
         .unwrap();
     session
@@ -938,7 +1340,7 @@ async fn sends_untitled_in_memory_with_or_without_a_collection() {
         let root = if with_collection {
             Some(
                 session
-                    .create_collection(directory.path().into(), "API".into(), "api".into())
+                    .create_collection(directory.path().into(), "API".into(), "api".into(), true)
                     .await
                     .unwrap()
                     .root,
@@ -1013,6 +1415,7 @@ async fn creates_a_collection_and_request_then_saves_sends_and_reopens_it() {
     assert!(
         session
             .create_request(CreateRequestInput {
+                collection_root: None,
                 document: None,
                 edits: Vec::new(),
                 folder: String::new(),
@@ -1025,7 +1428,7 @@ async fn creates_a_collection_and_request_then_saves_sends_and_reopens_it() {
             .is_err()
     );
     let collection = session
-        .create_collection(parent.clone(), "My API".into(), "my-api".into())
+        .create_collection(parent.clone(), "My API".into(), "my-api".into(), true)
         .await
         .unwrap();
     assert_eq!(collection.name, "My API");
@@ -1044,6 +1447,7 @@ async fn creates_a_collection_and_request_then_saves_sends_and_reopens_it() {
     });
     let created = session
         .create_request(CreateRequestInput {
+            collection_root: None,
             document: None,
             edits: Vec::new(),
             folder: String::new(),
@@ -1091,6 +1495,7 @@ async fn creates_a_collection_and_request_then_saves_sends_and_reopens_it() {
     assert!(
         session
             .create_request(CreateRequestInput {
+                collection_root: None,
                 document: None,
                 edits: Vec::new(),
                 folder: String::new(),
@@ -1114,7 +1519,7 @@ async fn organizes_nested_requests_and_rejects_read_only_or_expired_revisions() 
     std::fs::create_dir(&parent).unwrap();
     let session = Session::default();
     session
-        .create_collection(parent.clone(), "API".into(), "api".into())
+        .create_collection(parent.clone(), "API".into(), "api".into(), true)
         .await
         .unwrap();
     let folders = session
@@ -1124,6 +1529,7 @@ async fn organizes_nested_requests_and_rejects_read_only_or_expired_revisions() 
     assert_eq!(folders.folders, ["users"]);
     let created = session
         .create_request(CreateRequestInput {
+            collection_root: None,
             document: None,
             edits: Vec::new(),
             folder: "users".into(),
@@ -1692,7 +2098,7 @@ async fn active_environment_survives_request_cache_eviction_until_released() {
     let dir = tempfile::tempdir().unwrap();
     let session = Session::default();
     let collection = session
-        .create_collection(dir.path().into(), "Demo".into(), "demo".into())
+        .create_collection(dir.path().into(), "Demo".into(), "demo".into(), true)
         .await
         .unwrap();
     let root = Path::new(&collection.root);
@@ -1749,7 +2155,7 @@ async fn defaults_revisions_survive_request_rotation_and_release_per_tab() {
     let session = Session::default();
     session.open(root.clone()).await.unwrap();
     let collection = session
-        .read_defaults(Path::new(""))
+        .read_defaults(Path::new(""), false)
         .await
         .unwrap()
         .document
@@ -1866,4 +2272,103 @@ async fn partial_responses_belong_to_their_tabs_until_replaced_or_released() {
     session.clear_collection();
     assert!(session.read_response(replacement.id, 0).is_err());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn bundled_request_inspection_distinguishes_a_sibling_save_from_a_request_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("opencollection.yml");
+    let request = |name| {
+        serde_json::json!({
+            "info":{"name":name,"type":"http"}, "http":{"method":"GET","url":"https://example.test/"}
+        })
+    };
+    std::fs::write(
+        &file,
+        serde_json::json!({
+            "opencollection":"1.0.0","bundled":true,"info":{"name":"Bundle"},
+            "items":[request("Alpha"),request("Bravo")],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session = Session::default();
+    session.open(root.clone()).await.unwrap();
+
+    let alpha = session.read_request("00001.yml").await.unwrap();
+    let bravo = session.read_request("00002.yml").await.unwrap();
+    assert_eq!(alpha.file_path, file.to_string_lossy());
+    let new_url = || FieldEdit {
+        path: vec!["http".into(), "url".into()],
+        value: Some(serde_json::json!("https://example.test/edited")),
+    };
+    session
+        .save(SaveInput {
+            revision: bravo.revision,
+            edits: vec![new_url()],
+        })
+        .await
+        .unwrap();
+    let refreshed = session
+        .inspect_request(root.clone(), "00001.yml".into(), alpha.revision, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (refreshed.changed, refreshed.content_changed),
+        (Some(true), Some(false))
+    );
+    assert!(
+        session
+            .save(SaveInput {
+                revision: alpha.revision,
+                edits: vec![new_url()]
+            })
+            .await
+            .is_err()
+    );
+
+    let alpha = session.read_request("00001.yml").await.unwrap();
+    let another_editor = Session::default();
+    another_editor.open(root.clone()).await.unwrap();
+    let other_alpha = another_editor.read_request("00001.yml").await.unwrap();
+    another_editor
+        .save(SaveInput {
+            revision: other_alpha.revision,
+            edits: vec![new_url()],
+        })
+        .await
+        .unwrap();
+    let refreshed = session
+        .inspect_request(root, "00001.yml".into(), alpha.revision, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        (refreshed.changed, refreshed.content_changed),
+        (Some(true), Some(true))
+    );
+    assert_eq!(refreshed.request.url, "https://example.test/edited");
+    assert_ne!(refreshed.request.revision, alpha.revision);
+    assert!(session.draft(refreshed.request.revision, &[]).is_ok());
+}
+
+#[tokio::test]
+async fn environment_editor_reports_its_source_file_independent_of_the_display_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let view = session
+        .create_collection(dir.path().into(), "Catalog".into(), "catalog".into(), true)
+        .await
+        .unwrap();
+    let root = PathBuf::from(view.root);
+    let environments = root.join("environments");
+    std::fs::create_dir_all(&environments).unwrap();
+    let file = environments.join("different-file-name.yaml");
+    std::fs::write(&file, "name: Development\nvariables: []\n").unwrap();
+    let view = session
+        .read_environment("Development", false)
+        .await
+        .unwrap();
+    assert_eq!(view.name, "Development");
+    assert_eq!(view.file_path, file.to_string_lossy());
 }

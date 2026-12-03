@@ -60,6 +60,130 @@ async fn request(root: &Path, suffix: &str) -> nimblepost_core::LoadedRequest {
 }
 
 #[tokio::test]
+async fn openapi_previews_large_bodies_using_their_generated_yaml_size() {
+    let input = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let payload = "\"".repeat(4_250_000);
+    for media in ["text/plain", "application/json"] {
+        let source = format!(
+            "openapi: 3.1.0\ninfo: {{title: Transfer, version: '1'}}\nservers:\n - url: https://example.test\npaths:\n /health:\n  get: {{}}\n /payload:\n  post:\n   requestBody:\n    required: true\n    content:\n     {media}:\n      schema: {{type: string}}\n      example: |-\n       {payload}\n"
+        );
+        let source =
+            OpenApiSource::open(&file(input.path(), "large.yml", &source), &cancel).unwrap();
+        let plan = source.preview(0, None, &cancel).unwrap();
+        let preview = serde_json::to_value(plan.preview()).unwrap();
+        let items = preview["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let get = items.iter().find(|item| item["method"] == "GET").unwrap();
+        let post = items.iter().find(|item| item["method"] == "POST").unwrap();
+        let get_id = get["id"].as_u64().unwrap() as usize;
+        let post_id = post["id"].as_u64().unwrap() as usize;
+        assert!(get["blocked"].is_null());
+
+        if media == "text/plain" {
+            assert!(post["blocked"].is_null());
+            let root = plan
+                .publish(
+                    output.path(),
+                    "text",
+                    &[get_id, post_id],
+                    true,
+                    false,
+                    &cancel,
+                )
+                .unwrap();
+            let post = load_request(&root, post["path"].as_str().unwrap(), None)
+                .await
+                .unwrap();
+            assert!(post.request.original().len() < 8 * 1024 * 1024);
+            assert!(post.request.value()["http"]["body"]["data"] == payload);
+            assert!(prepare(&post, &ExecutionContext::default()).is_ok());
+        } else {
+            assert!(post["blocked"].as_str().unwrap().contains("8 MiB"));
+            assert_eq!(
+                plan.publish(output.path(), "blocked", &[post_id], true, true, &cancel)
+                    .unwrap_err()
+                    .code,
+                "invalid-selection"
+            );
+            let root = plan
+                .publish(output.path(), "health", &[get_id], true, true, &cancel)
+                .unwrap();
+            assert_eq!(
+                collection_index(root).await.unwrap().requests,
+                [get["path"].as_str().unwrap()]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn openapi_reused_examples_are_bounded_by_expanded_data_size() {
+    let input = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let payload = "\"".repeat(4_250_000);
+    file(
+        input.path(),
+        "example.yml",
+        &format!("value: |-\n {payload}\n"),
+    );
+    let mut spec = String::from(
+        "openapi: 3.1.0\ninfo: {title: Reused, version: '1'}\nservers: [{url: 'https://example.test'}]\npaths:\n /health:\n  get: {}\n",
+    );
+    for index in 1..=8 {
+        spec.push_str(&format!(
+            " /chunk-{index}:\n  post:\n   requestBody:\n    content:\n     text/plain:\n      examples:\n       shared: {{$ref: example.yml}}\n"
+        ));
+        if index == 4 {
+            let source =
+                OpenApiSource::open(&file(input.path(), "api.yml", &spec), &cancel).unwrap();
+            let plan = source.preview(0, None, &cancel).unwrap();
+            let selected = ids(&plan);
+            assert_eq!(selected.len(), 5);
+            let root = plan
+                .publish(output.path(), "reused", &selected, true, false, &cancel)
+                .unwrap();
+            let index = collection_index(&root).await.unwrap();
+            assert_eq!(index.requests.len(), 5);
+            for path in index.requests.iter().filter(|path| path.contains("chunk")) {
+                let request = load_request(&root, path, None).await.unwrap();
+                assert!(request.request.value()["http"]["body"]["data"] == payload);
+            }
+        }
+    }
+    let source = OpenApiSource::open(&file(input.path(), "api.yml", &spec), &cancel).unwrap();
+    let Err(error) = source.preview(0, None, &cancel) else {
+        panic!("expected expanded reference size limit");
+    };
+    assert_eq!(error.code, "limit");
+    assert_eq!(error.message, "Resolved reference data exceeds 32 MiB.");
+}
+
+#[tokio::test]
+async fn openapi_keeps_literal_tabs_and_carriage_returns_in_large_bodies() {
+    let input = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let tabs = "x\t".repeat(3_000_000);
+    let source = format!(
+        "openapi: 3.1.0\ninfo: {{title: Tabs, version: '1'}}\nservers: [{{url: 'https://example.test'}}]\npaths:\n /health:\n  get: {{}}\n /payload:\n  post:\n   requestBody:\n    content:\n     text/plain:\n      example: \"{tabs}\\r\\n\\\\t\t\\r\"\n"
+    );
+    let source = OpenApiSource::open(&file(input.path(), "api.yml", &source), &cancel).unwrap();
+    let plan = source.preview(0, None, &cancel).unwrap();
+    let selected = ids(&plan);
+    assert_eq!(selected.len(), 2);
+    let root = plan
+        .publish(output.path(), "with-tabs", &selected, true, false, &cancel)
+        .unwrap();
+    let post = request(&root, "-post--payload.yml").await;
+    assert!(post.request.original().len() < 8 * 1024 * 1024);
+    assert!(post.request.value()["http"]["body"]["data"] == format!("{tabs}\r\n\\t\t\r"));
+    assert!(prepare(&post, &ExecutionContext::default()).is_ok());
+}
+
+#[tokio::test]
 async fn openapi_round_trip_selects_servers_resolves_examples_and_runs_http() {
     let input = tempfile::tempdir().unwrap();
     let output = tempfile::tempdir().unwrap();
@@ -896,4 +1020,94 @@ fn an_unresolvable_path_reports_its_cause_without_offering_a_server() {
         .err()
         .unwrap();
     assert_eq!(error.message, "A JSON pointer refers to a missing value.");
+}
+
+#[tokio::test]
+async fn local_yaml_sequences_and_parameter_overrides_preserve_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let first =
+        json!({"name":"first","in":"query","schema":{"type":"string"},"example":"inherited"});
+    file(
+        dir.path(),
+        "parameters.yaml",
+        "- name: first\n  in: query\n  schema: {type: string}\n  example: inherited\n",
+    );
+    file(dir.path(), "parameters.json", &json!([first]).to_string());
+    file(
+        dir.path(),
+        "duplicate.yaml",
+        "- name: first\n  name: duplicate\n",
+    );
+    let param = |name, example| json!({"name":name,"in":"query","schema":{"type":"string"},"example":example});
+    let operation =
+        json!({"parameters":[param("third", "local-only"), param("first", "override")]});
+    let spec = json!({
+        "openapi":"3.1.0","info":{"title":"Parameters","version":"1"},
+        "servers":[{"url":"https://example.test"}],
+        "paths":{
+            "/yaml":{"parameters":[{"$ref":"parameters.yaml#/0"},param("second","unchanged")],"get":operation},
+            "/json":{"parameters":[{"$ref":"parameters.json#/0"},param("second","unchanged")],"get":operation},
+            "/duplicate":{"parameters":[{"$ref":"duplicate.yaml#/0"}],"get":operation}
+        }
+    });
+    let cancel = CancellationToken::new();
+    let path = file(dir.path(), "openapi.json", &spec.to_string());
+    let source = OpenApiSource::open(&path, &cancel).unwrap();
+    let plan = source.preview(0, None, &cancel).unwrap();
+    assert_eq!(ids(&plan), [1, 2]);
+    assert!(OpenApiSource::open(&dir.path().join("parameters.yaml"), &cancel).is_err());
+    let root = plan
+        .publish(dir.path(), "orders", &ids(&plan), true, true, &cancel)
+        .unwrap();
+    for suffix in ["get--yaml.yml", "get--json.yml"] {
+        let loaded = request(&root, suffix).await;
+        assert_eq!(
+            loaded.request.value()["http"]["params"],
+            json!([
+                {"name":"first","type":"query","value":"override"},
+                {"name":"second","type":"query","value":"unchanged"},
+                {"name":"third","type":"query","value":"local-only"}
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn openapi_publishes_absolute_and_relative_server_paths_with_empty_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let absolute = format!("{origin}/tenant//");
+    let spec = json!({
+        "openapi":"3.1.1",
+        "info":{"title":"Catalog","version":"1"},
+        "servers":[{"url":absolute},{"url":"/reports/"},{"url":"/"}],
+        "paths":{"/catalog":{"get":{"responses":{"200":{"description":"OK"}}}}}
+    });
+    let path = file(dir.path(), "catalog.json", &spec.to_string());
+    let source = OpenApiSource::open(&path, &cancel).unwrap();
+    for (name, server_url, target) in [
+        ("absolute", absolute.as_str(), "/tenant///catalog"),
+        ("relative", "/reports/", "/reports//catalog"),
+        ("root", "/", "/catalog"),
+    ] {
+        let plan = source
+            .preview(server(&source, server_url), Some(&origin), &cancel)
+            .unwrap();
+        let root = plan
+            .publish(dir.path(), name, &[0], true, true, &cancel)
+            .unwrap();
+        let loaded = request(&root, "get--catalog.yml").await;
+        assert_eq!(
+            loaded.request.value()["http"]["url"],
+            format!("{origin}{target}")
+        );
+        let wire = support::received_request_line(
+            &listener,
+            prepare(&loaded, &Default::default()).unwrap(),
+        )
+        .await;
+        assert_eq!(wire, format!("GET {target} HTTP/1.1\r\n"));
+    }
 }

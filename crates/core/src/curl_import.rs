@@ -5,7 +5,10 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{Document, DocumentKind, collection::MAX_YAML_BYTES, credentials::credential_key};
+use crate::{
+    Document, DocumentKind, collection::MAX_YAML_BYTES, credentials::credential_key,
+    storage::compact_generated_yaml,
+};
 
 const MAX_ARGUMENTS: usize = 2_048;
 type ImportResult<T> = std::result::Result<T, CurlImportError>;
@@ -117,11 +120,15 @@ fn tokenize(source: &str) -> ImportResult<Vec<String>> {
                     "Quote a leading tilde to use it literally.",
                 ));
             }
+            (None, '#') if word.is_none() => {
+                return Err(CurlImportError::unsupported(
+                    argument,
+                    "Remove shell comments.",
+                ));
+            }
             (None | Some(Quote::Double), '$' | '`')
-            | (
-                None,
-                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '#',
-            ) => {
+            | (None, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}') =>
+            {
                 return Err(CurlImportError::unsupported(
                     argument,
                     "Use a literal cURL command. Quote literal shell characters and remove expansions or shell operators.",
@@ -446,13 +453,14 @@ pub fn preview_curl_import(source: &str) -> ImportResult<CurlImport> {
         "http": http,
         "settings": { "followRedirects": false }
     });
-    let source = document.to_string();
+    let mut source = document.to_string();
+    compact_generated_yaml(&mut source, &document);
     if source.len() > MAX_YAML_BYTES {
         return Err(CurlImportError::limit(
             "The imported request exceeds 8 MiB.",
         ));
     }
-    Document::from_yaml("curl-import", source)
+    Document::from_generated_yaml("curl-import".into(), source, &document)
         .and_then(|document| document.validate(DocumentKind::HttpRequest))
         .map_err(|_| {
             CurlImportError::invalid(

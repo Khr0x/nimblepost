@@ -78,6 +78,8 @@ pub fn run() {
             commands::create_folder,
             commands::rename_folder,
             commands::rename_request,
+            commands::prepare_request_delete,
+            commands::cancel_request_delete,
             commands::delete_request,
             commands::duplicate_request,
             commands::read_request,

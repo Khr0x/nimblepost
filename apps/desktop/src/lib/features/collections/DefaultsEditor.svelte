@@ -10,10 +10,10 @@
   import * as Tabs from '$lib/components/ui/tabs';
   let { id, collection, folder, disabled = false, pending = $bindable(true), dirty = $bindable(false), onsaved }: {
     id: string; collection: Collection; folder: string; disabled?: boolean;
-    pending?: boolean; dirty?: boolean; onsaved: () => void;
+    pending?: boolean; dirty?: boolean; onsaved: () => Promise<void>;
   } = $props();
   let view = $state<DefaultsView | null>(null), draft = $state<Draft | null>(null);
-  let error = $state(''), notice = $state(''), tab = $state('Headers');
+  let error = $state(''), sourcesError = $state(''), notice = $state(''), tab = $state('Headers');
   const readOnly = $derived(disabled || pending || collection.readOnly || !!collection.warning || (!!draft && !editableDefaults(draft.value)));
   const heading = $derived(folder ? 'Folder defaults' : 'Collection defaults');
   const headers = $derived(draft?.value.request?.headers);
@@ -42,14 +42,24 @@
     dirty = false;
     return true;
   }
-  async function reload() {
-    pending = true; error = ''; notice = '';
-    try { accept(await api.defaults(folder)); }
+  async function reload(keepNotice = false) {
+    pending = true; error = '';
+    if (!keepNotice) notice = '';
+    try { if (accept(await api.defaults(folder))) sourcesError = ''; }
     catch (e) { error = String(e); }
     finally { pending = false; }
   }
   export async function refreshFromDisk() {
-    if (!dirty && !pending) await reload();
+    if (!dirty && !pending) await reload(true);
+  }
+  export async function refreshSources() {
+    if (closed || !view) return;
+    try {
+      const next = await api.defaults(folder, true);
+      if (!closed && view) { view.ancestors = next.ancestors; sourcesError = ''; }
+    } catch {
+      if (!closed) sourcesError = 'Inherited defaults could not be refreshed. Reload from disk to retry.';
+    }
   }
   function edit(path: string[], value: unknown) {
     if (draft && !readOnly) {
@@ -64,10 +74,10 @@
     try {
       const saved = view.missing ? await api.createFolderDefaults(folder, draft.edits) : await api.save(draft.revision, draft.edits);
       if (!accept({ ...view, document: saved, missing: false })) return false;
-      notice = 'Defaults saved.'; onsaved();
+      notice = 'Defaults saved.'; await onsaved();
       return true;
     } catch (e) {
-      error = `${String(e)}. Your changes are preserved. Reload from disk to discard them and read the current file.`;
+      error = `${String(e).replace(/\.$/, '')}. Your changes are preserved. Reload from disk to discard them and read the current file.`;
       return false;
     } finally { pending = false; }
   }
@@ -97,6 +107,7 @@
       <Tabs.Content value="Auth"><AuthFields auth={draft.value.request?.auth} path={['request', 'auth']} idPrefix={id + '-auth'} disabled={readOnly} onedit={edit} /></Tabs.Content>
       <Tabs.Content value="Variables">{#if variablesEditable(variables)}<Rows rows={variables ?? []} path={['request', 'variables']} mode="variables" disabled={readOnly} onedit={edit} />{:else}<p>These variables are retained but cannot be edited here. Correct their structure in YAML and reload.</p>{/if}</Tabs.Content>
       <Tabs.Content value="Sources"><p>Sources run from collection to nearest folder. Local fields override inherited ones. Values are not resolved here; environment and request scopes can override these defaults.</p>
+        {#if sourcesError}<p class="error" role="alert">{sourcesError}</p>{/if}
         <ul class="defaults-source-files">{#each [...view.ancestors.map(source => source.path), view.path] as path}<li>{path}{path === view.path ? ' (editing)' : ''}</li>{/each}</ul>
         {#if provenance.length}<table class="defaults-sources"><thead><tr><th>Section</th><th>Name</th><th>File</th><th>State</th></tr></thead><tbody>{#each provenance as row}<tr><td>{row.section}</td><td>{row.name}</td><td>{row.path}</td><td>{row.state}</td></tr>{/each}</tbody></table>{:else}<p>No headers, authentication or variables are configured in these scopes.</p>{/if}
         <p>A disabled local header group suppresses inheritance. A disabled variable allows the inherited variable to remain active.</p>
@@ -104,11 +115,11 @@
     </Tabs.Root></div>
     <span class="sr-only" role="status">{pending ? 'Loading…' : notice}</span>
     <div class="save-actions">
-      <Button variant="ghost" size="sm" onclick={reload} disabled={disabled || pending}>{dirty ? 'Discard and reload' : 'Reload from disk'}</Button>
+      <Button variant="ghost" size="sm" onclick={() => reload()} disabled={disabled || pending}>{dirty ? 'Discard and reload' : 'Reload from disk'}</Button>
       <Button size="sm" aria-label="Save defaults" onclick={save} disabled={readOnly || !dirty}>
         {#if notice}<Check aria-hidden="true" />{:else}<Save aria-hidden="true" />{/if}Save
       </Button>
     </div>
-  {:else if !pending}<Button variant="outline" onclick={reload} {disabled}>Retry</Button>{/if}
+  {:else if !pending}<Button variant="outline" onclick={() => reload()} {disabled}>Retry</Button>{/if}
   </div>
 </div>

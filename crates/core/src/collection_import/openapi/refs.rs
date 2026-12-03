@@ -10,7 +10,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use super::super::{ImportError, MAX_FILE_BYTES, MAX_OUTPUT_BYTES, check_cancel, json};
-use crate::{CancellationToken, Document};
+use crate::{CancellationToken, collection::parse_yaml};
 
 pub(super) type Converted<T> = Result<T, Issue>;
 
@@ -72,6 +72,9 @@ impl Documents {
             resolved_bytes: 0,
         };
         let value = documents.load(&file, cancel)?;
+        if !value.is_object() {
+            return Err("The OpenAPI document root must be an object.".into());
+        }
         Ok((documents, file, value))
     }
 
@@ -102,10 +105,19 @@ impl Documents {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let value = match extension.as_str() {
-            "json" => json::parse(&source, "OpenAPI", cancel).map_err(|error| if error.code == "invalid-source" { Issue::Blocked(error.message) } else { error.into() })?,
-            "yaml" | "yml" => Document::from_yaml(PathBuf::new(), source)
-                .map_err(|_| "Use a YAML object with unique keys and no anchors, aliases, tags or merge keys.")?.value,
-            _ => return Err("Use .json, .yaml or .yml for the source and local references.".into()),
+            "json" => json::parse(&source, "OpenAPI", cancel).map_err(|error| {
+                if error.code == "invalid-source" {
+                    Issue::Blocked(error.message)
+                } else {
+                    error.into()
+                }
+            })?,
+            "yaml" | "yml" => parse_yaml(path, &source).map_err(
+                |_| "Use YAML with unique keys and no anchors, aliases, tags or merge keys.",
+            )?,
+            _ => {
+                return Err("Use .json, .yaml or .yml for the source and local references.".into());
+            }
         };
         let value = Arc::new(value);
         self.files.insert(path.to_owned(), Arc::clone(&value));
@@ -141,9 +153,7 @@ impl Documents {
                 target = follow.to_owned();
                 file = next;
             } else {
-                self.resolved_bytes += serde_json::to_vec(resolved)
-                    .expect("JSON value serializes")
-                    .len();
+                self.resolved_bytes += expanded_size(resolved);
                 if self.resolved_bytes > MAX_OUTPUT_BYTES {
                     return Err(limit("Resolved reference data exceeds 32 MiB.").into());
                 }
@@ -154,6 +164,26 @@ impl Documents {
             }
         }
         Err(limit("A reference chain exceeds 64 levels.").into())
+    }
+}
+
+// Count the decoded UTF-8 and its structure for each expansion, without charging JSON escapes.
+fn expanded_size(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => {
+            2 + items.len().saturating_sub(1) + items.iter().map(expanded_size).sum::<usize>()
+        }
+        Value::Object(fields) => {
+            2 + fields.len().saturating_sub(1)
+                + fields
+                    .iter()
+                    .map(|(key, value)| key.len() + 3 + expanded_size(value))
+                    .sum::<usize>()
+        }
+        Value::Number(number) => number.as_str().len(),
+        Value::Bool(true) | Value::Null => 4,
+        Value::Bool(false) => 5,
     }
 }
 

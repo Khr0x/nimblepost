@@ -27,7 +27,7 @@ pub enum DocumentKind {
 #[derive(Clone)]
 pub struct Document {
     pub(crate) path: PathBuf,
-    source: String,
+    pub(crate) source: String,
     pub(crate) value: Value,
     pub(crate) backing: Option<bundled::Backing>,
 }
@@ -63,55 +63,7 @@ impl Document {
     pub fn from_yaml(path: impl Into<PathBuf>, source: impl Into<String>) -> Result<Self> {
         let path = path.into();
         let source = source.into();
-        if source.len() > MAX_YAML_BYTES {
-            return Err(Error::config(path, "yaml", "File exceeds 8 MiB"));
-        }
-        // Scan before allocating the tree: reject alias expansion and deep nesting.
-        let mut scanner = Scanner::new(source.chars());
-        let mut depth = 0usize;
-        for Token(_, token) in scanner.by_ref() {
-            match token {
-                TokenType::Anchor(_)
-                | TokenType::Alias(_)
-                | TokenType::Tag(..)
-                | TokenType::TagDirective(..) => {
-                    return Err(Error::config(
-                        path,
-                        "yaml",
-                        "YAML anchors, aliases, and tags are unsupported",
-                    ));
-                }
-                TokenType::VersionDirective(major, minor) if (major, minor) != (1, 2) => {
-                    return Err(Error::config(path, "yaml", "YAML 1.2 is required"));
-                }
-                TokenType::BlockMappingStart
-                | TokenType::BlockSequenceStart
-                | TokenType::FlowMappingStart
-                | TokenType::FlowSequenceStart => {
-                    depth += 1;
-                    if depth > 64 {
-                        return Err(Error::config(path, "yaml", "Maximum depth is 64"));
-                    }
-                }
-                TokenType::BlockEnd | TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => {
-                    depth = depth.saturating_sub(1)
-                }
-                _ => {}
-            }
-        }
-        if let Some(error) = scanner.get_error() {
-            return Err(yaml_error(&path, &error));
-        }
-        let mut docs =
-            YamlLoader::load_from_str(&source).map_err(|error| yaml_error(&path, &error))?;
-        if docs.len() != 1 {
-            return Err(Error::config(
-                path,
-                "yaml",
-                "Exactly one YAML document is required",
-            ));
-        }
-        let value = json_value(docs.remove(0), &path)?;
+        let value = parse_yaml(&path, &source)?;
         if !value.is_object() {
             return Err(Error::config(path, "yaml", "The root must be an object"));
         }
@@ -145,10 +97,17 @@ impl Document {
         Self::from_yaml(path, source)
     }
 
+    /// Physical file containing this document, including projections of a bundled collection.
+    pub fn file_path(&self) -> &Path {
+        self.backing
+            .as_ref()
+            .map_or(&self.path, |backing| backing.path())
+    }
+
     pub fn same_revision(&self, other: &Self) -> bool {
         self.path == other.path
             && match (&self.backing, &other.backing) {
-                (Some(left), Some(right)) => left == right,
+                (Some(left), Some(right)) => left.same_revision(right),
                 (None, None) => self.source == other.source,
                 _ => false,
             }
@@ -200,6 +159,57 @@ impl Document {
     pub(crate) fn error(&self, field: &str, message: &'static str) -> Error {
         Error::config(&self.path, field, message)
     }
+}
+
+pub(crate) fn parse_yaml(path: &Path, source: &str) -> Result<Value> {
+    if source.len() > MAX_YAML_BYTES {
+        return Err(Error::config(path, "yaml", "File exceeds 8 MiB"));
+    }
+    // Scan before allocating the tree: reject alias expansion and deep nesting.
+    let mut scanner = Scanner::new(source.chars());
+    let mut depth = 0usize;
+    for Token(_, token) in scanner.by_ref() {
+        match token {
+            TokenType::Anchor(_)
+            | TokenType::Alias(_)
+            | TokenType::Tag(..)
+            | TokenType::TagDirective(..) => {
+                return Err(Error::config(
+                    path,
+                    "yaml",
+                    "YAML anchors, aliases, and tags are unsupported",
+                ));
+            }
+            TokenType::VersionDirective(major, minor) if (major, minor) != (1, 2) => {
+                return Err(Error::config(path, "yaml", "YAML 1.2 is required"));
+            }
+            TokenType::BlockMappingStart
+            | TokenType::BlockSequenceStart
+            | TokenType::FlowMappingStart
+            | TokenType::FlowSequenceStart => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(Error::config(path, "yaml", "Maximum depth is 64"));
+                }
+            }
+            TokenType::BlockEnd | TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => {
+                depth = depth.saturating_sub(1)
+            }
+            _ => {}
+        }
+    }
+    if let Some(error) = scanner.get_error() {
+        return Err(yaml_error(path, &error));
+    }
+    let mut docs = YamlLoader::load_from_str(source).map_err(|error| yaml_error(path, &error))?;
+    if docs.len() != 1 {
+        return Err(Error::config(
+            path,
+            "yaml",
+            "Exactly one YAML document is required",
+        ));
+    }
+    json_value(docs.remove(0), path)
 }
 
 fn yaml_error(path: &Path, error: &yaml_rust2::scanner::ScanError) -> Error {

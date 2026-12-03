@@ -1,6 +1,6 @@
 use nimblepost_core::FieldEdit;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::{
     fs,
     io::{Read, Write},
@@ -11,27 +11,86 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecoveryTab {
+pub struct RecoveryTab<Source = String> {
     pub id: u64,
     pub root: Option<PathBuf>,
     pub path: String,
     pub environment: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub value: Value,
     pub edits: Vec<FieldEdit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_document: Option<Source>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecoverySnapshot {
+pub struct RecoverySnapshot<Source = String> {
     pub version: u8,
     pub workspace_id: u32,
     pub active_tab: Option<u64>,
     pub home: bool,
-    pub tabs: Vec<RecoveryTab>,
+    pub tabs: Vec<RecoveryTab<Source>>,
+}
+
+impl<Source> RecoverySnapshot<Source> {
+    fn map_source<T>(
+        self,
+        convert: impl Fn(Source) -> Result<T, String>,
+    ) -> Result<RecoverySnapshot<T>, String> {
+        let tabs = self
+            .tabs
+            .into_iter()
+            .map(|tab| {
+                Ok(RecoveryTab {
+                    id: tab.id,
+                    root: tab.root,
+                    path: tab.path,
+                    environment: tab.environment,
+                    value: tab.value,
+                    edits: tab.edits,
+                    source: tab.source,
+                    source_document: tab.source_document.map(&convert).transpose()?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(RecoverySnapshot {
+            version: self.version,
+            workspace_id: self.workspace_id,
+            active_tab: self.active_tab,
+            home: self.home,
+            tabs,
+        })
+    }
 }
 
 impl RecoverySnapshot {
+    fn from_disk(bytes: &[u8]) -> Result<Self, String> {
+        let snapshot: RecoverySnapshot<Box<RawValue>> = serde_json::from_slice(bytes)
+            .map_err(|_| "Recovery file is corrupt or incompatible")?;
+        let snapshot = snapshot.map_source(|source| {
+            if source.get().starts_with('"') {
+                serde_json::from_str(source.get())
+                    .map_err(|_| "Invalid recovered request source".into())
+            } else {
+                Ok(Box::<str>::from(source).into())
+            }
+        })?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    fn to_disk(&self) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        // Keep exact JSON as text over IPC, where WebView would round its numbers.
+        let snapshot = self.clone().map_source(|source| {
+            RawValue::from_string(source).map_err(|_| "Invalid recovered request source".into())
+        })?;
+        serde_json::to_vec(&snapshot).map_err(|error| error.to_string())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.version != 1 || self.workspace_id == 0 || self.tabs.len() > 128 {
             return Err("Unsupported recovery file or more than 128 tabs".into());
@@ -39,13 +98,20 @@ impl RecoverySnapshot {
         let mut ids = std::collections::BTreeSet::new();
         let mut requests = std::collections::BTreeSet::new();
         for tab in &self.tabs {
+            let exact = tab
+                .source_document
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()
+                .map_err(|_| "Invalid recovered request source")?;
+            let document = exact.as_ref().unwrap_or(&tab.value);
             if tab.id == 0
                 || tab.id > 9_007_199_254_740_991
                 || !ids.insert(tab.id)
                 || tab.environment.len() > 512
                 || tab.edits.len() > 1024
-                || tab.value["info"]["type"] != "http"
-                || !tab.value["http"].is_object()
+                || document["info"]["type"] != "http"
+                || !document["http"].is_object()
                 || tab.root.as_ref().is_some_and(|root| !root.is_absolute())
             {
                 return Err("Invalid recovered request tab".into());
@@ -63,7 +129,8 @@ impl RecoverySnapshot {
                         Some("yml" | "yaml")
                     )
                     || !requests.insert((&tab.root, &tab.path))
-                    || (!tab.edits.is_empty()
+                    || (exact.is_none()
+                        && !tab.edits.is_empty()
                         && tab
                             .source
                             .as_ref()
@@ -104,13 +171,8 @@ impl RecoveryStore {
         match store.read() {
             Ok(bytes) => {
                 let result = bytes
-                    .as_ref()
-                    .map(|bytes| {
-                        let snapshot: RecoverySnapshot = serde_json::from_slice(bytes)
-                            .map_err(|_| "Recovery file is corrupt or incompatible")?;
-                        snapshot.validate()?;
-                        Ok::<_, String>(snapshot)
-                    })
+                    .as_deref()
+                    .map(RecoverySnapshot::from_disk)
                     .transpose();
                 match result {
                     Ok(snapshot) => {
@@ -163,8 +225,7 @@ impl RecoveryStore {
         if let Some(warning) = &self.view.warning {
             return Err(warning.clone());
         }
-        snapshot.validate()?;
-        let bytes = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
+        let bytes = snapshot.to_disk()?;
         if bytes.len() > MAX_BYTES {
             return Err("Recovery data exceeds 16 MiB".into());
         }

@@ -797,12 +797,77 @@ fn curl_import_sanitizes_credentials_and_blocks_ambiguous_or_active_inputs() {
     }
     let escaped_document = format!(
         "curl https://example.test -d '{}'",
-        "\n".repeat(4 * 1024 * 1024)
+        "\u{1}".repeat(2 * 1024 * 1024)
     );
     let Err(error) = preview_curl_import(&escaped_document) else {
         panic!("expected document size limit");
     };
     assert_eq!(error.message, "The imported request exceeds 8 MiB.");
+}
+
+#[tokio::test]
+async fn curl_import_preserves_large_bodies_that_fit_in_yaml() {
+    check_large_curl_body(format!("{}\n  \\tail\n\n", "\"".repeat(4_250_000))).await;
+}
+
+#[tokio::test]
+async fn curl_import_keeps_literal_tabs_and_carriage_returns_in_large_bodies() {
+    check_large_curl_body(format!("\t{}\r\n\\t\\\t\"\r", "x\t".repeat(3_000_000))).await;
+}
+
+async fn check_large_curl_body(payload: String) {
+    use nimblepost_core::{create_request_from_draft, preview_curl_import};
+
+    let mut mock = server(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        Stall::None,
+    )
+    .await;
+    let command = format!("curl --data-raw '{payload}' {}/payload", mock.url);
+    let imported = preview_curl_import(&command).unwrap();
+    assert!(imported.document["http"]["body"]["data"] == payload);
+
+    let collection = tempfile::tempdir().unwrap();
+    let root = collection.path();
+    std::fs::write(
+        root.join("opencollection.yml"),
+        "opencollection: '1.0.0'\ninfo: {name: test}\n",
+    )
+    .unwrap();
+    let draft = Document::from_request_draft(
+        root.join("draft.yml"),
+        imported.document.to_string().into(),
+        &[],
+    )
+    .unwrap();
+    let loaded = LoadedRequest::standalone(draft).unwrap();
+    assert!(loaded.request.value()["http"]["body"]["data"] == payload);
+    assert!(prepare(&loaded, &ExecutionContext::default()).is_ok());
+
+    let saved = create_request_from_draft(
+        root.to_owned(),
+        String::new(),
+        "Imported cURL".into(),
+        imported.document,
+    )
+    .await
+    .unwrap();
+    assert!(saved.original().len() < 8 * 1024 * 1024);
+    let loaded = load_request(root, "imported-curl.yml", None).await.unwrap();
+    let request = prepare(&loaded, &ExecutionContext::default()).unwrap();
+    assert_eq!(
+        execute(request, &CancellationToken::new())
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let received = (&mut mock.received).await.unwrap();
+    let (_, body) = std::str::from_utf8(&received)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap();
+    assert!(body == payload);
 }
 
 #[tokio::test]
@@ -866,4 +931,15 @@ fn curl_allows_literal_tildes_within_words() {
     );
     assert_eq!(preview.document["http"]["headers"][0]["value"], "~group");
     assert!(preview_curl_import("curl --data-raw ~user https://example.test").is_err());
+}
+
+#[test]
+fn curl_keeps_a_hash_inside_an_unquoted_word() {
+    use nimblepost_core::preview_curl_import;
+    let preview = preview_curl_import("curl --data-raw color=#fff https://example.test").unwrap();
+    assert_eq!(preview.document["http"]["body"]["data"], "color=#fff");
+    let rejected = preview_curl_import("curl https://example.test # trailing comment")
+        .err()
+        .unwrap();
+    assert_eq!(rejected.code, "unsupported-feature");
 }

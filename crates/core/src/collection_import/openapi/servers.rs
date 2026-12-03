@@ -135,7 +135,11 @@ pub(super) fn base(server: &Server, origin: Option<&str>) -> Converted<String> {
         server.url.clone()
     };
     let parsed = absolute(&value)?;
-    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+    // The root supplies no path prefix. Other server paths keep their empty segments.
+    if parsed.path() == "/" {
+        return Ok(parsed.origin().ascii_serialization());
+    }
+    Ok(parsed.to_string())
 }
 
 fn absolute(value: &str) -> Converted<Url> {
