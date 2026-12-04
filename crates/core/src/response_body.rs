@@ -30,11 +30,14 @@ impl ResponseBody {
     }
 
     fn reserve(&mut self, required: usize) {
+        #[cfg(target_os = "macos")]
         let bytes = match &mut self.storage {
             Storage::Heap(bytes) => bytes,
-            #[cfg(target_os = "macos")]
             Storage::Mapped(_) => return,
         };
+        #[cfg(not(target_os = "macos"))]
+        let Storage::Heap(bytes) = &mut self.storage;
+
         #[cfg(target_os = "macos")]
         if self.reclaimable && required >= 1024 * 1024 {
             if let Some(mut mapping) = AnonymousBody::new() {
