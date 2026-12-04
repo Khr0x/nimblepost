@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import { version as appVersion } from '../package.json';
   import { isTauri } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -7,8 +8,10 @@
   import { applyAppearance, resolveScheme, saveAppearance, type Appearance } from '$lib/layout/theme';
   import { SIDEBAR_MIN_WIDTH, sidebarMaxWidth, clampSidebarWidth, readSidebarWidth, saveSidebarWidth } from '$lib/layout/sidebar';
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
-  import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type VariablePreview } from '$lib/desktop/api';
-  import { fileTree, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
+  import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type SendInput, type VariablePreview } from '$lib/desktop/api';
+  import { fileTree, folderLabel, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
+  import { environmentColor } from '$lib/features/environments/appearance';
+  import { readPreviewPreferences, savePreviewPreferences } from '$lib/features/environments/preview-preferences';
   import { environmentSecrets } from '$lib/features/environments/secrets';
   import { defaultsFilePath, refreshDefaultsTabs, refreshDescendantDefaults } from '$lib/features/collections/defaults';
   import CollectionImport from '$lib/features/collections/CollectionImport.svelte';
@@ -18,7 +21,7 @@
   import { invalidateGitIndex } from '$lib/features/collections/git-index';
   import { gitDraftMatcher, gitFilePath, isGitPathWithin } from '$lib/features/collections/git-drafts';
   import { comparableRequestDocument, untitledDraft, discardUntitledTab, refreshTabDraft, refreshExternalTab, type RequestTab } from '$lib/features/requests/request-tabs';
-  import { captureRecovery, restoreRecovery, recoverAsUntitled, type RecoverySnapshot } from '$lib/features/requests/recovery';
+  import { captureRecovery, restoreRecovery, recoverAsUntitled, detachMissingCollectionRequests, type RecoverySnapshot, type RecoveryView } from '$lib/features/requests/recovery';
   import UrlInput from '$lib/features/requests/UrlInput.svelte';
   import { editRequestUrl, requestUrlWithParams } from '$lib/features/requests/request-url';
   import RequestEditor from '$lib/features/requests/RequestEditor.svelte';
@@ -28,16 +31,14 @@
   import brandLight from './assets/nimblepost-glyph-light.svg';
   import brandDark from './assets/nimblepost-glyph-dark.svg';
   import { Button, buttonVariants } from '$lib/components/ui/button';
-  import { Checkbox } from '$lib/components/ui/checkbox';
   import { Input } from '$lib/components/ui/input';
   import * as Breadcrumb from '$lib/components/ui/breadcrumb';
   import * as Dialog from '$lib/components/ui/dialog';
-  import * as Collapsible from '$lib/components/ui/collapsible';
   import { Separator } from '$lib/components/ui/separator';
   import * as Select from '$lib/components/ui/select';
   import * as ContextMenu from '$lib/components/ui/context-menu';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Sun, Trash2, X } from '@lucide/svelte';
+  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Shield, Sun, Trash2, X } from '@lucide/svelte';
 
   let { initialAppearance, systemTheme }: { initialAppearance: Appearance; systemTheme: MediaQueryList } = $props();
   let appearance = $state(untrack(() => initialAppearance));
@@ -241,6 +242,7 @@
   function restoreUrlInput() { urlTyping = null; urlEditIssue = ''; }
   $effect(() => { activeRequestTab; restoreUrlInput(); });
   let environment = $state('');
+  let dotenvId = $state<number | null>(null);
   const environmentOptions = $derived([{ value: '0', label: 'No environment' }, ...(collection?.environments ?? []).map((name, index) => ({ value: String(index + 1), label: name }))]);
   let baseUrl = $state('');
   let busy = $state(false);
@@ -270,7 +272,7 @@
     for (const id of pendingResponseBodies) if (!visibleIds.has(id)) void releaseResponseBody(id);
   });
   let scriptsForTab = $state<number | null>(null);
-  const hasRequestScripts = $derived(!!draft?.value.runtime?.scripts?.length);
+  const canRunScripts = $derived(!!collection || !!draft?.value.runtime?.scripts?.length);
   $effect(() => { activeRequestTab; draft?.revision; scriptsForTab = null; });
   let nextRequestTab = 0;
   let closingRequestTab = $state<number | null>(null);
@@ -308,15 +310,15 @@
   const workspaceBusy = $derived(busy || loading || gitOperating || defaultsTabs.some(tab => tab.pending));
   let nextGitTab = 0;
   let gitOpening = false;
-  const variableContextKey = $derived(`${collection?.root ?? ''}:${selected}:${environment}:${draft?.revision ?? 0}:${variableContextVersion}`);
+  const variableContextKey = $derived(JSON.stringify([collection?.root, selected, environment, dotenvId, draft?.revision, variableContextVersion]));
   let inherited = $state<VariablePreview[]>([]), loadedContext = $state(''), variableIssue = $state('');
   $effect(() => {
     const key = variableContextKey;
     if (!workbenchOpen) return;
-    const path = selected || null, env = environment || null;
+    const path = selected || null, env = environment || null, file = dotenvId;
     let current = true;
     inherited = []; loadedContext = ''; variableIssue = '';
-    void untrack(() => api.variables(path, env)).then(rows => {
+    void untrack(() => api.variables(path, env, file)).then(rows => {
       if (current) { inherited = rows; loadedContext = key; }
     }).catch(() => { if (current) variableIssue = 'Inherited variables could not be loaded. Change environment or reopen the request to retry.'; });
     return () => { current = false; };
@@ -336,10 +338,77 @@
 
   let EnvironmentManager = $state<typeof import('$lib/features/environments/EnvironmentManager.svelte').default | null>(null);
   let addingEnvironment = $state(false);
+  type AttachedEnvFile = NonNullable<Awaited<ReturnType<typeof api.chooseDotenv>>>;
+  const envFilesByCollection = new SvelteMap<string, AttachedEnvFile[]>();
+  const attachedEnvFiles = $derived(envFilesByCollection.get(collection?.root ?? '') ?? []);
+  const activeEnvFile = $derived(attachedEnvFiles.find(file => file.id === dotenvId));
+  let selectedEnvFile = $state<AttachedEnvFile | null>(null);
+  let envFileImport = $state<AttachedEnvFile | null>(null);
+  let copyEnvironmentRevision = $state<number | undefined>(undefined);
+  let deletingEnvironment = $state(false);
+  const requestPreviewTitle = 'Request preview';
+  let resolutionOpen = $state(false);
+  const previewPreferences = $state(readPreviewPreferences());
+  $effect(() => {
+    savePreviewPreferences({
+      compare: previewPreferences.compare,
+      preferWide: previewPreferences.preferWide,
+      preferredWidth: previewPreferences.preferredWidth,
+    });
+  });
+  let previousPreviewEnvironment: string | null = null;
+  $effect.pre(() => {
+    if (loading || !draft) return;
+    const next = dotenvId === null ? environment : null;
+    untrack(() => {
+      // Keep the same pair when the comparison environment becomes active.
+      if (next !== null && previousPreviewEnvironment !== null && previousPreviewEnvironment !== next && next === previewPreferences.compare) {
+        previewPreferences.compare = previousPreviewEnvironment;
+      }
+    });
+    previousPreviewEnvironment = next;
+  });
+  let requestLayoutWidth = $state(0);
+  const previewStacked = $derived(requestLayoutWidth < 720);
+  let sendMenuTrigger = $state<HTMLButtonElement | null>(null);
+  async function closeRequestResolution() {
+    resolutionOpen = false;
+    await tick();
+    sendMenuTrigger?.focus();
+  }
+  let protectedSend = $state.raw<{ key: string; input: SendInput } | null>(null);
+  const approvedOrigins = new Map<string, string>();
+  const protections = new SvelteMap<string, boolean>();
+  const protectionKey = (root: string, name: string) => 'nimblepost.protectedEnvironment.' + JSON.stringify([root, name]);
+  function environmentProtected(name: string, owner = collection) {
+    if (!name || !owner) return false;
+    const key = protectionKey(owner.root, name);
+    try { return protections.get(key) ?? localStorage.getItem(key) === 'true'; }
+    catch { return protections.get(key) ?? false; }
+  }
+  function setEnvironmentProtection(root: string, name: string, enabled: boolean) {
+    const key = protectionKey(root, name);
+    protections.set(key, enabled);
+    approvedOrigins.delete(key);
+    try {
+      if (enabled) localStorage.setItem(key, 'true');
+      else localStorage.removeItem(key);
+    } catch {
+      environmentError = 'Protection could not be saved to this profile. The setting applies to this session.';
+    }
+  }
+  const activeEnvironmentColor = $derived(environmentColor(collection?.environmentColors?.[environment]));
+  const activeEnvironmentProtected = $derived(environmentProtected(environment, collection));
   let environmentMenuTrigger = $state<HTMLButtonElement | null>(null);
   let newEnvironment = $state('');
-  let secretNames = $state<string[]>([]);
-  let secrets = $state<Record<string, string>>({});
+  let managedSecretNames = $state<string[]>([]);
+  const secretsByEnvironment = new SvelteMap<string, Record<string, string>>();
+  let requestSecrets = $state<Record<string, string>>({});
+  const secrets = $derived({ ...secretsByEnvironment.get(environment), ...requestSecrets });
+  const providedRequestSecrets = $derived([
+    ...Object.keys(secrets),
+    ...(loadedContext === variableContextKey ? inherited.filter(row => row.scope === 'dotenv').map(row => row.name) : []),
+  ]);
   let history = $state<HistoryView>({ entries: [], warning: null });
   const historyDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'medium' });
   function formatHistoryDate(timestamp: number) {
@@ -356,8 +425,9 @@
     ...(environmentTab && collection ? [{ id: 'environments', kind: 'environments' as const, label: 'Environments',
       title: 'Environments for ' + collection.name, dirty: !!envDraft?.edits.length }] : []),
     ...defaultsTabs.map(tab => {
-      const label = tab.folder ? 'Folder defaults · ' + tab.folder : 'Collection defaults';
-      return { id: tab.id, kind: 'defaults' as const, label, title: label, dirty: tab.dirty };
+      const label = tab.folder ? folderLabel(tab.folder, collection?.folderNames) : 'Collection';
+      const title = tab.folder ? 'Folder settings · ' + tab.folder : 'Collection settings';
+      return { id: tab.id, kind: 'defaults' as const, label, title, dirty: tab.dirty };
     }),
   ]);
   let notice = $state('');
@@ -409,17 +479,18 @@
   let menuPath = $state('');
   let menuFolder = $state(false);
   let menuCollection = $state(false);
+  const menuMissing = $derived(menuCollection && workspace?.collections.some(owner => owner.root === menuRoot && owner.missing));
   const menuIsBundled = $derived(workspace?.collections.some(owner => owner.root === menuRoot && owner.bundled) ?? false);
   const menuCannotCreate = $derived(workspace?.collections.some(owner => owner.root === menuRoot && (owner.readOnly || !!owner.warning)) ?? true);
   let menuInvoker: HTMLElement | null = null;
   let creationReturnFocus: HTMLElement | null = null;
-  const treeFocusTargets = new WeakMap<HTMLElement, { root: string; path: string; kind: TreeKind; action: boolean }>();
+  const treeFocusTargets = new WeakMap<HTMLElement, { root: string; path: string; kind: TreeKind; button: string }>();
   function rememberTreeFocus(target: HTMLElement | null) {
     const row = target?.closest<HTMLElement>('[data-tree-root]');
     if (target && row?.dataset.treeRoot) treeFocusTargets.set(target, {
       root: row.dataset.treeRoot, path: row.dataset.treePath ?? '',
       kind: row.dataset.treeCollection === 'true' ? 'collection' : row.dataset.treeFolder === 'true' ? 'folder' : target.classList.contains('tree-create') ? 'empty' : 'request',
-      action: target.classList.contains('tree-action'),
+      button: target.classList.contains('tree-action') ? '.tree-action' : target.classList.contains('tree-toggle') ? '.tree-toggle' : 'button:not(.tree-toggle)',
     });
     return target;
   }
@@ -434,7 +505,7 @@
   $effect(() => {
     if (!recoveryReady || recoveryBlocked || !workspace || loading || closingWindow) return;
     const began = import.meta.env.VITE_NATIVE_VALIDATION === '1' ? performance.now() : 0;
-    const snapshot = captureRecovery(workspace.activeWorkspaceId, requestTabs, activeRequestTab, draft, environment, home);
+    const snapshot = captureRecovery(workspace.activeWorkspaceId, requestTabs, activeRequestTab, draft, environment, home, dotenvId);
     if (import.meta.env.VITE_NATIVE_VALIDATION === '1') recordStage('recovery-capture', began, requestTabs.length);
     const timer = setTimeout(() => { void persistRecovery(snapshot); }, 400);
     return () => clearTimeout(timer);
@@ -463,7 +534,7 @@
       if (unsavedTool) { event.preventDefault(); await requestCloseTool(unsavedTool.id); return; }
       finishRequestName();
       closingWindow = true; loading = true;
-      const saved = !!workspace && await persistRecovery(captureRecovery(workspace.activeWorkspaceId, requestTabs, activeRequestTab, draft, environment, home));
+      const saved = !!workspace && await persistRecovery(captureRecovery(workspace.activeWorkspaceId, requestTabs, activeRequestTab, draft, environment, home, dotenvId));
       if (!saved && (unsavedTabs || isEdited)) { event.preventDefault(); closingWindow = false; loading = false; }
     });
     return () => { void listener.then(unlisten => unlisten()); };
@@ -478,7 +549,7 @@
   }
   async function refreshExternalCollections() {
     if (externalDisposed || closingWindow) return;
-    if (workspaceBusy || chunkLoading || creation || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
+    if (workspaceBusy || chunkLoading || creation || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || deletingEnvironment || protectedSend || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
     if (!workspace) return;
     const roots = new Set(pendingExternalRoots); pendingExternalRoots.clear();
     if (!roots.size) return;
@@ -527,15 +598,18 @@
         }
       }
       if (collection && roots.has(collection.root) && !collection.warning) {
+        for (const name of secretsByEnvironment.keys()) {
+          if (!collection.environments.includes(name)) secretsByEnvironment.delete(name);
+        }
         if (environment && !collection.environments.includes(environment)) applyRequestEnvironment('', null);
         let activeEnvironment: RequestInfo | undefined;
         if (managedEnvironment && !envDraft?.edits.length) {
           if (!collection.environments.includes(managedEnvironment)) {
-            managedEnvironment = ''; envDraft = null; environmentError = '';
+            managedEnvironment = ''; envDraft = null; managedSecretNames = []; environmentError = '';
           } else {
             try {
               const view = await api.environment(managedEnvironment);
-              envDraft = draftFrom(view); environmentError = '';
+              acceptManagedEnvironment(view); environmentError = '';
               if (managedEnvironment === environment) activeEnvironment = view;
             } catch {
               envDraft = null;
@@ -546,7 +620,7 @@
         const reloadError = 'The request environment could not be reloaded. Refresh collections to retry.';
         if (error === reloadError) error = '';
         if (environment) {
-          try { applyRequestEnvironment(environment, activeEnvironment ?? await api.inspectEnvironment(environment), secrets); }
+          try { applyRequestEnvironment(environment, activeEnvironment ?? await api.inspectEnvironment(environment), requestSecrets); }
           catch { error = reloadError; }
         }
         await refreshDefaultsTabs(defaultsTabs);
@@ -583,7 +657,7 @@
   function canLeave() { if (unsavedTabs || isEdited || collectionEditorsDirty) { error = 'Save or close your unsaved editors before switching workspaces or collections.'; return false; } return true; }
   function stashRequestTab() {
     const item = requestTabs.find(item => item.id === activeRequestTab);
-    if (item && draft) Object.assign(item, { draft, environment, baseUrl, response, body, offset, decoder: response?.text ? decoder : undefined });
+    if (item && draft) Object.assign(item, { draft, environment, dotenvId, baseUrl, response, body, offset, decoder: response?.text ? decoder : undefined });
   }
   async function closeCurlImport() {
     if (curlImportOpen === 'menu') { cancelCreation(); return; }
@@ -601,7 +675,7 @@
       draft = draftFrom({ name: imported.info.name, method: imported.http.method, url: imported.http.url,
         revision: 0, diagnostics: [], document: imported });
       editDraft(draft, ['info', 'name'], imported.info.name);
-      environment = ''; baseUrl = ''; secretNames = []; secrets = {};
+      environment = ''; dotenvId = null; baseUrl = ''; requestSecrets = {};
     } else {
       draft = untitledDraft();
       if (creationName.trim()) editDraft(draft, ['info', 'name'], creationName.trim());
@@ -611,7 +685,7 @@
     selected = ''; requestName = draft.value.info.name; method = draft.value.http.method; url = draft.value.http.url;
     response = null; body = ''; offset = 0; decoder = new TextDecoder(); error = ''; notice = ''; home = false; manageWorkspacesOpen = false;
     activeRequestTab = ++nextRequestTab;
-    requestTabs.push({ id: activeRequestTab, root: collection?.root ?? null, path: '', source: null, draft, environment, baseUrl, response: null, body: '', offset: 0 });
+    requestTabs.push({ id: activeRequestTab, root: collection?.root ?? null, path: '', source: null, draft, environment, dotenvId, baseUrl, response: null, body: '', offset: 0 });
     await tick(); document.querySelector<HTMLInputElement>('input[aria-label="Request URL"]')?.focus();
   }
   async function activateRequestTab(id: number, internal = false) {
@@ -649,7 +723,9 @@
       }
       activeRequestTab = id; selected = item.path; draft = item.draft;
       requestName = draft.value.info?.name ?? 'Untitled'; method = draft.value.http?.method ?? 'GET'; url = draft.value.http?.url ?? '';
-      applyRequestEnvironment(nextEnvironment, environmentView); baseUrl = item.baseUrl;
+      applyRequestEnvironment(nextEnvironment, environmentView);
+      dotenvId = attachedEnvFiles.some(file => file.id === item.dotenvId) ? item.dotenvId! : null;
+      baseUrl = item.baseUrl;
       response = item.response; body = item.body; offset = item.offset; decoder = item.decoder ?? new TextDecoder(); notice = item.recoveryNotice ?? ''; home = false;
     } catch (e) {
       error = String(e);
@@ -674,9 +750,9 @@
       creationReturnFocus = rememberTreeFocus(document.activeElement instanceof HTMLElement ? document.activeElement : null);
       closeTabError = ''; closingRequestTab = id; return;
     }
-    await removeRequestTab(id);
+    await removeRequestTab(id, true);
   }
-  async function removeRequestTab(id: number) {
+  async function removeRequestTab(id: number, restoreFocus = false) {
     const responseId = id === activeRequestTab ? response?.id : requestTabs.find(item => item.id === id)?.response?.id;
     requestTabs = requestTabs.filter(item => item.id !== id);
     const released = responseId === undefined ? Promise.resolve() : releaseResponseBody(responseId);
@@ -686,6 +762,10 @@
       if (next) await activateRequestTab(next.id);
     }
     await released;
+    if (restoreFocus) {
+      await tick();
+      if (document.activeElement === document.body) await focusWorkspaceTab();
+    }
   }
   async function saveClosingTab() {
     const id = closingRequestTab;
@@ -699,13 +779,13 @@
       closingRequestTab = null; closeAfterSave = id;
       await saveRequest();
     } else if (await saveRequest()) {
-      closingRequestTab = null; await removeRequestTab(id);
+      closingRequestTab = null; await removeRequestTab(id, true);
     } else closeTabError = error;
   }
   async function discardClosingTab() {
     const id = closingRequestTab;
     if (id === null || busy || loading) return;
-    closingRequestTab = null; await removeRequestTab(id);
+    closingRequestTab = null; await removeRequestTab(id, true);
   }
   function cancelCreation() { curlImportOpen = false; creation = null; closeAfterSave = null; creatingSaveCollection = false; savingExternalCopy = false; }
   function accept(view: RequestInfo, nextDraft = draftFrom(view)) {
@@ -715,7 +795,7 @@
     if (existing) Object.assign(existing, { root: collection?.root ?? null, path: selected, source: view, draft, restored: false, recoveryNotice: '', externalChange: '' });
     else if (selected) {
       activeRequestTab = ++nextRequestTab;
-      requestTabs.push({ id: activeRequestTab, root: collection?.root ?? null, path: selected, source: view, draft, environment, baseUrl, response: null, body: '', offset: 0 });
+      requestTabs.push({ id: activeRequestTab, root: collection?.root ?? null, path: selected, source: view, draft, environment, dotenvId, baseUrl, response: null, body: '', offset: 0 });
     }
     if (collection && selected) {
       requestSummaries[collection.root] ??= {};
@@ -729,8 +809,13 @@
   function editVariable(name: string, text: string) {
     if (!draft || busy || loading) return;
     const variable = variables.find(row => row.name === name);
+    if (variable?.scope === 'dotenv') return;
     if (variable?.scope === 'runtime') { baseUrl = text; return; }
-    if (variable?.secret) { secrets[name] = text; return; }
+    if (variable?.secret) {
+      if (variable.scope === 'environment' && environment) setEnvironmentSecret(environment, name, text);
+      else requestSecrets = { ...requestSecrets, [name]: text };
+      return;
+    }
     const rows = Array.isArray(draft.value.runtime?.variables) ? draft.value.runtime.variables : [];
     const index = rows.findIndex((row: Config) => row.name === name && !row.disabled);
     if (index < 0) change(['runtime', 'variables'], [...rows, { name, value: text }]);
@@ -813,15 +898,37 @@
     } catch (e) { error = String(e); }
     finally { loading = false; }
   }
+  function syncEnvironmentSecrets(name: string, view: RequestInfo | null) {
+    const { names, values } = environmentSecrets(view?.document.variables ?? [], secretsByEnvironment.get(name));
+    if (Object.keys(values).length) secretsByEnvironment.set(name, values);
+    else secretsByEnvironment.delete(name);
+    if (managedEnvironment === name) managedSecretNames = names;
+  }
+  function setEnvironmentSecret(env: string, name: string, value: string) {
+    const values = { ...secretsByEnvironment.get(env) };
+    if (value) secretsByEnvironment.set(env, { ...values, [name]: value });
+    else {
+      delete values[name];
+      if (Object.keys(values).length) secretsByEnvironment.set(env, values);
+      else secretsByEnvironment.delete(env);
+    }
+  }
+  function acceptManagedEnvironment(view: RequestInfo) {
+    managedEnvironment = view.name;
+    envDraft = draftFrom(view);
+    syncEnvironmentSecrets(view.name, view);
+  }
   function applyRequestEnvironment(name: string, view: RequestInfo | null, supplied?: Record<string, string>) {
-    const { names, values } = environmentSecrets(view?.document.variables ?? [], supplied);
+    if (name) syncEnvironmentSecrets(name, view);
     environment = name;
-    secretNames = names;
-    secrets = values;
+    requestSecrets = environmentSecrets(view?.document.variables ?? [], supplied).values;
   }
   async function environmentChanged(next = environment) {
     const wasLoading = loading; loading = true;
-    try { applyRequestEnvironment(next, next ? await api.inspectEnvironment(next) : null); }
+    try {
+      applyRequestEnvironment(next, next ? await api.inspectEnvironment(next) : null);
+      dotenvId = null;
+    }
     catch (e) { error = String(e); }
     finally { loading = wasLoading; }
   }
@@ -832,7 +939,7 @@
         environmentError = 'Save or discard these changes before creating another environment.';
         return;
       }
-      error = ''; newEnvironment = ''; addingEnvironment = true;
+      error = ''; copyEnvironmentRevision = undefined; envFileImport = null; newEnvironment = ''; addingEnvironment = true;
       return;
     }
     if (!environmentTab) {
@@ -840,7 +947,7 @@
       try {
         EnvironmentManager ??= (await import('$lib/features/environments/EnvironmentManager.svelte')).default;
         managedEnvironment = environment || collection.environments[0] || '';
-        if (managedEnvironment) envDraft = draftFrom(await api.environment(managedEnvironment));
+        if (managedEnvironment) acceptManagedEnvironment(await api.environment(managedEnvironment));
       } catch (e) { environmentError = String(e); }
       finally { loading = false; }
       if (!EnvironmentManager) { error = 'Environments could not be opened. Please retry.'; return; }
@@ -849,66 +956,208 @@
     await activateToolTab('environments');
   }
   async function chooseEnvironment(name: string) {
-    if (workspaceBusy || name === environment || (name && !collection?.environments.includes(name))) return;
+    if (workspaceBusy || (name === environment && dotenvId === null) || (name && !collection?.environments.includes(name))) return;
     error = '';
     await environmentChanged(name);
   }
+  function activateDotenv(id: number) {
+    if (!attachedEnvFiles.some(file => file.id === id)) return;
+    applyRequestEnvironment('', null);
+    dotenvId = id;
+    error = '';
+  }
+  function chooseRequestEnvironment(value: string) {
+    if (workspaceBusy) return;
+    if (value.startsWith('dotenv:')) activateDotenv(Number(value.slice(7)));
+    else void chooseEnvironment(collection?.environments[Number(value) - 1] ?? '');
+  }
   async function selectManagedEnvironment(name: string) {
     if (workspaceBusy || !collection?.environments.includes(name)) return;
+    if (managedEnvironment === name && envDraft) { selectedEnvFile = null; return; }
     if (envDraft?.edits.length) { environmentError = 'Save or discard these changes before choosing another environment.'; return; }
-    if (managedEnvironment === name && envDraft) return;
     if (environmentSaved) notice = '';
     loading = true; environmentError = '';
     try {
-      envDraft = draftFrom(await api.environment(name));
-      managedEnvironment = name;
+      acceptManagedEnvironment(await api.environment(name));
+      selectedEnvFile = null;
     } catch (e) { environmentError = String(e); }
     finally { loading = false; }
+  }
+  function canAddManagedEnvironment() {
+    if (workspaceBusy || !collection || collection.readOnly || collection.warning) return false;
+    if (!envDraft?.edits.length) return true;
+    environmentError = 'Save or discard these changes before adding another environment.';
+    return false;
+  }
+  function registerEnvironment(view: RequestInfo) {
+    if (!collection) return;
+    collection.environments = [...collection.environments, view.name].sort();
+    updateEnvironmentColor(view);
+    if (collection.bundled) queueExternalRefresh([collection.root]);
+    if (environmentOpen) {
+      if (environmentSaved) notice = '';
+      acceptManagedEnvironment(view); environmentError = ''; selectedEnvFile = null;
+    } else { applyRequestEnvironment(view.name, view); dotenvId = null; }
+  }
+  async function importManagedEnvironment(trigger: HTMLElement) {
+    if (!canAddManagedEnvironment()) return;
+    loading = true; environmentError = '';
+    try {
+      const view = await api.importEnvironment();
+      if (view) registerEnvironment(view);
+    } catch (e) { environmentError = String(e); }
+    finally {
+      loading = false;
+      await tick();
+      if (environmentOpen) trigger.focus();
+    }
+  }
+  async function addManagedEnvFile(trigger: HTMLElement | null, activate = false) {
+    if (workspaceBusy || !collection) return;
+    const root = collection.root;
+    loading = true; environmentError = '';
+    if (activate) error = '';
+    try {
+      const file = await api.chooseDotenv();
+      if (file && collection?.root === root) {
+        envFilesByCollection.set(root, [...attachedEnvFiles.filter(item => item.id !== file.id), file]);
+        if (activate) activateDotenv(file.id);
+        else selectedEnvFile = file;
+        variableContextVersion++;
+      }
+    } catch (e) {
+      if (activate) error = String(e);
+      else environmentError = String(e);
+    } finally {
+      loading = false;
+      await tick();
+      trigger?.focus();
+    }
+  }
+  function beginEnvFileImport(file: AttachedEnvFile) {
+    if (!file.keys.length || !canAddManagedEnvironment()) return;
+    error = ''; copyEnvironmentRevision = undefined; envFileImport = file;
+    newEnvironment = file.name.replace(/^\.env\.?|\.env$/g, '').slice(0, 128) || 'Imported environment';
+    addingEnvironment = true;
   }
   async function createEnvironment() {
     if (workspaceBusy || !newEnvironment.trim() || !collection || collection.readOnly || collection.warning) return;
     loading = true; error = '';
     try {
-      const view = await api.createEnvironment(newEnvironment.trim(), !environmentOpen);
-      collection.environments = [...collection.environments, view.name].sort();
-      if (environmentOpen) {
-        if (environmentSaved) notice = '';
-        envDraft = draftFrom(view); managedEnvironment = view.name; environmentError = '';
-      } else applyRequestEnvironment(view.name, view);
-      newEnvironment = ''; addingEnvironment = false;
+      const name = newEnvironment.trim();
+      const view = envFileImport
+        ? await api.importEnvironmentKeys(name, envFileImport.keys)
+        : await api.createEnvironment(name, !environmentOpen, copyEnvironmentRevision);
+      registerEnvironment(view);
+      newEnvironment = ''; addingEnvironment = false; copyEnvironmentRevision = undefined; envFileImport = null;
     } catch (e) { error = String(e); }
     finally { loading = false; }
   }
+  function updateEnvironmentColor(view: RequestInfo, previousName = view.name) {
+    if (!collection) return;
+    const colors = { ...collection.environmentColors };
+    delete colors[previousName];
+    const color = environmentColor(view.document.color);
+    if (color) Object.defineProperty(colors, view.name, { value: color, enumerable: true, configurable: true });
+    collection.environmentColors = colors;
+  }
+  async function startEnvironmentAction(name: string, action: 'duplicate' | 'delete') {
+    if (!collection || collection.readOnly || collection.warning || workspaceBusy || envDraft?.edits.length) return;
+    if (managedEnvironment !== name || !envDraft) await selectManagedEnvironment(name);
+    if (managedEnvironment !== name || !envDraft || workspaceBusy) return;
+    selectedEnvFile = null;
+    if (action === 'duplicate') startEnvironmentCopy();
+    else { environmentError = ''; deletingEnvironment = true; }
+  }
+  async function exportEnvironment(name: string, trigger: HTMLElement) {
+    if (workspaceBusy || !collection?.environments.includes(name)) return;
+    loading = true; environmentError = ''; notice = '';
+    try {
+      if (await api.exportEnvironment(name)) notice = 'Environment exported.';
+    } catch (e) { environmentError = String(e); }
+    finally {
+      loading = false;
+      await tick();
+      if (environmentOpen) trigger.focus();
+    }
+  }
+  function startEnvironmentCopy() {
+    if (!envDraft || envDraft.edits.length || !collection || workspaceBusy) return;
+    const name = managedEnvironment;
+    let suffix = ' copy';
+    let copyName = name.slice(0, 128 - suffix.length) + suffix;
+    let number = 2;
+    while (collection.environments.includes(copyName)) {
+      suffix = ` copy ${number++}`;
+      copyName = name.slice(0, 128 - suffix.length) + suffix;
+    }
+    error = ''; copyEnvironmentRevision = envDraft.revision; newEnvironment = copyName; addingEnvironment = true;
+  }
+  async function deleteManagedEnvironment() {
+    if (!envDraft || !collection || workspaceBusy || envDraft.edits.length) return;
+    const name = managedEnvironment;
+    loading = true; environmentError = '';
+    try {
+      await api.deleteEnvironment(envDraft.revision);
+      deletingEnvironment = false;
+      collection.environments = collection.environments.filter(value => value !== name);
+      const colors = { ...collection.environmentColors };
+      delete colors[name];
+      collection.environmentColors = colors;
+      setEnvironmentProtection(collection.root, name, false);
+      secretsByEnvironment.delete(name);
+      for (const tab of requestTabs) {
+        if (tab.root === collection.root && tab.environment === name) tab.environment = '';
+      }
+      if (environment === name) applyRequestEnvironment('', null);
+      managedEnvironment = ''; managedSecretNames = []; envDraft = null;
+      variableContextVersion++;
+      notice = 'Environment deleted.';
+      if (collection.bundled) queueExternalRefresh([collection.root]);
+    } catch (e) { environmentError = String(e); }
+    finally { loading = false; }
+  }
+
   async function saveEnvironment(): Promise<boolean> {
     if (!envDraft?.edits.length || !collection || collection.readOnly || collection.warning || workspaceBusy) return false;
     loading = true; environmentError = '';
     try {
       const old = managedEnvironment; const view = await api.save(envDraft.revision, envDraft.edits);
-      envDraft = draftFrom(view); managedEnvironment = view.name;
+      if (old !== view.name) {
+        secretsByEnvironment.delete(old);
+        if (environmentProtected(old, collection)) {
+          setEnvironmentProtection(collection.root, view.name, true);
+          setEnvironmentProtection(collection.root, old, false);
+        }
+      }
+      updateEnvironmentColor(view, old);
+      acceptManagedEnvironment(view);
       collection.environments = collection.environments.map(name => name === old ? view.name : name).sort();
       for (const tab of requestTabs) {
         if (tab.root === collection.root && tab.environment === old) tab.environment = view.name;
       }
       if (environment === old) applyRequestEnvironment(view.name, view);
       variableContextVersion++;
+      if (collection.bundled) queueExternalRefresh([collection.root]);
       notice = 'Environment saved.';
       return true;
     } catch (e) { environmentError = String(e); return false; }
     finally { loading = false; }
   }
   function resetEnvironmentTab() {
-    environmentTab = false; managedEnvironment = ''; envDraft = null; environmentError = '';
+    environmentTab = false; managedEnvironment = ''; managedSecretNames = []; envDraft = null; environmentError = '';
+    selectedEnvFile = null; envFileImport = null;
   }
   function resetCollectionEditors() {
     if (environmentOpen || defaultsTabs.some(tab => tab.id === activeToolId)) activeToolId = null;
     resetEnvironmentTab();
     defaultsTabs = [];
   }
-  function closeEnvironmentCreation() { if (!loading) { addingEnvironment = false; error = ''; } }
+  function closeEnvironmentCreation() { if (!loading) { addingEnvironment = false; copyEnvironmentRevision = undefined; envFileImport = null; error = ''; } }
   async function discardEnvironment() {
     if (workspaceBusy) return;
     loading = true; environmentError = '';
-    try { envDraft = managedEnvironment ? draftFrom(await api.environment(managedEnvironment)) : null; }
+    try { if (managedEnvironment) acceptManagedEnvironment(await api.environment(managedEnvironment)); }
     catch (e) { environmentError = String(e); }
     finally { loading = false; }
   }
@@ -934,7 +1183,7 @@
     if (!tab) {
       loading = true; error = '';
       try { DefaultsEditor ??= (await import('$lib/features/collections/DefaultsEditor.svelte')).default; }
-      catch { error = 'Defaults could not be opened. Please retry.'; return; }
+      catch { error = 'Settings could not be opened. Please retry.'; return; }
       finally { loading = false; }
       tab = { id: 'defaults-' + ++nextDefaultsTab, folder, pending: true, dirty: false };
       defaultsTabs.push(tab);
@@ -1125,14 +1374,16 @@
     if (!row) { event.preventDefault(); return; }
     menuInvoker = rememberTreeFocus(event.target instanceof Element ? event.target.closest<HTMLElement>('button') ?? row.querySelector('button') : null);
     const owner = workspace?.collections.find(collection => collection.root === row.dataset.treeRoot);
-    if (!owner || ((owner.readOnly || owner.warning) && row.dataset.treeCollection !== 'true')) { event.preventDefault(); return; }
-    menuRoot = owner.root; menuPath = row.dataset.treePath!; menuFolder = row.dataset.treeFolder === 'true'; menuCollection = row.dataset.treeCollection === 'true';
+    if (!owner) { event.preventDefault(); return; }
+    const collectionRow = row.dataset.treeCollection === 'true' || !!owner.missing;
+    if ((owner.readOnly || owner.warning) && !collectionRow) { event.preventDefault(); return; }
+    menuRoot = owner.root; menuPath = row.dataset.treePath!; menuFolder = row.dataset.treeFolder === 'true'; menuCollection = collectionRow;
   }
   async function restoreTreeFocus(target: HTMLElement | null) {
     const previous = target && treeFocusTargets.get(target);
     if (!previous) { target?.focus(); return !!target?.isConnected; }
     const row = await treeView?.reveal(previous.root, previous.path, previous.kind);
-    const button = row?.querySelector<HTMLElement>(previous.action ? '.tree-action' : 'button');
+    const button = row?.querySelector<HTMLElement>(previous.button);
     button?.focus();
     return !!button;
   }
@@ -1148,7 +1399,11 @@
     if (creation === 'collection' || creation === 'folder') creationFile = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
   }
   function updateCollection(result: Collection, activate = true) {
-    if (activate && collection && collection.root !== result.root) resetCollectionEditors();
+    if (activate && collection && collection.root !== result.root) {
+      resetCollectionEditors();
+      dotenvId = null;
+      secretsByEnvironment.clear(); requestSecrets = {};
+    }
     const previous = workspace?.collections.find(owner => owner.root === result.root);
     if (previous && !samePaths(result.requests, previous.requests)) {
       summaryAttempts.delete(result.root);
@@ -1166,7 +1421,7 @@
     activeToolId = null;
     manageWorkspacesOpen = false; home = true; error = ''; notice = '';
   }
-  async function applyWorkspace(result: WorkspaceView, recovered: RecoverySnapshot | null = null) {
+  async function applyWorkspace(result: WorkspaceView, recovery?: RecoveryView) {
     const renderStarted = import.meta.env.VITE_NATIVE_VALIDATION === '1' ? performance.now() : 0;
     gitTabs = workspace?.activeWorkspaceId === result.activeWorkspaceId
       ? gitTabs.filter(tab => result.collections.some(owner => owner.root === tab.collection.root && !owner.readOnly))
@@ -1175,12 +1430,19 @@
     resetCollectionEditors();
     requestSummaries = {};
     summaryAttempts.clear(); visibleSummaryRequests = [];
-    requestTabs = []; activeRequestTab = 0;
-    workspace = result; collection = null; selected = ''; draft = null; addingEnvironment = false; environment = ''; secretNames = []; secrets = {}; response = null; body = ''; offset = 0; decoder = new TextDecoder(); baseUrl = ''; notice = '';
+    requestTabs = []; activeRequestTab = 0; dotenvId = null;
+    envFilesByCollection.clear();
+    secretsByEnvironment.clear(); requestSecrets = {};
+    workspace = result; collection = null; selected = ''; draft = null; addingEnvironment = false; environment = ''; response = null; body = ''; offset = 0; decoder = new TextDecoder(); baseUrl = ''; notice = '';
     if (import.meta.env.VITE_NATIVE_VALIDATION === '1') void tick().then(() => recordStage('workspace-dom-flush', renderStarted, result.collections.reduce((count, owner) => count + owner.requests.length, 0)));
     watchWarning = result.watchWarning || lastWatchWarning;
     const active = result.collections.find(item => item.root === result.activeCollection && !item.warning);
+    const recovered = recovery?.snapshot;
     if (recovered?.workspaceId === result.activeWorkspaceId) {
+      for (const owner of result.collections) {
+        const files = recovery?.dotenvFiles?.[owner.root];
+        if (!owner.warning && files) envFilesByCollection.set(owner.root, files);
+      }
       if (active) updateCollection(active);
       requestTabs = restoreRecovery(recovered, result.collections);
       nextRequestTab = Math.max(nextRequestTab, ...requestTabs.map(item => item.id));
@@ -1198,7 +1460,7 @@
       recoveryBlocked = !!recovered.warning;
       recoveryWarning = recovered.warning ? 'The recovery file could not be loaded and has been preserved. Repair the file and restart NimblePost to back up tabs and drafts again.' : '';
       const applyStarted = import.meta.env.VITE_NATIVE_VALIDATION === '1' ? performance.now() : 0;
-      await applyWorkspace(result, recovered.snapshot);
+      await applyWorkspace(result, recovered);
       if (import.meta.env.VITE_NATIVE_VALIDATION === '1') recordStage('restore-apply', applyStarted);
       recoveryReady = true;
     }
@@ -1231,7 +1493,7 @@
           close: async (id: number) => { await closeRequestTab(id); if (closingRequestTab === id) await discardClosingTab(); },
           send: async (address: string) => { change(['http', 'url'], address); await send(); if (error || !response) throw new Error(error || 'No response'); },
           sendRaw: async (address: string) => { change(['http', 'url'], address); await send(); },
-          provideSecret: (name: string, value: string) => { secrets[name] = value; },
+          provideSecret: (name: string, value: string) => { requestSecrets = { ...requestSecrets, [name]: value }; },
           useEnvironment: () => chooseEnvironment('validation'),
           body: () => body,
           more: loadMore,
@@ -1314,9 +1576,41 @@
     beginCreate(kind, folder);
   }
   async function removeCollection(root: string) {
-    if (workspaceBusy || !canLeave()) return;
+    if (workspaceBusy || chunkLoading) return;
+    const missing = workspace?.collections.find(owner => owner.root === root)?.missing === true;
+    if (!missing && !canLeave()) return;
+    if (missing && collection?.root === root && collectionEditorsDirty) {
+      error = 'Keep your changes open until you finish editing the collection defaults or environments, then remove the collection.';
+      return;
+    }
     loading = true; error = '';
-    try { await applyWorkspace(await api.removeCollection(root)); }
+    try {
+      const result = await api.removeCollection(root, missing);
+      if (!missing) {
+        await applyWorkspace(result);
+        return;
+      }
+      const active = requestTabs.find(tab => tab.id === activeRequestTab && tab.root === root);
+      if (active) stashRequestTab();
+      detachMissingCollectionRequests(requestTabs, root);
+      if (active) {
+        selected = active.path;
+        notice = active.recoveryNotice ?? '';
+      }
+      if (collection?.root === root) {
+        resetCollectionEditors();
+        collection = null;
+        applyRequestEnvironment('', null);
+        dotenvId = null;
+        secretsByEnvironment.clear();
+      }
+      if (gitTabs.some(tab => tab.collection.root === root && tab.id === activeToolId)) activeToolId = null;
+      gitTabs = gitTabs.filter(tab => tab.collection.root !== root);
+      envFilesByCollection.delete(root);
+      pendingExternalRoots.delete(root);
+      workspace = result;
+      watchWarning = result.watchWarning || lastWatchWarning;
+    }
     catch (e) { error = String(e); }
     finally {
       loading = false;
@@ -1327,8 +1621,9 @@
   async function useCollection(result: Collection, example = false, path?: string, preferredEnvironment?: string) {
     activeToolId = null;
     requestTabs = []; activeRequestTab = 0;
-    home = false; updateCollection(result); selected = ''; response = null; body = ''; baseUrl = ''; draft = null; secrets = {}; notice = '';
+    home = false; updateCollection(result); selected = ''; response = null; body = ''; baseUrl = ''; draft = null; requestSecrets = {}; notice = '';
     environment = preferredEnvironment ?? (result.environments.includes('local') ? 'local' : '');
+    dotenvId = null;
     await environmentChanged();
     if (result.requests.length) await select(path ?? (example ? (result.requests.find(path => path.endsWith('/list.yml')) ?? result.requests[0]) : result.requests[0]), true);
   }
@@ -1426,7 +1721,7 @@
     finally { loading = false; }
     if (!creation && closeAfterSave !== null) {
       const id = closeAfterSave; closeAfterSave = null;
-      await removeRequestTab(id);
+      await removeRequestTab(id, true);
     }
   }
 
@@ -1473,23 +1768,63 @@
     field.focus();
   }
 
+  function requestInput(comparison?: string): SendInput {
+    if (!draft) throw new Error('Open a request first.');
+    const nextEnvironment = comparison ?? environment;
+    // A comparison only receives its own environment's session values.
+    const supplied = comparison === undefined ? secrets : { ...secretsByEnvironment.get(nextEnvironment) };
+    return { tabId: activeRequestTab, path: selected || 'Untitled', environment: nextEnvironment || null,
+      dotenvId: comparison === undefined ? dotenvId : null, method, url, baseUrl,
+      revision: untitled ? undefined : draft.revision, edits: untitled && !draft.sourceDocument ? [] : draft.edits,
+      secrets: supplied, allowScripts: canRunScripts && scriptsForTab === activeRequestTab,
+      ...(untitled ? { document: draft.sourceDocument ?? draft.value } : {}) };
+  }
+
   async function send() {
-    if (!draft || urlEditIssue || activeToolId || workspaceBusy || chunkLoading || addingEnvironment || creation || deletingWorkspace || deletingRequest) return;
+    if (!draft || urlEditIssue || activeToolId || workspaceBusy || chunkLoading || addingEnvironment || creation
+      || deletingWorkspace || deletingRequest || protectedSend) return;
     if (activeExternalChange) { error = activeExternalChange; return; }
-    const allowScripts = hasRequestScripts && scriptsForTab === activeRequestTab;
+    const input = requestInput();
+    if (collection && activeEnvironmentProtected) {
+      const key = protectionKey(collection.root, environment);
+      loading = true; error = '';
+      try {
+        const preview = await api.resolveRequest(input);
+        if (!preview.origin) { error = preview.destinationIssue ?? 'The protected destination could not be resolved.'; return; }
+        input.approvedOrigin = preview.origin;
+        if (approvedOrigins.get(key) !== preview.origin) {
+          protectedSend = { key, input };
+          return;
+        }
+      } catch (e) { error = String(e); return; }
+      finally { loading = false; }
+    }
+    await executeSend(input);
+  }
+  async function confirmProtectedSend() {
+    const pending = protectedSend;
+    if (!pending || workspaceBusy || !pending.input.approvedOrigin) return;
+    protectedSend = null;
+    approvedOrigins.set(pending.key, pending.input.approvedOrigin);
+    await executeSend(pending.input);
+  }
+  async function executeSend(input: SendInput) {
+    if (!draft) return;
     scriptsForTab = null;
     busy = true; error = ''; response = null; body = ''; offset = 0; decoder = new TextDecoder();
     stashRequestTab();
     const tab = requestTabs.find(item => item.id === activeRequestTab);
     if (tab) tab.responseDraft = draft.edits.length ? comparableRequestDocument(draft.value) : undefined;
     try {
-      response = await api.send({ tabId: activeRequestTab, path: selected || 'Untitled', environment: environment || null, method, url, baseUrl,
-        revision: untitled ? undefined : draft.revision, edits: untitled && !draft.sourceDocument ? [] : draft.edits,
-        secrets, allowScripts, ...(untitled ? { document: draft.sourceDocument ?? draft.value } : {}) });
+      response = await api.send(input);
       pendingResponseBodies.add(response.id);
       await loadMore();
     } catch (e) { error = String(e); }
-    finally { busy = false; await refreshHistory(); }
+    finally {
+      busy = false;
+      if (input.dotenvId != null) variableContextVersion++;
+      await refreshHistory();
+    }
   }
 
   async function loadMore() {
@@ -1511,7 +1846,7 @@
   async function cancel() { try { await api.cancel(); } catch (e) { error = String(e); } }
   function shortcut(e: KeyboardEvent) {
     if (gitOperating || creation || collectionImportFormat || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
-      || closingRequestTab !== null || closingTool || clearingHistory) return;
+      || closingRequestTab !== null || deletingEnvironment || protectedSend || closingTool || clearingHistory) return;
     if (!(e.metaKey || e.ctrlKey)) return;
     if (e.key === 'Enter' && !activeToolId) { e.preventDefault(); void send(); }
     if (e.key === 's') {
@@ -1576,10 +1911,12 @@
       {#if workspace?.warning}<p class="workspace-warning" role="alert">{workspace.warning}</p>{/if}
       {#if workspace?.collections.length}
         <ContextMenu.Root>
-          <CollectionTree bind:this={treeView} collections={collectionTrees} summaries={requestSummaries} {summariesPending} onvisible={visibleRequests} selectedRoot={!home ? collection?.root ?? '' : ''} selectedPath={!home ? selected : ''} activeSummary={draft ? { name: requestName, method: method.toUpperCase() } : null} locked={workspaceBusy} onchoose={chooseCollection} oncreate={createIn} oncontextmenu={treeMenuTarget} onactions={showTreeMenu} />
+          <CollectionTree bind:this={treeView} collections={collectionTrees} summaries={requestSummaries} {summariesPending} onvisible={visibleRequests} selectedRoot={!home ? collection?.root ?? '' : ''} selectedPath={!home ? selected : ''} activeSummary={draft ? { name: requestName, method: method.toUpperCase() } : null} locked={workspaceBusy} onchoose={chooseCollection} onsettings={openDefaults} oncreate={createIn} oncontextmenu={treeMenuTarget} onactions={showTreeMenu} />
           <ContextMenu.Content class="tree-menu" onCloseAutoFocus={(event) => { event.preventDefault(); if (!activeToolId && !gitOpening && !creation && !deletingRequest) void restoreTreeFocus(menuInvoker); }}>
-            {#if menuCollection || menuFolder}
-              <ContextMenu.Item class="tree-menu-item" disabled={menuIsBundled} onSelect={() => openDefaults(menuRoot, menuPath)}><Settings2 size={14} aria-hidden="true" />{menuFolder ? 'Edit folder defaults' : 'Edit collection defaults'}</ContextMenu.Item>
+            {#if menuMissing}
+              <ContextMenu.Item class="tree-menu-item" onSelect={() => removeCollection(menuRoot)}><X size={14} aria-hidden="true" />Remove from workspace</ContextMenu.Item>
+            {:else if menuCollection || menuFolder}
+              <ContextMenu.Item class="tree-menu-item" disabled={menuIsBundled} onSelect={() => openDefaults(menuRoot, menuPath)}><Settings2 size={14} aria-hidden="true" />Settings</ContextMenu.Item>
               <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => createIn(menuRoot, 'request', menuPath)}><Plus size={14} aria-hidden="true" />New request</ContextMenu.Item>
               <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => createIn(menuRoot, 'folder', menuPath)}><FolderPlus size={14} aria-hidden="true" />New folder</ContextMenu.Item>
               {#if menuFolder}<ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => beginFolderRename(menuRoot, menuPath)}><Pencil size={14} aria-hidden="true" />Rename</ContextMenu.Item>{/if}
@@ -1617,20 +1954,51 @@
             onactivate={activateEditorTab} onclose={closeRequestTab} onnew={(event) => beginCreate('untitled-request', '', event.currentTarget as HTMLElement)}
             onactivatetool={activateToolTab} onclosetool={requestCloseTool} />
           {#if collection && !activeToolId}<div class="request-environment"><DropdownMenu.Root>
-            <DropdownMenu.Trigger bind:ref={environmentMenuTrigger} class="workspace-select environment-select" aria-label="Environment" title="Switch environment" disabled={busy || loading}><span class="workspace-name">{environment || 'No environment'}</span><ChevronDown size={12} aria-hidden="true" /></DropdownMenu.Trigger>
+            <DropdownMenu.Trigger bind:ref={environmentMenuTrigger} class="workspace-select environment-select"
+              aria-label="Environment" aria-describedby={activeEnvironmentProtected ? 'active-environment-protection' : undefined}
+              title={activeEnvFile?.name || environment || 'No environment'} disabled={busy || loading}>
+              <span class="environment-select-label">
+                {#if activeEnvFile}<FileInput size={13} aria-hidden="true" />
+                {:else}<span class="environment-color-dot" style:background-color={activeEnvironmentColor} aria-hidden="true"></span>{/if}
+                <span class="workspace-name">{activeEnvFile?.name || environment || 'No environment'}</span>
+                {#if activeEnvironmentProtected}<Shield size={13} id="active-environment-protection" role="img" aria-label="Protected environment" />{/if}
+              </span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </DropdownMenu.Trigger>
             <DropdownMenu.Content class="tree-menu workspace-selector-menu motion-reduce:animate-none" align="end" sideOffset={6} onCloseAutoFocus={(event) => { if (environmentOpen || addingEnvironment) event.preventDefault(); }}>
-              <div class="workspace-options"><DropdownMenu.RadioGroup value={String((collection?.environments ?? []).indexOf(environment) + 1)} onValueChange={(value) => { void chooseEnvironment(collection?.environments[Number(value) - 1] ?? ''); }}>
-                {#each environmentOptions as item (item.value)}<DropdownMenu.RadioItem class="workspace-option" value={item.value} closeOnSelect={true} title={item.label}>{#snippet children()}<span class="workspace-option-name">{item.label}</span>{/snippet}</DropdownMenu.RadioItem>{/each}
+              <div class="workspace-options"><DropdownMenu.RadioGroup value={activeEnvFile ? 'dotenv:' + activeEnvFile.id : String((collection?.environments ?? []).indexOf(environment) + 1)} onValueChange={chooseRequestEnvironment}>
+                {#each environmentOptions as item (item.value)}
+                  <DropdownMenu.RadioItem class="workspace-option" value={item.value} closeOnSelect={true} title={item.label}>
+                    {#snippet children()}
+                      <span class="environment-select-label">
+                        <span class="environment-color-dot" style:background-color={item.value === '0' ? undefined : environmentColor(collection?.environmentColors?.[item.label])} aria-hidden="true"></span>
+                        <span class="workspace-option-name">{item.label}</span>
+                      </span>
+                    {/snippet}
+                  </DropdownMenu.RadioItem>
+                {/each}
+                {#if attachedEnvFiles.length}
+                  <DropdownMenu.Label class="workspace-menu-label">.env Files</DropdownMenu.Label>
+                  {#each attachedEnvFiles as file (file.id)}
+                    <DropdownMenu.RadioItem class="workspace-option" value={'dotenv:' + file.id} title={file.path} closeOnSelect={true}>
+                      {#snippet children()}
+                        <span class="environment-select-label"><FileInput size={13} aria-hidden="true" /><span class="workspace-option-name">{file.name}</span></span>
+                      {/snippet}
+                    </DropdownMenu.RadioItem>
+                  {/each}
+                {/if}
               </DropdownMenu.RadioGroup></div>
               <DropdownMenu.Label class="workspace-menu-label">Environments</DropdownMenu.Label>
-              <DropdownMenu.Item class="tree-menu-item" disabled={collection.readOnly || collection.bundled} onSelect={() => manageEnvironment(true)}><Plus size={14} aria-hidden="true" />New environment</DropdownMenu.Item>
+              <DropdownMenu.Item class="tree-menu-item" onSelect={() => addManagedEnvFile(environmentMenuTrigger, true)}><FileInput size={14} aria-hidden="true" />Choose .env file…</DropdownMenu.Item>
+              <DropdownMenu.Item class="tree-menu-item" disabled={collection.readOnly || !!collection.warning} onSelect={() => manageEnvironment(true)}><Plus size={14} aria-hidden="true" />New environment</DropdownMenu.Item>
               <DropdownMenu.Item class="tree-menu-item" onSelect={() => manageEnvironment()}><Settings2 size={14} aria-hidden="true" />Manage environments</DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Root></div>{/if}
         </div>
       {/if}
       {#if workbenchOpen}
-        <div class="request-content" hidden={!!activeToolId} bind:clientHeight={responseAreaHeight} class:resizing-response={resizingResponse}>
+        <div class="request-layout" hidden={!!activeToolId} class:preview-stacked={previewStacked} bind:clientWidth={requestLayoutWidth}>
+        <div class="request-content" bind:clientHeight={responseAreaHeight} class:resizing-response={resizingResponse}>
         <div class="request-inputs">
         <div class="request-heading">
           <Breadcrumb.Root class="request-breadcrumb" aria-label="Request path"><Breadcrumb.List class="flex-nowrap">{#if !untitled && collection}<Breadcrumb.Item><span title={collection.name}>{collection.name}</span></Breadcrumb.Item>{#each requestFolderLabels(selected, collection.folderNames) as folder}<Breadcrumb.Separator /><Breadcrumb.Item><span title={folder}>{folder}</span></Breadcrumb.Item>{/each}{:else}<Breadcrumb.Item><span>Draft</span></Breadcrumb.Item>{/if}<Breadcrumb.Separator /><Breadcrumb.Item aria-current="page">{#if requestNameEdit !== null}<Input class="request-name-input" aria-label="Edit request name" value={requestNameEdit} maxlength={128} oninput={(event) => requestNameEdit = event.currentTarget.value} onblur={finishRequestName} onkeydown={requestNameKey} />{:else}<h1 aria-label={requestName || 'Untitled'}><Button variant="ghost" class="request-name-trigger" title={`${requestName || 'Untitled'} · Double-click to rename`} aria-label="Edit request name" disabled={busy || loading || (!untitled && collection?.readOnly)} ondblclick={editRequestName} onkeydown={(event) => { if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); void editRequestName(); } }}>{requestName || 'Untitled'}</Button></h1>{/if}</Breadcrumb.Item></Breadcrumb.List></Breadcrumb.Root>
@@ -1642,16 +2010,34 @@
           <Select.Root type="single" value={method} items={methodOptions} allowDeselect={false} disabled={busy || loading} onValueChange={(value) => change(['http', 'method'], value)}><Select.Trigger class="request-method-select" aria-label="HTTP method" data-method={method.toUpperCase()}><Select.Value class="http-method" data-method={method.toUpperCase()} /></Select.Trigger><Select.Content align="start">{#each methodOptions as option}<Select.Item value={option.value} label={option.label}><span class="http-method" data-method={option.value.toUpperCase()}>{option.label}</span></Select.Item>{/each}</Select.Content></Select.Root>
           <UrlInput value={displayedUrl} {variables} onvariableedit={editVariable} disabled={busy || loading} onchange={changeRequestUrl} onblur={() => { if (!urlEditIssue) urlTyping = null; }} />
           </div>
-          {#if hasRequestScripts}<label class="request-script-toggle"><Checkbox checked={scriptsForTab === activeRequestTab} onCheckedChange={(enabled) => scriptsForTab = enabled ? activeRequestTab : null} disabled={busy || loading} /><span>Run scripts</span></label>{/if}
-          {#if busy}<Button type="button" variant="secondary" size="lg" onclick={cancel}><LoaderCircle class="animate-spin" aria-hidden="true" />Cancel</Button>{:else}<Button type="submit" size="lg" class={updatingWorkspace && !chunkLoading && !activeExternalChange ? 'request-send-updating' : undefined} disabled={loading || chunkLoading || !!urlEditIssue || !!activeExternalChange}><Send aria-hidden="true" />Send</Button>{/if}
+          {#if busy}
+            <Button type="button" variant="secondary" size="lg" onclick={cancel}><LoaderCircle class="animate-spin" aria-hidden="true" />Cancel</Button>
+          {:else}
+            <div class="request-send-actions">
+              <Button type="submit" size="lg" class={updatingWorkspace && !chunkLoading && !activeExternalChange ? 'request-send-updating' : undefined}
+                disabled={loading || chunkLoading || !!urlEditIssue || !!activeExternalChange}><Send aria-hidden="true" />Send</Button>
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger type="button" bind:ref={sendMenuTrigger} class={buttonVariants({ size: 'lg', class: 'request-send-menu' })}
+                  aria-label="Send options" title="Send options" disabled={!draft || workspaceBusy || !!urlEditIssue || !!activeExternalChange}>
+                  <ChevronDown class="size-3" aria-hidden="true" />
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Content class="tree-menu request-send-options motion-reduce:animate-none" align="end" sideOffset={6}>
+                  <DropdownMenu.Item class="tree-menu-item" onSelect={() => resolutionOpen = !resolutionOpen}>{requestPreviewTitle}</DropdownMenu.Item>
+                  {#if canRunScripts}
+                    <DropdownMenu.CheckboxItem class="tree-menu-item" closeOnSelect checked={scriptsForTab === activeRequestTab}
+                      onCheckedChange={(enabled) => scriptsForTab = enabled ? activeRequestTab : null}>Run scripts on next send</DropdownMenu.CheckboxItem>
+                  {/if}
+                </DropdownMenu.Content>
+              </DropdownMenu.Root>
+            </div>
+          {/if}
         </form>
         {#if urlEditIssue}<div class="error external-change" role="alert"><span>{urlEditIssue}</span><Button variant="outline" size="sm" onclick={restoreUrlInput}>Restore URL</Button></div>{/if}
         {#if error}<div class="error" role="alert">{error}</div>{/if}
         {#if draft?.diagnostics.length}<div class="error">{draft.diagnostics.join('\n')} · Incompatible fields are retained; execution may be blocked.</div>{/if}
         {#if draft}<RequestEditor value={draft.value} requestId={activeRequestTab} {bodyEditorReset} disabled={workspaceBusy && !updatingWorkspace} inert={updatingWorkspace} onedit={change}
-          {variables} {variableIssue} variablesLoading={!variableIssue && loadedContext !== variableContextKey} providedSecrets={Object.keys(secrets)}
+          {variables} {variableIssue} variablesLoading={!variableIssue && loadedContext !== variableContextKey} providedSecrets={providedRequestSecrets}
           onvariableedit={editVariable} />{/if}
-        {#if secretNames.length}<Collapsible.Root class="secrets-panel"><Collapsible.Trigger class="secrets-trigger">Secrets · memory only ({secretNames.length})</Collapsible.Trigger><Collapsible.Content>{#each secretNames as name}<label>{name}<Input type="password" aria-label={`Secret ${name}`} bind:value={secrets[name]} disabled={busy || loading} autocomplete="off" /></label>{/each}</Collapsible.Content></Collapsible.Root>{/if}
         {#if response?.historyWarning}<div class="error">HTTP completed; history could not be saved: {response.historyWarning}</div>{/if}
         </div>
         {#if response && !(import.meta.env.VITE_NATIVE_VALIDATION === '1' && validationHideResponseView)}
@@ -1675,6 +2061,23 @@
               {/await}
             {/key}
           </div>
+        {/if}
+        </div>
+        {#if resolutionOpen && draft}
+          {#await import('$lib/features/environments/RequestResolution.svelte')}
+            <span class="sr-only" role="status">Loading request preview…</span>
+          {:then { default: RequestResolution }}
+            <RequestResolution heading={requestPreviewTitle} active={environment} activeFile={activeEnvFile?.name} environments={collection?.environments ?? []}
+              requestKey={JSON.stringify([collection?.root, selected, activeRequestTab, dotenvId])} contextVersion={variableContextVersion} input={requestInput}
+              availableWidth={requestLayoutWidth} stacked={previewStacked} suspended={loading || gitOperating || !!activeToolId || manageWorkspacesOpen}
+              issue={urlEditIssue || activeExternalChange} onclose={closeRequestResolution}
+              bind:compare={previewPreferences.compare} bind:preferWide={previewPreferences.preferWide} bind:preferredWidth={previewPreferences.preferredWidth} />
+          {:catch e}
+            <aside class="request-preview-fallback" aria-label={requestPreviewTitle}>
+              <p class="error" role="alert">{String(e)}</p>
+              <Button size="sm" variant="ghost" onclick={closeRequestResolution}>Close request preview</Button>
+            </aside>
+          {/await}
         {/if}
         </div>
       {:else if !activeToolId}
@@ -1709,7 +2112,16 @@
       {#if environmentTab && EnvironmentManager && collection}
         <section id="environments" class="workspace-tool-panel" aria-labelledby="environments-tab" hidden={!environmentOpen}>
           <EnvironmentManager {collection} editingEnvironment={managedEnvironment} requestEnvironment={environment} draft={envDraft} error={environmentError}
-            saved={environmentSaved} disabled={workspaceBusy || chunkLoading}
+            active={environmentOpen} saved={environmentSaved} exported={notice === 'Environment exported.'} disabled={workspaceBusy || chunkLoading}
+            editableSecrets={managedSecretNames} providedSecrets={Object.keys(secretsByEnvironment.get(managedEnvironment) ?? {})}
+            onsecretedit={(name, value) => { if (managedSecretNames.includes(name)) setEnvironmentSecret(managedEnvironment, name, value); }}
+            protectedEnvironment={environmentProtected(managedEnvironment, collection)}
+            onprotect={(enabled) => { if (collection) { environmentError = ''; setEnvironmentProtection(collection.root, managedEnvironment, enabled); } }}
+            onduplicate={(name) => startEnvironmentAction(name, 'duplicate')} ondelete={(name) => startEnvironmentAction(name, 'delete')}
+            onexport={exportEnvironment} onimport={importManagedEnvironment}
+            {attachedEnvFiles} {selectedEnvFile} activeDotenvId={dotenvId} canActivateRequest={!!draft} onactivate={chooseEnvironment} onusefile={activateDotenv}
+            onselectfile={(file) => { selectedEnvFile = file; environmentError = ''; }}
+            onaddfile={addManagedEnvFile} onimportfile={beginEnvFileImport}
             onselect={selectManagedEnvironment} oncreate={() => { void manageEnvironment(true); }} onsave={() => { void saveEnvironment(); }}
             ondiscard={() => { void discardEnvironment(); }} onedit={(path, value) => { if (envDraft) { editDraft(envDraft, path, value); notice = ''; } }} />
         </section>
@@ -1719,7 +2131,9 @@
           <section id={tab.id} class="workspace-tool-panel" aria-labelledby={tab.id + '-tab'} hidden={activeToolId !== tab.id}>
             <DefaultsEditor bind:this={tab.editor} bind:pending={tab.pending} bind:dirty={tab.dirty}
               id={tab.id} {collection} folder={tab.folder} disabled={busy || loading || gitOperating || chunkLoading}
+              onenvironments={() => { void manageEnvironment(); }}
               onsaved={async () => {
+                scriptsForTab = null;
                 await refreshDescendantDefaults(tab.folder, defaultsTabs);
                 variableContextVersion++;
               }} />
@@ -1878,13 +2292,54 @@
   </Dialog.Content></Dialog.Root>
 {/if}
 
-{#if addingEnvironment}<Dialog.Root open={true}><Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false} aria-label="New environment" onInteractOutside={(event) => event.preventDefault()} onEscapeKeydown={(event) => { event.preventDefault(); closeEnvironmentCreation(); }} onOpenAutoFocus={(event) => { event.preventDefault(); document.querySelector<HTMLInputElement>('.shadcn-modal input[aria-label="New environment name"]')?.focus(); }} onCloseAutoFocus={(event) => { event.preventDefault(); (environmentOpen ? document.querySelector<HTMLElement>('#create-managed-environment') : environmentMenuTrigger)?.focus(); }}><Dialog.Header heading="New environment" onclose={closeEnvironmentCreation} closeDisabled={loading} />
-    <form oninvalidcapture={(event) => reportInvalidField(event, (message) => error = message)} onsubmit={(event) => { event.preventDefault(); void createEnvironment(); }}>
-      <label>Name<Input autofocus aria-label="New environment name" bind:value={newEnvironment} placeholder="staging" pattern={'(?:[A-Za-z0-9_]|-){1,64}'} maxlength={64} required disabled={loading || collection?.readOnly} /></label>
-      {#if error}<div class="error" role="alert">{error}</div>{/if}
-      <div class="creation-actions"><Button variant="ghost" onclick={closeEnvironmentCreation} disabled={loading}>Cancel</Button><Button type="submit" disabled={loading || !newEnvironment.trim() || collection?.readOnly}>{#if loading}<LoaderCircle class="animate-spin" aria-hidden="true" />{/if}Create environment</Button></div>
-    </form>
-</Dialog.Content></Dialog.Root>{/if}
+{#if addingEnvironment}
+  {@const action = envFileImport ? 'Import environment' : copyEnvironmentRevision ? 'Duplicate environment' : 'Create environment'}
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open) closeEnvironmentCreation(); }}>
+    <Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false}
+      onInteractOutside={(event) => event.preventDefault()} onOpenAutoFocus={(event) => {
+        event.preventDefault();
+        const input = document.querySelector<HTMLInputElement>('.shadcn-modal input[aria-label="New environment name"]');
+        input?.focus(); input?.select();
+      }} onCloseAutoFocus={(event) => {
+        event.preventDefault();
+        (environmentOpen ? document.querySelector<HTMLElement>('#create-managed-environment') : environmentMenuTrigger)?.focus();
+      }}>
+      <Dialog.Header heading={copyEnvironmentRevision || envFileImport ? action : 'New environment'} onclose={closeEnvironmentCreation} closeDisabled={loading}>
+        {#if envFileImport}<Dialog.Description>Import the keys from {envFileImport.name} as secret declarations.</Dialog.Description>{/if}
+      </Dialog.Header>
+      <form onsubmit={(event) => { event.preventDefault(); void createEnvironment(); }}>
+        <label>Name<Input aria-label="New environment name" bind:value={newEnvironment} placeholder="Staging" maxlength={128} required disabled={loading || collection?.readOnly} /></label>
+        {#if error}<div class="error" role="alert">{error}</div>{/if}
+        <div class="creation-actions"><Button variant="ghost" onclick={closeEnvironmentCreation} disabled={loading}>Cancel</Button><Button type="submit" disabled={loading || !newEnvironment.trim() || collection?.readOnly}>{#if loading}<LoaderCircle class="animate-spin" aria-hidden="true" />{/if}{action}</Button></div>
+      </form>
+    </Dialog.Content>
+  </Dialog.Root>
+{/if}
+
+{#if deletingEnvironment}
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open && !loading) deletingEnvironment = false; }}>
+    <Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false} onInteractOutside={(event) => event.preventDefault()}>
+      <Dialog.Header heading="Delete environment" onclose={() => { if (!loading) deletingEnvironment = false; }} closeDisabled={loading} />
+      <p>Delete <strong>{managedEnvironment}</strong> and its variables?
+        {#if collection && requestTabs.some(tab => tab.root === collection?.root && tab.environment === managedEnvironment)}
+          Requests using it will switch to No environment.
+        {/if}
+      </p>
+      {#if environmentError}<div class="error" role="alert">{environmentError}</div>{/if}
+      <div class="creation-actions"><Button variant="ghost" onclick={() => deletingEnvironment = false} disabled={loading}>Cancel</Button><Button variant="destructive" onclick={deleteManagedEnvironment} disabled={loading}>Delete environment</Button></div>
+    </Dialog.Content>
+  </Dialog.Root>
+{/if}
+
+{#if protectedSend}
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open) protectedSend = null; }}>
+    <Dialog.Content class="modal creation-modal shadcn-modal motion-reduce:animate-none" showCloseButton={false}>
+      <Dialog.Header heading="Confirm protected destination" onclose={() => protectedSend = null} />
+      <p><strong>{protectedSend.input.environment}</strong> will send this request to <code>{protectedSend.input.approvedOrigin}</code>.</p>
+      <div class="creation-actions"><Button variant="ghost" onclick={() => protectedSend = null}>Cancel</Button><Button onclick={confirmProtectedSend}>Send request</Button></div>
+    </Dialog.Content>
+  </Dialog.Root>
+{/if}
 
 {#if closingTool || clearingHistory}
   {@const title = closingTool ? 'Save changes before closing?' : 'Clear history?'}

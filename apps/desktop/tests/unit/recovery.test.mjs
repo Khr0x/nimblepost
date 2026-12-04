@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { captureRecovery, restoreRecovery, recoverAsUntitled } from '../../src/lib/features/requests/recovery.ts';
+import { captureRecovery, restoreRecovery, recoverAsUntitled, detachMissingCollectionRequests } from '../../src/lib/features/requests/recovery.ts';
 import { untitledDraft, refreshTabDraft, refreshExternalTab } from '../../src/lib/features/requests/request-tabs.ts';
 import { draftFrom, editDraft } from '../../src/lib/features/requests/draft.ts';
 
@@ -57,6 +57,44 @@ test('missing files and conflicts become unsaved copies without losing fields or
   assert.equal(saved.draft.value.http.url, 'https://example.com/edited');
   assert.equal(changed.document.foreign.keep, false);
   assert.deepEqual(captureRecovery(1, [], 0, null, '', false).tabs, []);
+});
+
+test('recovery keeps the selected dotenv ID of each tab and honors clearing the active selection', () => {
+  const background = { ...tab(1, 'saved.yml'), environment: '', dotenvId: 2 };
+  const active = { ...tab(2), environment: '', dotenvId: 8 };
+  const selected = captureRecovery(1, [background, active], 2, active.draft, '', false, 0);
+  assert.deepEqual(restoreRecovery(selected, [owner]).map(tab => tab.dotenvId), [2, 0]);
+  assert.deepEqual(restoreRecovery(selected, []).map(tab => tab.dotenvId), [undefined, undefined]);
+  const cleared = captureRecovery(1, [background, active], 2, active.draft, 'local', false, null);
+  assert.deepEqual(cleared.tabs.map(tab => tab.dotenvId), [2, undefined]);
+  assert.equal(restoreRecovery(cleared, [owner])[1].environment, 'local');
+});
+
+test('forgetting a missing collection detaches only its requests and keeps their edits', () => {
+  const saved = tab(1, 'saved.yml');
+  const unsaved = tab(2);
+  const other = { ...tab(3, 'saved.yml'), root: '/tmp/other' };
+  const otherBefore = structuredClone(other);
+  editDraft(saved.draft, ['http', 'url'], 'https://example.com/pending');
+  editDraft(unsaved.draft, ['info', 'name'], 'Unsaved request');
+  const unsavedBefore = structuredClone(unsaved.draft);
+  const savedValues = structuredClone(saved.draft.value);
+  const savedEdits = structuredClone(saved.draft.edits);
+  saved.dotenvId = 0;
+  detachMissingCollectionRequests([saved, unsaved, other], owner.root);
+  assert.deepEqual(other, otherBefore);
+  assert.equal(saved.path, '');
+  assert.equal(saved.root, null);
+  assert.equal(saved.dotenvId, null);
+  assert.equal(saved.environment, '');
+  assert.deepEqual(saved.draft.value, savedValues);
+  assert.deepEqual(saved.draft.edits, savedEdits);
+  assert.equal(unsaved.root, null);
+  assert.deepEqual(unsaved.draft, unsavedBefore);
+  const snapshot = captureRecovery(1, [saved, unsaved, other], 1, saved.draft, '', false);
+  const [restored] = restoreRecovery(snapshot, [{ ...owner, root: other.root }]);
+  assert.deepEqual(restored.draft.value, savedValues);
+  assert.deepEqual(restored.draft.edits, savedEdits);
 });
 
 test('recovery distinguishes original integers that round to the same JavaScript number', () => {

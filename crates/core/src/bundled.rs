@@ -66,6 +66,53 @@ impl Backing {
     }
 }
 
+/// The exact bytes replaced by a successful environment-only bundle write.
+pub struct BundledEnvironmentRevision {
+    path: PathBuf,
+    before: Arc<str>,
+    after: Arc<str>,
+}
+
+impl BundledEnvironmentRevision {
+    fn new(original: &Document, saved: &Document) -> Self {
+        Self {
+            path: original.path().into(),
+            before: Arc::from(original.original()),
+            after: Arc::from(saved.original()),
+        }
+    }
+
+    /// A successful save of an existing environment also leaves request nodes intact.
+    pub fn from_environment_save(original: &Document, saved: &Document) -> Option<Self> {
+        let before = original.backing.as_ref()?;
+        let after = saved.backing.as_ref()?;
+        if !matches!(before.target, Target::Environment(_))
+            || before.target != after.target
+            || before.path != after.path
+            || before.source == after.source
+        {
+            return None;
+        }
+        Some(Self {
+            path: before.path.clone(),
+            before: before.source.clone(),
+            after: after.source.clone(),
+        })
+    }
+
+    /// Keep the request snapshot and its identity, advancing only the file revision
+    /// we actually replaced. A snapshot older than an outside edit must stay stale.
+    pub fn advance_request(&self, request: &mut Document) {
+        if let Some(backing) = request.backing.as_mut()
+            && matches!(backing.target, Target::Item(_))
+            && backing.path == self.path
+            && backing.source == self.before
+        {
+            backing.source = self.after.clone();
+        }
+    }
+}
+
 pub(crate) async fn reject_mixed(root: &Path, collection: &Document) -> Result<()> {
     let mut dirs = vec![(root.to_owned(), 0)];
     let mut count = 0;
@@ -109,6 +156,12 @@ pub(crate) fn index(root: PathBuf, collection: &Document) -> Result<CollectionIn
         folders: vec![],
         folder_names: BTreeMap::new(),
         environments: environment_names(collection)?.into_iter().collect(),
+        environment_colors: collection.value()["config"]["environments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|env| Some((env["name"].as_str()?.into(), env["color"].as_str()?.into())))
+            .collect(),
         bundled: true,
     };
     walk(collection, &collection.value()["items"], "", &mut index)?;
@@ -198,6 +251,127 @@ pub(crate) fn environment(collection: &Document, name: &str) -> Result<Document>
     )
 }
 
+pub(crate) fn append_environment(
+    collection: &Document,
+    value: Value,
+) -> Result<(Document, BundledEnvironmentRevision)> {
+    let name = value["name"].as_str().unwrap().to_owned();
+    if environment_names(collection)?.contains(&name) {
+        return Err(collection.error("config.environments", "Environment name is already used"));
+    }
+    let config = &collection.value()["config"];
+    let mut expected = collection.value().clone();
+    let rendered = if let Some(entries) = config["environments"].as_array() {
+        let syntax = yaml_edit::YamlFile::from_str(collection.original())
+            .map_err(|_| collection.error("yaml", "Cannot preserve the bundled document"))?;
+        if syntax.to_string() != collection.original() {
+            return Err(collection.error("yaml", "Cannot preserve the bundled document"));
+        }
+        let document = syntax
+            .document()
+            .ok_or_else(|| collection.error("yaml", "Document is missing"))?;
+        let node = document
+            .try_get_path("config.environments")
+            .map_err(|_| collection.error("config.environments", "Environment list is missing"))?;
+        let span = node
+            .as_node()
+            .ok_or_else(|| collection.error("yaml", "Environment list position is missing"))?
+            .text_range();
+        let mut rendered = collection.original().to_owned();
+        let start = usize::from(span.start());
+        let end = usize::from(span.end());
+        let list = rendered[start..end].trim_start();
+        let first = end - rendered[start..end].trim_start().len();
+        if list.starts_with('[') {
+            let separator = if entries.is_empty() { "" } else { ", " };
+            rendered.insert_str(first + 1, &format!("{value}{separator}"));
+        } else if list.starts_with('-') {
+            let indent = rendered[..first].rsplit('\n').next().unwrap();
+            if !indent.bytes().all(|b| b == b' ') {
+                return Err(collection.error("yaml", "Environment list indent is invalid"));
+            }
+            let newline = if rendered.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            rendered.insert_str(first, &format!("- {value}{newline}{indent}"));
+        } else {
+            return Err(collection.error("yaml", "Environment list position is invalid"));
+        }
+        expected["config"]["environments"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, value);
+        rendered
+    } else {
+        let (path, value) = if config.is_object() {
+            (
+                vec!["config".into(), "environments".into()],
+                Value::Array(vec![value]),
+            )
+        } else {
+            (
+                vec!["config".into()],
+                serde_json::json!({"environments": [value]}),
+            )
+        };
+        collection.edit_environment_structure(
+            &mut expected,
+            FieldEdit {
+                path,
+                value: Some(value),
+            },
+        )?
+    };
+    let saved = save_environments(collection, expected, rendered)?;
+    Ok((
+        environment(&saved, &name)?,
+        BundledEnvironmentRevision::new(collection, &saved),
+    ))
+}
+
+pub(crate) fn delete_environment(
+    collection: &Document,
+    original: Document,
+) -> Result<BundledEnvironmentRevision> {
+    let current = environment(
+        collection,
+        original.value()["name"].as_str().unwrap_or_default(),
+    )?;
+    if !current.same_revision(&original) {
+        return Err(Error::Conflict {
+            path: collection.path().into(),
+            temporary: None,
+        });
+    }
+    let Some(Backing {
+        target: Target::Environment(index),
+        ..
+    }) = current.backing
+    else {
+        unreachable!("environment projection always has a backing")
+    };
+    let mut expected = collection.value().clone();
+    let mut path = vec!["config".into(), "environments".into()];
+    let value = if expected["config"]["environments"].as_array().unwrap().len() == 1 {
+        Some(Value::Array(Vec::new()))
+    } else {
+        path.push(index.to_string());
+        None
+    };
+    let rendered =
+        collection.edit_environment_structure(&mut expected, FieldEdit { path, value })?;
+    let saved = save_environments(collection, expected, rendered)?;
+    Ok(BundledEnvironmentRevision::new(collection, &saved))
+}
+
+fn save_environments(collection: &Document, expected: Value, rendered: String) -> Result<Document> {
+    let edited = Document::from_generated_yaml(collection.path().into(), rendered, &expected)?;
+    edited.validate(DocumentKind::Collection)?;
+    save_atomic(collection.clone(), edited)
+}
+
 fn positions(path: &Path) -> Option<Vec<usize>> {
     let mut parts = path.components().peekable();
     let mut indices = vec![];
@@ -243,6 +417,26 @@ fn item<'a>(
         return Err(missing());
     }
     Ok((parent, folders))
+}
+
+pub(crate) fn variable_usage(
+    collection: &Document,
+    path: &Path,
+    name: &str,
+) -> Result<Option<String>> {
+    let indices = positions(path)
+        .ok_or_else(|| Error::config(path, "items", "Invalid bundled request path"))?;
+    let (value, folders) = item(collection, path, &indices)?;
+    Ok(
+        crate::http::referenced_names(value, std::iter::once(collection.value()).chain(folders))
+            .contains(name)
+            .then(|| {
+                value["info"]["name"]
+                    .as_str()
+                    .unwrap_or("Request")
+                    .to_owned()
+            }),
+    )
 }
 
 fn projection(
@@ -302,6 +496,7 @@ pub(crate) fn load(
         request,
         defaults,
         environment,
+        dotenv: false,
     })
 }
 

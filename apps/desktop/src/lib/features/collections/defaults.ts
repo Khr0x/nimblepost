@@ -8,8 +8,20 @@ export function editableDefaults(value: Config) {
 
 export function defaultsProvenance(ancestors: DefaultsSource[], path: string, value: Config) {
   const defaults = value.request;
+  const optionNames: Record<string, string> = {
+    timeout: 'Timeout', followRedirects: 'Follow redirects', maxRedirects: 'Maximum redirects',
+  };
+  const http = defaults?.settings?.http;
+  const scripts = defaults?.scripts;
+  const tests = value.extensions?.nimblepost?.assertions;
   const names = (key: string): DefaultsSource['headers'] => (Array.isArray(defaults?.[key]) ? defaults[key] : []).map((row: Config | null) => ({ name: typeof row?.name === 'string' ? row.name : '[invalid name]', disabled: !!row?.disabled }));
-  const sources: DefaultsSource[] = [...ancestors, { path, headers: names('headers'), variables: names('variables'), auth: typeof defaults?.auth === 'string' ? defaults.auth : defaults?.auth?.type ?? null }];
+  const sources: DefaultsSource[] = [...ancestors, {
+    path, headers: names('headers'), variables: names('variables'),
+    auth: typeof defaults?.auth === 'string' ? defaults.auth : defaults?.auth?.type ?? null,
+    options: Object.keys(optionNames).filter(key => http?.[key] != null && http[key] !== 'inherit' && (key !== 'timeout' || http[key] !== 0)),
+    scripts: Array.isArray(scripts) ? scripts.flatMap(row => typeof row?.type === 'string' ? [row.type] : []) : [],
+    tests: Array.isArray(tests) ? tests.map(row => ({ name: typeof row?.expression === 'string' ? row.expression : '[invalid expression]', disabled: row?.disabled === true })) : [],
+  }];
   return sources.flatMap((source, index) => {
     const later = sources.slice(index + 1);
     const current = index === sources.length - 1 ? 'local' : 'inherited';
@@ -21,6 +33,10 @@ export function defaultsProvenance(ancestors: DefaultsSource[], path: string, va
         state: row.disabled ? 'disabled' : later.some(scope => scope.variables.some(next => !next.disabled && next.name === row.name)) ? 'overridden' : current })),
       ...(source.auth && source.auth !== 'inherit' ? [{ section: 'Auth', name: source.auth, path: source.path,
         state: later.some(scope => scope.auth && scope.auth !== 'inherit') ? 'overridden' : current }] : []),
+      ...source.options.map(key => ({ section: 'Request options', name: optionNames[key] ?? key, path: source.path,
+        state: later.some(scope => scope.options.includes(key)) ? 'overridden' : current })),
+      ...source.scripts.map(name => ({ section: 'Scripts', name, path: source.path, state: current })),
+      ...source.tests.map(row => ({ section: 'Tests', name: row.name, path: source.path, state: row.disabled ? 'disabled' : current })),
     ];
   });
 }

@@ -149,7 +149,12 @@ impl Variables {
                     "clientCertificates",
                 ],
             )?;
-            resolver.add(doc, &doc.value["variables"], "environment", context)?;
+            let scope = if loaded.dotenv {
+                "dotenv"
+            } else {
+                "environment"
+            };
+            resolver.add(doc, &doc.value["variables"], scope, context)?;
         }
         Ok(resolver)
     }
@@ -214,31 +219,27 @@ impl Variables {
     }
 
     pub(crate) fn interpolate(&self, input: &str, field: &str) -> Result<String> {
-        // Adjacent closing braces are ordinary data in a body, including nested JSON.
-        let strict_closing_braces = field != "http.body.data";
-        let mut rest = input;
+        self.interpolate_with(input, field, None)
+    }
+
+    pub(crate) fn interpolate_with(
+        &self,
+        input: &str,
+        field: &str,
+        mask: Option<&str>,
+    ) -> Result<String> {
         let mut output = String::new();
-        while let Some(start) = rest.find("{{") {
-            let prefix = &rest[..start];
-            if strict_closing_braces && prefix.contains("}}") {
-                return Err(Error::config("", field, "Placeholder mal formado"));
-            }
+        for part in placeholders(input, field) {
+            let (prefix, name) = part?;
             output.push_str(prefix);
-            let tail = &rest[start + 2..];
-            let end = tail
-                .find("}}")
-                .ok_or_else(|| Error::config("", field, "Placeholder sin cierre"))?;
-            let name = tail[..end].trim();
-            validate_name(name)
-                .map_err(|_| Error::config("", field, "Invalid placeholder name"))?;
-            let value = self
-                .values
-                .get(name)
-                .and_then(|v| v.value.as_ref())
-                .ok_or_else(|| Error::MissingVariable {
-                    name: name.to_owned(),
-                    field: field.to_owned(),
-                })?;
+            let Some(name) = name else { continue };
+            let variable = self.values.get(name).ok_or_else(|| missing(name, field))?;
+            let value = if variable.origin.secret && mask.is_some() {
+                mask
+            } else {
+                variable.value.as_deref()
+            }
+            .ok_or_else(|| missing(name, field))?;
             if value.contains("{{") || value.contains("}}") {
                 return Err(Error::config(
                     "",
@@ -247,13 +248,21 @@ impl Variables {
                 ));
             }
             output.push_str(value);
-            rest = &tail[end + 2..];
         }
-        if strict_closing_braces && rest.contains("}}") {
-            return Err(Error::config("", field, "Placeholder mal formado"));
-        }
-        output.push_str(rest);
         Ok(output)
+    }
+
+    pub(crate) fn preview(&self, name: String) -> crate::http::ResolvedVariable {
+        let variable = self.values.get(&name);
+        let secret = variable.is_some_and(|v| v.origin.secret);
+        crate::http::ResolvedVariable {
+            name,
+            value: variable.filter(|_| !secret).and_then(|v| v.value.clone()),
+            scope: variable.map(|v| v.origin.scope),
+            path: variable.map(|v| v.origin.path.clone()),
+            secret,
+            missing: variable.is_none_or(|v| v.value.is_none()),
+        }
     }
 
     pub(crate) fn origins(&self) -> BTreeMap<String, VariableOrigin> {
@@ -262,6 +271,47 @@ impl Variables {
             .map(|(name, v)| (name.clone(), v.origin.clone()))
             .collect()
     }
+}
+
+fn missing(name: &str, field: &str) -> Error {
+    Error::MissingVariable {
+        name: name.into(),
+        field: field.into(),
+    }
+}
+
+pub(crate) fn placeholders<'a>(
+    input: &'a str,
+    field: &str,
+) -> impl Iterator<Item = Result<(&'a str, Option<&'a str>)>> {
+    let strict = field != "http.body.data";
+    let field = field.to_owned();
+    let mut remaining = Some(input);
+    std::iter::from_fn(move || {
+        let rest = remaining.take()?;
+        let Some((prefix, tail)) = rest.split_once("{{") else {
+            return Some(if strict && rest.contains("}}") {
+                Err(Error::config("", &field, "Placeholder mal formado"))
+            } else {
+                Ok((rest, None))
+            });
+        };
+        if strict && prefix.contains("}}") {
+            return Some(Err(Error::config("", &field, "Placeholder mal formado")));
+        }
+        let Some((name, tail)) = tail.split_once("}}") else {
+            return Some(Err(Error::config("", &field, "Placeholder sin cierre")));
+        };
+        let name = name.trim();
+        Some(
+            validate_name(name)
+                .map_err(|_| Error::config("", &field, "Invalid placeholder name"))
+                .map(|_| {
+                    remaining = Some(tail);
+                    (prefix, Some(name))
+                }),
+        )
+    })
 }
 
 pub(crate) fn validate_name(name: &str) -> std::result::Result<(), ()> {

@@ -62,15 +62,18 @@ pub(crate) struct Assertion<'a> {
 }
 
 impl<'a> Assertion<'a> {
-    pub(crate) fn parse(doc: &'a Document) -> Result<Vec<Self>> {
-        let raw = &doc.value()["runtime"]["assertions"];
+    pub(crate) fn parse(
+        doc: &'a Document,
+        raw: &'a Value,
+        field: &str,
+        offset: usize,
+    ) -> Result<Vec<Self>> {
         if raw.is_null() {
             return Ok(vec![]);
         }
-        let field = "runtime.assertions";
         let rows = raw
             .as_array()
-            .filter(|rows| rows.len() <= 64)
+            .filter(|rows| offset + rows.len() <= 64)
             .ok_or_else(|| doc.error(field, "Use at most 64 assertions"))?;
         rows.iter()
             .enumerate()
@@ -116,7 +119,7 @@ impl<'a> Assertion<'a> {
                     parsed
                 };
                 Ok(Self {
-                    index: index + 1,
+                    index: offset + index + 1,
                     selector,
                     operator,
                     expected,

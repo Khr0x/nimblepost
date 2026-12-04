@@ -1,5 +1,6 @@
 use nimblepost_core::{
-    CancellationToken, Document, Error, ExecutionContext, LoadedRequest, run_request,
+    CancellationToken, Document, DocumentKind, Error, ExecutionContext, FieldEdit, LoadedRequest,
+    create_folder_defaults, load_defaults, load_request, run_request, save_document,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -7,6 +8,143 @@ use tokio::{
     net::TcpListener,
     time::{Duration, sleep},
 };
+
+#[tokio::test]
+async fn saved_shared_scripts_and_tests_apply_from_collection_to_folder_to_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("orders")).unwrap();
+    std::fs::write(
+        root.join("opencollection.yml"),
+        "opencollection: '1.0.0'\ninfo: {name: Orders}\ndocs: {type: text/markdown, content: old}\nextensions: {external: keep} # keep comment\n",
+    )
+    .unwrap();
+    let edit = |path: &[&str], value| FieldEdit {
+        path: path.iter().map(|part| String::from(*part)).collect(),
+        value: Some(value),
+    };
+    let script = |index, kind, code| {
+        edit(
+            &["request", "scripts", index],
+            json!({"type":kind,"code":code}),
+        )
+    };
+    let assertion = |expression, value| {
+        edit(
+            &["extensions", "nimblepost", "assertions", "0"],
+            json!({"expression":expression,"operator":"eq","value":value}),
+        )
+    };
+    let collection = load_defaults(&root, std::path::Path::new(""))
+        .await
+        .unwrap()
+        .document;
+    let edited = collection
+        .edited(
+            DocumentKind::Collection,
+            &[
+                edit(&["info", "summary"], json!("Orders API")),
+                edit(&["info", "version"], json!("2.0.0")),
+                edit(
+                    &["docs", "content"],
+                    json!("# Orders\nCollection documentation"),
+                ),
+                script(
+                    "0",
+                    "before-request",
+                    "api.variables.set('route','collection');",
+                ),
+                script(
+                    "1",
+                    "after-response",
+                    "api.variables.set('phase','collection');",
+                ),
+                assertion("response.status", "200"),
+            ],
+        )
+        .unwrap();
+    let saved = save_document(collection, edited).await.unwrap();
+    assert_eq!(saved.value()["info"]["version"], "2.0.0");
+    assert_eq!(saved.value()["docs"]["type"], "text/markdown");
+    assert_eq!(saved.value()["extensions"]["external"], "keep");
+    assert!(saved.original().contains("# keep comment"));
+    assert!(
+        saved
+            .edited(DocumentKind::Collection, &[assertion("unsupported", "200")])
+            .is_err()
+    );
+
+    let folder = create_folder_defaults(root.clone(), "orders".into(), vec![
+        edit(&["info", "description"], json!("Shared orders requests")),
+        script("0", "before-request", "api.variables.set('route',api.variables.get('route')+'/folder');"),
+        script("1", "after-response", "if (api.variables.get('phase')!=='collection') throw 0; api.variables.set('phase','folder');"),
+        assertion("response.headers.x-demo", "ok"),
+    ]).await.unwrap();
+    assert_eq!(
+        folder.value()["info"]["description"],
+        "Shared orders requests"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = json!({
+        "info":{"name":"Orders","type":"http"},
+        "http":{"method":"GET","url":format!("http://{}/{{{{route}}}}",listener.local_addr().unwrap())},
+        "runtime":{
+            "scripts":[
+                {"type":"before-request","code":"api.variables.set('route',api.variables.get('route')+'/request');"},
+                {"type":"after-response","code":"if (api.variables.get('phase')!=='folder') throw 0;"}
+            ],
+            "assertions":[{"expression":"response.status","operator":"eq","value":"201"}]
+        }
+    });
+    std::fs::write(root.join("orders/list.yml"), request.to_string()).unwrap();
+    let mut shared_only = request.clone();
+    shared_only["runtime"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scripts");
+    std::fs::write(root.join("orders/shared-only.yml"), shared_only.to_string()).unwrap();
+    let loaded = load_request(&root, "orders/list.yml", None).await.unwrap();
+    let inherited = load_request(&root, "orders/shared-only.yml", None)
+        .await
+        .unwrap();
+    let context = ExecutionContext::default();
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        run_request(&inherited, &context, false, &cancel).await,
+        Err(Error::Config { field, .. }) if field == "request.scripts"
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+    let wire = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 1024];
+        while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+            let size = socket.read(&mut chunk).await.unwrap();
+            assert!(size > 0);
+            bytes.extend_from_slice(&chunk[..size]);
+        }
+        assert!(bytes.starts_with(b"GET /collection/folder/request HTTP/1.1\r\n"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nX-Demo: ok\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let response = run_request(&loaded, &context, true, &cancel).await.unwrap();
+    wire.await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response
+            .assertions
+            .iter()
+            .map(|check| (check.index, check.status))
+            .collect::<Vec<_>>(),
+        [(1, "passed"), (2, "passed"), (3, "failed")]
+    );
+}
 
 async fn run(
     body: &'static str,

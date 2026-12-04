@@ -2,6 +2,7 @@ use nimblepost_core::FieldEdit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -16,6 +17,10 @@ pub struct RecoveryTab<Source = String> {
     pub root: Option<PathBuf>,
     pub path: String,
     pub environment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dotenv_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dotenv_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub value: Value,
     pub edits: Vec<FieldEdit>,
@@ -49,6 +54,8 @@ impl<Source> RecoverySnapshot<Source> {
                     root: tab.root,
                     path: tab.path,
                     environment: tab.environment,
+                    dotenv_id: tab.dotenv_id,
+                    dotenv_path: tab.dotenv_path,
                     value: tab.value,
                     edits: tab.edits,
                     source: tab.source,
@@ -109,6 +116,13 @@ impl RecoverySnapshot {
                 || tab.id > 9_007_199_254_740_991
                 || !ids.insert(tab.id)
                 || tab.environment.len() > 512
+                || tab.dotenv_id.is_some()
+                || tab.dotenv_path.as_ref().is_some_and(|path| {
+                    !tab.environment.is_empty()
+                        || tab.root.is_none()
+                        || !path.is_absolute()
+                        || crate::dotenv::file_name(path).is_err()
+                })
                 || tab.edits.len() > 1024
                 || document["info"]["type"] != "http"
                 || !document["http"].is_object()
@@ -153,6 +167,8 @@ impl RecoverySnapshot {
 pub struct RecoveryView {
     pub snapshot: Option<RecoverySnapshot>,
     pub warning: Option<String>,
+    #[serde(rename = "dotenvFiles", skip_serializing_if = "BTreeMap::is_empty")]
+    pub dotenv_files: BTreeMap<PathBuf, Vec<crate::dotenv::DotenvFile>>,
 }
 
 #[derive(Default)]

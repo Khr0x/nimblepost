@@ -46,6 +46,15 @@ static VALIDATORS: LazyLock<BTreeMap<DocumentKind, jsonschema::Validator>> = Laz
     .into_iter()
     .map(|(kind, definition)| {
         let mut selected = schema.clone();
+        selected["$defs"]["Extensions"]["properties"]["nimblepost"] = serde_json::json!({
+            "type": "object",
+            "properties": { "assertions": {
+                "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/Assertion" }
+            }}
+        });
+        // Filesystem folders can carry the same NimblePost extension as collections.
+        selected["$defs"]["Folder"]["properties"]["extensions"] =
+            schema["properties"]["extensions"].clone();
         if let Some(name) = definition {
             // Keep $defs for local references; validate the selected file type.
             selected.as_object_mut().unwrap().remove("properties");
@@ -263,6 +272,7 @@ pub struct LoadedRequest {
     pub request: Document,
     pub(crate) defaults: Vec<Document>,
     pub(crate) environment: Option<Document>,
+    pub(crate) dotenv: bool,
 }
 
 impl LoadedRequest {
@@ -286,6 +296,7 @@ impl LoadedRequest {
             request,
             defaults: vec![collection],
             environment,
+            dotenv: false,
         })
     }
 
@@ -296,7 +307,16 @@ impl LoadedRequest {
             request,
             defaults: Vec::new(),
             environment: None,
+            dotenv: false,
         })
+    }
+
+    /// Use a validated environment provided by the caller for this execution only.
+    pub fn set_dotenv_environment(&mut self, environment: Document) -> Result<()> {
+        environment.validate(DocumentKind::Environment)?;
+        self.environment = Some(environment);
+        self.dotenv = true;
+        Ok(())
     }
 
     /// Edit only the in-memory execution target. The original YAML is unchanged.
@@ -347,12 +367,29 @@ pub async fn load_request(
         return bundled::load(collection, relative, environment);
     }
     let mut defaults = vec![collection];
+    defaults.extend(filesystem_folder_defaults(&root, relative.parent()).await?);
+    let request = read_within(&root, relative).await?;
+    request.validate(DocumentKind::HttpRequest)?;
+    let environment = match environment {
+        Some(name) => Some(read_filesystem_environment(&root, name).await?),
+        None => None,
+    };
+    Ok(LoadedRequest {
+        request,
+        defaults,
+        environment,
+        dotenv: false,
+    })
+}
+
+async fn filesystem_folder_defaults(root: &Path, parent: Option<&Path>) -> Result<Vec<Document>> {
+    let mut defaults = vec![];
     let mut folder_path = PathBuf::new();
-    if let Some(parent) = relative.parent() {
+    if let Some(parent) = parent {
         for component in parent.components() {
             folder_path.push(component);
             let metadata = folder_path.join("folder.yml");
-            match read_within(&root, &metadata).await {
+            match read_within(root, &metadata).await {
                 Ok(folder) => {
                     folder.validate(DocumentKind::Folder)?;
                     defaults.push(folder);
@@ -365,17 +402,70 @@ pub async fn load_request(
             }
         }
     }
-    let request = read_within(&root, relative).await?;
-    request.validate(DocumentKind::HttpRequest)?;
-    let environment = match environment {
-        Some(name) => Some(read_filesystem_environment(&root, name).await?),
-        None => None,
-    };
-    Ok(LoadedRequest {
-        request,
-        defaults,
-        environment,
-    })
+    Ok(defaults)
+}
+
+#[derive(serde::Serialize)]
+pub struct VariableUsage {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct VariableUsages {
+    pub requests: Vec<VariableUsage>,
+    pub skipped: usize,
+}
+
+pub async fn environment_variable_usage(root: &Path, name: &str) -> Result<VariableUsages> {
+    let index = crate::collection_index(root).await?;
+    let collection = read_collection(&index.root).await?;
+    let mut result = VariableUsages::default();
+    let mut folder_defaults = None;
+    for path in index.requests {
+        let entry = if index.bundled {
+            bundled::variable_usage(&collection, Path::new(&path), name)
+        } else {
+            let relative = Path::new(&path);
+            let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+            if folder_defaults
+                .as_ref()
+                .is_none_or(|(cached, _)| cached != parent)
+            {
+                folder_defaults = Some((
+                    parent.to_path_buf(),
+                    filesystem_folder_defaults(&index.root, Some(parent)).await,
+                ));
+            }
+            match &folder_defaults.as_ref().unwrap().1 {
+                Ok(defaults) => read_within(&index.root, relative).await.map(|doc| {
+                    let referenced = doc.value()["info"]["type"] == "http"
+                        && crate::http::referenced_names(
+                            doc.value(),
+                            std::iter::once(collection.value())
+                                .chain(defaults.iter().map(Document::value)),
+                        )
+                        .contains(name);
+                    referenced.then(|| {
+                        doc.value()["info"]["name"]
+                            .as_str()
+                            .unwrap_or("Request")
+                            .to_owned()
+                    })
+                }),
+                Err(_) => {
+                    result.skipped += 1;
+                    continue;
+                }
+            }
+        };
+        match entry {
+            Ok(Some(name)) => result.requests.push(VariableUsage { path, name }),
+            Ok(None) => {}
+            Err(_) => result.skipped += 1,
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) async fn read_collection(root: &Path) -> Result<Document> {

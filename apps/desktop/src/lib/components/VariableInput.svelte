@@ -19,7 +19,7 @@
   const tooltipId = $props.id();
   let copied = $state(false), copyIssue = $state('');
   const variable = $derived(variables.find(row => row.name === hovered?.name));
-  const scope = $derived(variable ? variable.scope.charAt(0).toUpperCase() + variable.scope.slice(1) : 'Not defined');
+  const scope = $derived(variable?.scope === 'dotenv' ? '.env file' : variable ? variable.scope.charAt(0).toUpperCase() + variable.scope.slice(1) : 'Not defined');
   let editValue = $state('');
   $effect(() => { editValue = variable?.secret ? '' : variable?.value ?? ''; });
   let closeTimer: ReturnType<typeof setTimeout>;
@@ -111,7 +111,9 @@
     onfocusin={keepOpen} onfocusout={closeSoon}
     onkeydown={(event) => { if (event.key === 'Escape') { hovered = null; ref?.focus(); event.preventDefault(); event.stopPropagation(); } }}>
     <div class="variable-heading"><strong>{hovered.name}</strong><span class="variable-scope"><Database size={12} aria-hidden="true" />{scope}</span></div>
-    <form onsubmit={(event) => {
+    {#if variable?.scope === 'dotenv'}
+      <p class="variable-actions"><small>Edit this value in the .env file.</small></p>
+    {:else}<form onsubmit={(event) => {
       event.preventDefault();
       if (disabled || !onvariableedit || !hovered) return;
       onvariableedit(hovered.name, editValue);
@@ -125,7 +127,7 @@
         {#if variable && !variable.secret && variable.value !== null}<button type="button" aria-label={`Copy value of ${hovered.name}`} onclick={copyValue}>{#if copied}<Check size={16} />{:else}<Copy size={16} />{/if}</button>{/if}
       </div>
       {#if onvariableedit}<div class="variable-actions"><small>{variable?.secret ? 'Memory only' : variable?.scope === 'runtime' ? 'Runtime override' : variable?.scope === 'request' ? 'Use Save to persist' : 'Applies to this request · Save to persist'}</small><Button type="submit" size="sm" {disabled}>{variable?.secret ? 'Set secret' : 'Apply'}</Button></div>{/if}
-    </form>
+    </form>{/if}
     {#if copyIssue}<small role="status">{copyIssue}</small>{/if}
   </div>
 {/if}

@@ -34,7 +34,7 @@ export function treeWindow(length: number, scrollTop: number, height: number) {
   return { start: Math.max(0, Math.floor(top / TREE_ROW_HEIGHT) - TREE_OVERSCAN), end: Math.min(length, Math.ceil((top + height) / TREE_ROW_HEIGHT) + TREE_OVERSCAN) };
 }
 
-function folderLabel(path: string, folderNames: Record<string, string>) {
+export function folderLabel(path: string, folderNames: Record<string, string> = {}) {
   return Object.hasOwn(folderNames, path) ? folderNames[path] : path.slice(path.lastIndexOf('/') + 1);
 }
 

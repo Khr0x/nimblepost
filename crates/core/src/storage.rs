@@ -1,4 +1,4 @@
-use crate::{Document, DocumentKind, Error, Result};
+use crate::{BundledEnvironmentRevision, Document, DocumentKind, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{
     Value,
@@ -7,7 +7,7 @@ use serde_json::{
 use std::{
     fmt::Write as _,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     str::FromStr,
     sync::Mutex,
@@ -123,6 +123,28 @@ impl Document {
         {
             return Err(self.error("edits", "The edit introduces schema errors"));
         }
+        if edits.iter().any(|edit| {
+            edit.path
+                .get(..2)
+                .is_some_and(|fields| fields == ["request", "scripts"])
+        }) && edited.value["request"]["scripts"]
+            .as_array()
+            .is_some_and(|rows| rows.len() > crate::scripts::MAX_SCRIPTS)
+        {
+            return Err(edited.error("request.scripts", "Use at most eight request scripts"));
+        }
+        if edits.iter().any(|edit| {
+            edit.path
+                .get(..3)
+                .is_some_and(|fields| fields == ["extensions", "nimblepost", "assertions"])
+        }) {
+            crate::assertions::Assertion::parse(
+                &edited,
+                &edited.value["extensions"]["nimblepost"]["assertions"],
+                "extensions.nimblepost.assertions",
+                0,
+            )?;
+        }
         Ok(edited)
     }
 
@@ -132,6 +154,29 @@ impl Document {
         kind: DocumentKind,
         prefix: &str,
         edits: &[FieldEdit],
+    ) -> Result<String> {
+        self.edit_yaml_with(expected, prefix, edits, |expected, edit| {
+            apply_field_edit(self.path(), kind, expected, edit)
+        })
+    }
+
+    pub(crate) fn edit_environment_structure(
+        &self,
+        expected: &mut Value,
+        edit: FieldEdit,
+    ) -> Result<String> {
+        self.edit_yaml_with(expected, "", &[edit], |expected, edit| {
+            change_value(expected, &edit.path, edit.value.as_ref())
+                .map_err(|_| self.error("config.environments", "Invalid environment structure"))
+        })
+    }
+
+    fn edit_yaml_with(
+        &self,
+        expected: &mut Value,
+        prefix: &str,
+        edits: &[FieldEdit],
+        apply: impl Fn(&mut Value, &FieldEdit) -> Result<()>,
     ) -> Result<String> {
         let mut syntax = yaml_edit::YamlFile::from_str(self.original())
             .map_err(|_| self.error("yaml", "This YAML cannot be edited safely"))?;
@@ -146,7 +191,7 @@ impl Document {
                 .document()
                 .ok_or_else(|| self.error("yaml", "Document is missing"))?;
             let before = expected.clone();
-            apply_field_edit(self.path(), kind, expected, edit)?;
+            apply(expected, edit)?;
             if *expected == before {
                 continue;
             }
@@ -255,12 +300,62 @@ fn apply_field_edit(
     value: &mut Value,
     edit: &FieldEdit,
 ) -> Result<()> {
-    if !allowed(kind, &edit.path) {
+    let fields: Vec<&str> = edit.path.iter().map(String::as_str).collect();
+    if !allowed(kind, &fields) {
         return Err(Error::config(
             path,
             "edits.path",
             "This field cannot be edited in this version",
         ));
+    }
+    if let (["request", "settings", "http", field], Some(value)) =
+        (fields.as_slice(), edit.value.as_ref())
+        && value != "inherit"
+    {
+        let issue = match *field {
+            "timeout" if matches!(value.as_u64(), None | Some(0)) => {
+                Some("Set a positive integer in milliseconds or inherit the timeout")
+            }
+            "followRedirects" if !value.is_boolean() => {
+                Some("Set a boolean or inherit the redirect policy")
+            }
+            "maxRedirects" if value.as_u64().is_none_or(|limit| limit > 20) => {
+                Some("Set an integer from 0 to 20 or inherit the redirect limit")
+            }
+            _ => None,
+        };
+        if let Some(message) = issue {
+            return Err(Error::config(path, edit.path.join("."), message));
+        }
+    }
+    if let Some(value) = edit.value.as_ref() {
+        let code = match fields.as_slice() {
+            ["request", "scripts", _] => {
+                if !matches!(
+                    value["type"].as_str(),
+                    Some("before-request" | "after-response")
+                ) {
+                    return Err(Error::config(
+                        path,
+                        "request.scripts",
+                        "Choose an HTTP request script hook",
+                    ));
+                }
+                Some(&value["code"])
+            }
+            ["request", "scripts", _, "code"] => Some(value),
+            _ => None,
+        };
+        if code.is_some_and(|code| {
+            code.as_str()
+                .is_none_or(|code| code.len() > crate::scripts::SCRIPT_BYTES)
+        }) {
+            return Err(Error::config(
+                path,
+                "request.scripts",
+                "Use script source up to 32 KiB",
+            ));
+        }
     }
     change_value(value, &edit.path, edit.value.as_ref())
         .map_err(|_| Error::config(path, "edits.path", "Invalid path or index"))
@@ -467,9 +562,28 @@ fn folded_flow_scalar(text: &str, indent: usize, limit: usize, quoted: bool) -> 
     (scalar.len() <= limit).then_some(scalar)
 }
 
-fn allowed(kind: DocumentKind, path: &[String]) -> bool {
-    let fields: Vec<&str> = path.iter().map(String::as_str).collect();
-    match fields.as_slice() {
+fn allowed(kind: DocumentKind, fields: &[&str]) -> bool {
+    let scope = matches!(kind, DocumentKind::Collection | DocumentKind::Folder);
+    match fields {
+        ["info", "summary" | "version"] if kind == DocumentKind::Collection => true,
+        ["info", "description"] | ["info", "description", "content"]
+            if kind == DocumentKind::Folder =>
+        {
+            true
+        }
+        ["docs"] | ["docs", "content"] if scope => true,
+        ["request", "scripts", index] | ["request", "scripts", index, "code"] if scope => {
+            index.parse::<usize>().is_ok()
+        }
+        ["extensions", "nimblepost", "assertions", rest @ ..] if scope => {
+            row_path(rest, &["expression", "operator", "value", "disabled"])
+        }
+        [
+            "request",
+            "settings",
+            "http",
+            "timeout" | "followRedirects" | "maxRedirects",
+        ] if matches!(kind, DocumentKind::Collection | DocumentKind::Folder) => true,
         ["request", "headers", rest @ ..]
             if matches!(kind, DocumentKind::Collection | DocumentKind::Folder) =>
         {
@@ -504,7 +618,7 @@ fn allowed(kind: DocumentKind, path: &[String]) -> bool {
         ["runtime", "variables", rest @ ..] if kind == DocumentKind::HttpRequest => {
             variable_path(rest)
         }
-        ["name"] if kind == DocumentKind::Environment => true,
+        ["name" | "color"] if kind == DocumentKind::Environment => true,
         ["variables", rest @ ..] if kind == DocumentKind::Environment => {
             variable_path(rest)
                 || matches!(rest, [index, "description"] | [index, "description", "content"] if index.parse::<usize>().is_ok())
@@ -654,28 +768,119 @@ pub(crate) fn save_atomic(original: Document, edited: Document) -> Result<Docume
 }
 
 pub async fn create_environment(root: PathBuf, name: String) -> Result<Document> {
+    write_environment(root, name, None)
+        .await
+        .map(|(document, _)| document)
+}
+
+pub async fn duplicate_environment(
+    root: PathBuf,
+    name: String,
+    original: Document,
+) -> Result<Document> {
+    write_environment(root, name, Some(original))
+        .await
+        .map(|(document, _)| document)
+}
+
+/// Create or duplicate an environment and report the exact bundled write, if any.
+pub async fn write_environment(
+    root: PathBuf,
+    name: String,
+    original: Option<Document>,
+) -> Result<(Document, Option<BundledEnvironmentRevision>)> {
+    let mut value = original
+        .as_ref()
+        .map(|doc| doc.value().clone())
+        .unwrap_or_else(|| serde_json::json!({"variables": []}));
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("externalSecrets");
+        fields.remove("dotEnvFilePath");
+        fields.remove("clientCertificates");
+    }
+    write_environment_value(root, name, original, value).await
+}
+
+pub async fn import_environment(
+    root: PathBuf,
+    source: Document,
+) -> Result<(Document, Option<BundledEnvironmentRevision>)> {
+    source.validate(DocumentKind::Environment)?;
+    let name = source.value()["name"].as_str().unwrap().to_owned();
+    write_environment_value(root, name, None, portable_environment(&source)).await
+}
+
+pub async fn create_environment_from_keys(
+    root: PathBuf,
+    name: String,
+    keys: Vec<String>,
+) -> Result<(Document, Option<BundledEnvironmentRevision>)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut variables = Vec::new();
+    for key in keys {
+        if crate::environment::validate_name(&key).is_err() || !seen.insert(key.clone()) {
+            return Err(Error::config(
+                &root,
+                "variables",
+                "Invalid or duplicate variable name",
+            ));
+        }
+        variables.push(serde_json::json!({"name": key, "secret": true, "type": "string"}));
+    }
+    write_environment_value(
+        root,
+        name,
+        None,
+        serde_json::json!({"variables": variables}),
+    )
+    .await
+}
+
+async fn write_environment_value(
+    root: PathBuf,
+    name: String,
+    original: Option<Document>,
+    mut value: Value,
+) -> Result<(Document, Option<BundledEnvironmentRevision>)> {
     let root = tokio::fs::canonicalize(&root)
         .await
         .map_err(|e| Error::io(&root, e))?;
-    if let Some(collection) = crate::collection::optional_collection(&root).await?
-        && collection.value()["bundled"] == true
+    if name.trim() != name
+        || name.is_empty()
+        || name.chars().count() > 128
+        || name.chars().any(char::is_control)
+        || name.contains(['/', '\\'])
     {
-        return Err(collection.error("bundled", "This operation requires a filesystem collection"));
+        return Err(Error::config(
+            &root,
+            "name",
+            "Use 1–128 characters without slashes or leading/trailing whitespace",
+        ));
     }
+    let collection = crate::collection::optional_collection(&root).await?;
     tokio::task::spawn_blocking(move || {
         let _writer = WRITER.lock().unwrap();
-        let root = fs::canonicalize(&root).map_err(|e| Error::io(&root, e))?;
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        {
-            return Err(Error::config(
-                &root,
-                "name",
-                "Use 1–64 ASCII letters, digits, underscores, or hyphens",
-            ));
+        let bundled = collection
+            .as_ref()
+            .filter(|doc| doc.value()["bundled"] == true);
+        if let Some(original) = original.as_ref() {
+            if let Some(collection) = bundled {
+                let current = crate::bundled::environment(
+                    collection,
+                    original.value()["name"].as_str().unwrap_or_default(),
+                )?;
+                if !current.same_revision(original) {
+                    return Err(conflict(collection.path(), None));
+                }
+            } else {
+                check_environment_path(&root, original)?;
+                check_revision(original)?;
+            }
+        }
+        value["name"] = Value::String(name.clone());
+        if let Some(collection) = bundled {
+            return crate::bundled::append_environment(collection, value)
+                .map(|(document, revision)| (document, Some(revision)));
         }
         let directory = root.join("environments");
         match fs::create_dir(&directory) {
@@ -683,28 +888,132 @@ pub async fn create_environment(root: PathBuf, name: String) -> Result<Document>
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(Error::io(&directory, e)),
         }
-        let directory = fs::canonicalize(&directory).map_err(|e| Error::io(&directory, e))?;
-        if !directory.starts_with(&root) {
+        if fs::canonicalize(&directory).ok().as_ref() != Some(&directory) {
             return Err(Error::config(
                 directory,
                 "path",
-                "Path is outside the open collection root",
+                "Environment directory must be inside the collection",
             ));
         }
-        let path = directory.join(format!("{name}.yml"));
-        let doc = Document::from_yaml(
-            &path,
-            format!(
-                "name: {}\nvariables: []\n",
-                serde_json::to_string(&name).unwrap()
-            ),
-        )?;
+        for entry in fs::read_dir(&directory).map_err(|e| Error::io(&directory, e))? {
+            let entry = entry.map_err(|e| Error::io(&directory, e))?;
+            let path = entry.path();
+            if !crate::workspace::is_yaml(&path)
+                || !entry
+                    .file_type()
+                    .map_err(|e| Error::io(&path, e))?
+                    .is_file()
+            {
+                continue;
+            }
+            let source = fs::File::open(&path).map_err(|e| Error::io(&path, e))?;
+            let mut text = String::new();
+            source
+                .take((crate::collection::MAX_YAML_BYTES + 1) as u64)
+                .read_to_string(&mut text)
+                .map_err(|e| Error::io(&path, e))?;
+            let doc = Document::from_yaml(&path, text)?;
+            if doc.value()["name"] == name {
+                return Err(doc.error("name", "Environment name is already used"));
+            }
+        }
+        // Display names need not be valid portable file stems.
+        let file_name = if validate_new_name(&root, &name, &name).is_ok()
+            && !directory.join(format!("{name}.yml")).exists()
+        {
+            name.clone()
+        } else {
+            let unique = tempfile::Builder::new()
+                .prefix("environment-")
+                .tempfile_in(&directory)
+                .map_err(|e| Error::io(&directory, e))?;
+            unique
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let doc =
+            Document::from_generated_value(directory.join(format!("{file_name}.yml")), &value)?;
         doc.validate(DocumentKind::Environment)?;
         write_new_document(&doc)?;
-        Ok(doc)
+        Ok((doc, None))
     })
     .await
-    .map_err(|_| Error::config("", "environment", "Could not create the environment"))?
+    .map_err(|_| Error::config("", "environment", "Could not write the environment"))?
+}
+
+/// Export the portable fields of a saved environment to a new YAML file.
+pub async fn export_environment(original: Document, path: PathBuf) -> Result<()> {
+    original.validate(DocumentKind::Environment)?;
+    if !path.is_absolute() || !crate::workspace::is_yaml(&path) {
+        return Err(Error::config(
+            path,
+            "fileName",
+            "Choose a .yml or .yaml file",
+        ));
+    }
+    let value = portable_environment(&original);
+    let document = Document::from_generated_value(path, &value)?;
+    document.validate(DocumentKind::Environment)?;
+    tokio::task::spawn_blocking(move || write_new_document(&document))
+        .await
+        .map_err(|_| Error::config("", "environment", "Could not export the environment"))?
+}
+
+fn portable_environment(document: &Document) -> Value {
+    let mut value = document.value().clone();
+    value
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| matches!(key.as_str(), "name" | "color" | "description" | "variables"));
+    if let Some(variables) = value.get_mut("variables").and_then(Value::as_array_mut) {
+        for variable in variables {
+            if variable["secret"] == true {
+                variable.as_object_mut().unwrap().remove("value");
+            }
+        }
+    }
+    value
+}
+
+fn check_environment_path(root: &Path, original: &Document) -> Result<()> {
+    if original.backing.is_some()
+        || original.path().parent() != Some(root.join("environments").as_path())
+    {
+        return Err(original.error("path", "Select an environment inside this collection"));
+    }
+    Ok(())
+}
+
+pub async fn delete_environment(root: PathBuf, original: Document) -> Result<()> {
+    delete_environment_with_revision(root, original)
+        .await
+        .map(|_| ())
+}
+
+/// Delete an environment and report the exact bundled write, if any.
+pub async fn delete_environment_with_revision(
+    root: PathBuf,
+    original: Document,
+) -> Result<Option<BundledEnvironmentRevision>> {
+    let root = tokio::fs::canonicalize(&root)
+        .await
+        .map_err(|e| Error::io(&root, e))?;
+    let collection = crate::collection::optional_collection(&root).await?;
+    tokio::task::spawn_blocking(move || {
+        let _writer = WRITER.lock().unwrap();
+        if let Some(collection) = collection.filter(|doc| doc.value()["bundled"] == true) {
+            return crate::bundled::delete_environment(&collection, original).map(Some);
+        }
+        check_environment_path(&root, &original)?;
+        check_revision(&original)?;
+        fs::remove_file(original.path()).map_err(|e| Error::io(original.path(), e))?;
+        Ok(None)
+    })
+    .await
+    .map_err(|_| Error::config("", "environment", "Could not delete the environment"))?
 }
 
 /// Explicitly create missing folder metadata; never replace a file that appeared meanwhile.

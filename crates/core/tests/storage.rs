@@ -153,6 +153,76 @@ async fn defaults_preserve_yaml_and_only_allow_the_supported_scope_fields() {
 }
 
 #[tokio::test]
+async fn scoped_request_options_save_without_overwriting_other_http_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = create_collection(temp.path().into(), "API".into(), "api".into())
+        .await
+        .unwrap();
+    fs::write(
+        root.join("opencollection.yml"),
+        "opencollection: '1.0.0'\ninfo: {name: API}\nrequest:\n  settings:\n    http:\n      encodeUrl: true # keep this option\n      timeout: 0\n",
+    )
+    .unwrap();
+    let document = load_defaults(&root, std::path::Path::new(""))
+        .await
+        .unwrap()
+        .document;
+    let http_option = |name, value| edit(&["request", "settings", "http", name], Some(value));
+    for invalid in [
+        http_option("timeout", json!(0)),
+        http_option("timeout", json!(0.5)),
+        http_option("followRedirects", json!("false")),
+        http_option("maxRedirects", json!(21)),
+        http_option("encodeUrl", json!(false)),
+    ] {
+        assert!(
+            document
+                .edited(DocumentKind::Collection, &[invalid])
+                .is_err()
+        );
+    }
+    let edited = document
+        .edited(
+            DocumentKind::Collection,
+            &[
+                http_option("timeout", json!(1500)),
+                http_option("followRedirects", json!(false)),
+                http_option("maxRedirects", json!(20)),
+            ],
+        )
+        .unwrap();
+    let saved = save_document(document, edited).await.unwrap();
+    assert_eq!(
+        saved.value()["request"]["settings"]["http"],
+        json!({"encodeUrl":true,"timeout":1500,"followRedirects":false,"maxRedirects":20})
+    );
+    assert!(
+        saved
+            .original()
+            .contains("encodeUrl: true # keep this option")
+    );
+
+    fs::create_dir(root.join("nested")).unwrap();
+    let folder = std::path::Path::new("nested");
+    create_folder_defaults(
+        root.clone(),
+        folder.into(),
+        vec![
+            http_option("timeout", json!("inherit")),
+            http_option("followRedirects", json!(true)),
+            http_option("maxRedirects", json!(0)),
+        ],
+    )
+    .await
+    .unwrap();
+    let scope = load_defaults(&root, folder).await.unwrap();
+    assert_eq!(
+        scope.document.value()["request"]["settings"]["http"],
+        json!({"timeout":"inherit","followRedirects":true,"maxRedirects":0})
+    );
+}
+
+#[tokio::test]
 async fn missing_folder_defaults_are_explicit_exclusive_and_fenced_to_the_root() {
     let temp = tempfile::tempdir().unwrap();
     let root = create_collection(temp.path().into(), "API".into(), "api".into())

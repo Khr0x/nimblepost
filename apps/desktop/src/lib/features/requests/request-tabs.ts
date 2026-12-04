@@ -8,6 +8,7 @@ export interface RequestTab {
   source: RequestInfo | null;
   draft: Draft;
   environment: string;
+  dotenvId?: number | null;
   baseUrl: string;
   response: ResponseMeta | null;
   body: string;

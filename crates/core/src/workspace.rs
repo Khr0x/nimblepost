@@ -14,6 +14,7 @@ pub struct CollectionIndex {
     pub folders: Vec<String>,
     pub folder_names: BTreeMap<String, String>,
     pub environments: Vec<String>,
+    pub environment_colors: BTreeMap<String, String>,
     pub bundled: bool,
 }
 
@@ -61,6 +62,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
     let mut directories = Vec::new();
     let mut folder_names = BTreeMap::new();
     let mut environments = BTreeSet::new();
+    let mut environment_colors = BTreeMap::new();
     let mut folders = vec![(root.clone(), 0)];
     while let Some((folder, depth)) = folders.pop() {
         if depth > 64 {
@@ -108,6 +110,9 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                             return Err(
                                 doc.error("name", "Environment name is empty or already used")
                             );
+                        }
+                        if let Some(color) = doc.value["color"].as_str() {
+                            environment_colors.insert(name.into(), color.into());
                         }
                     }
                 } else if name != "environments" {
@@ -161,6 +166,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
         folders: directories,
         folder_names,
         environments: environments.into_iter().collect(),
+        environment_colors,
         bundled: false,
     })
 }

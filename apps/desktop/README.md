@@ -69,7 +69,7 @@ read-only. Request URLs may contain variables such as `{{baseUrl}}/users`.
 Use **Open collection** to select the folder containing `opencollection.yml`.
 With `bundled: true`, the tree follows the YAML item order. Edits to existing
 requests and environments are saved in that file. Open a request, enable
-**Run scripts** if it uses inline hooks, and click **Send**. Inspect **Body**,
+**Run scripts on next send** from the **Send** menu if it uses inline hooks, then click **Send**. Inspect **Body**,
 **Headers** and, when checks ran, **Tests**.
 
 Use the **Workspace** menu in the navigation bar to switch between local
@@ -209,8 +209,9 @@ scrolls with its column headers, **Save**, and **Discard changes** visible.
 You can switch tabs with pending edits. Resolve those edits before selecting
 another environment in the manager. Closing the tab asks what to do with them.
 
-Choose **Edit collection defaults** or **Edit folder defaults** from the
-corresponding menu to open that scope's tab. Edits stay in their tab while you work on
+Click a filesystem collection or folder name to open its settings tab. Click
+the arrow to expand or collapse the row. **Settings** is also available in
+the row's context menu. Edits stay in their tab while you work on
 requests. Resolve edits in these configuration tabs before switching
 collections or workspaces.
 
@@ -273,16 +274,60 @@ Deleting or renaming a file externally automatically retains an unsaved copy.
 An unreadable YAML file or inaccessible collection keeps the open content
 visible and displays a warning. Correct the file to recover normal operation.
 
+If a collection folder no longer exists, right-click its entry and select
+**Remove from workspace**. The list updates immediately and open drafts stay
+in place. A request from that collection becomes an unsaved request you can
+save elsewhere.
+
 **Refresh collections** and refocusing the window reread the workspace.
 Use them when filesystem notifications are unreliable or the watcher reports
 an error. Native watcher tests run on macOS and in the Windows and Linux
 validation jobs.
 
+## Environments
+
+Open **Manage environments** from the request's environment selector. Hover
+over an environment or focus its row and use the check icon to activate it
+for the current request. Select the name to edit the environment. Expand
+**Environments** to create an environment, import a portable OpenCollection
+YAML, or export the saved selection. Attach a local **.env** file from
+**.env Files** or **Choose .env file…** in the request's environment selector.
+Choose the file in that selector or use **Use for current request** in the file
+preview. Each request tab restores its selected file after relaunching from the
+path in the local recovery profile. NimblePost reads the file again on each
+send. Its values stay out of YAML and draft recovery, and Request preview
+masks them. If the file moves, choose it again or switch environments.
+Use **Import declarations** to create a separate YAML environment with keys only. Use the icons to the left of
+**Protected** to duplicate, open the color palette, or delete an environment. Pick a swatch or clear the color, then save. A copy carries
+configuration and secret declarations. Supply its secret values separately.
+Deleting an active environment switches its request tabs to **No environment**.
+Right-click an environment to edit, duplicate, delete, or export it. **Export**
+opens a save dialog for a new OpenCollection YAML file. It uses the saved
+environment and includes public variables and secret declarations. Supply
+secret values and configure any external providers at the destination.
+If the Desktop frontend reports `Command export_environment not found`,
+relaunch it with the matching native build. For local development,
+`npm run desktop:dev` starts both parts from the same checkout.
+
+Search variables by name or filter by type to show variables, secrets, or
+external references. **Send options → Request preview** opens a resizable right panel
+that updates as you edit. The destination and missing variables appear above
+the variable sources. Choose another environment for an expanded side-by-side
+comparison. The active environment stays selected and secret values stay hidden.
+The local profile remembers the panel width and comparison environment across app restarts.
+
+Enable **Protected** for an environment in this Desktop profile. The first send
+and changes to the destination origin need confirmation in each app session.
+If a request script changes the approved origin, NimblePost stops before sending.
+External provider integrations are tracked separately.
+
 ## MVP 0 secrets and history policy
 
-Supply **Secrets · memory only** values for **Send**. They clear when you
-change environment or collection and stay out of YAML and history. The CLI
-reads only process variables explicitly named with `--secret-env`. **Save**
+Set secret values from the **Value** column in **Environments** or from a
+secret variable reference while editing a request. Values are kept in memory
+per environment while its collection is active. They stay out of YAML,
+recovery, and history. The CLI reads only process variables explicitly named
+with `--secret-env`. **Save**
 writes templates and edited configuration values, including the configured
 body. Use `{{token}}` or `{{password}}` to keep credentials out of files.
 
@@ -361,8 +406,19 @@ regular CI.
 
 ## Collection and folder defaults
 
-Select **Edit collection defaults** or **Edit folder defaults** to edit scoped
-headers, authentication, and variables, with source information.
+Select **Settings** in a collection or folder menu to edit scoped
+headers, authentication, and variables. **Overview** contains the scope's
+description and documentation, plus the collection version and access to
+**Environments**. **Request options** sets the timeout
+and redirect policy for requests in that scope. Leave numeric fields blank or
+choose **Inherit** to use the parent setting. **Sources** identifies the file
+you are editing and its inherited sources.
+**Scripts** adds shared hooks before the request or after the response. Enable
+**Run scripts on next send** in Send options, or use CLI `--allow-scripts`.
+Hooks in each phase run from collection to folder to request. **Tests** adds
+declarative assertions to the same scopes. Use expressions such as
+`response.status` and `response.headers.content-type`. Shared assertions
+appear alongside the request's own results.
 **Save** and **Discard** are explicit. Opening the editor leaves disk untouched,
 and a missing `folder.yml` is created exclusively on save. Conflicts and
 read-only status block an overwrite. The tab protects pending edits and

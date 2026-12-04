@@ -21,7 +21,8 @@ const HEAP_BYTES: usize = 8 * 1024 * 1024;
 const STACK_BYTES: usize = 256 * 1024;
 const INPUT_BYTES: usize = 64 * 1024;
 const OUTPUT_BYTES: usize = 16 * 1024;
-const SCRIPT_BYTES: usize = 32 * 1024;
+pub(crate) const SCRIPT_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_SCRIPTS: usize = 8;
 const DEADLINE: Duration = Duration::from_millis(200);
 
 const API: &str = r#"(input => {
@@ -53,35 +54,80 @@ pub async fn run_request(
     allow_scripts: bool,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse> {
+    run_request_with_origin(loaded, context, allow_scripts, None, cancel).await
+}
+
+pub async fn run_request_with_origin(
+    loaded: &LoadedRequest,
+    context: &ExecutionContext,
+    allow_scripts: bool,
+    approved_origin: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<HttpResponse> {
     validate_http(loaded, allow_scripts, true)?;
     let path = loaded.request.path();
-    let checks = Assertion::parse(&loaded.request)?;
-    let raw = &loaded.request.value()["runtime"]["scripts"];
+    let mut checks = Vec::new();
+    let mut assertion_offset = 0;
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut tests = Vec::new();
-    if nonempty(raw) {
-        let rows = raw
+    for (doc, scripts, assertions, script_field, assertion_field) in loaded
+        .defaults
+        .iter()
+        .map(|doc| {
+            (
+                doc,
+                &doc.value()["request"]["scripts"],
+                &doc.value()["extensions"]["nimblepost"]["assertions"],
+                "request.scripts",
+                "extensions.nimblepost.assertions",
+            )
+        })
+        .chain(std::iter::once((
+            &loaded.request,
+            &loaded.request.value()["runtime"]["scripts"],
+            &loaded.request.value()["runtime"]["assertions"],
+            "runtime.scripts",
+            "runtime.assertions",
+        )))
+    {
+        checks.extend(Assertion::parse(
+            doc,
+            assertions,
+            assertion_field,
+            assertion_offset,
+        )?);
+        assertion_offset += assertions.as_array().map_or(0, Vec::len);
+        if !nonempty(scripts) {
+            continue;
+        }
+        let rows = scripts
             .as_array()
-            .filter(|rows| rows.len() <= 8)
-            .ok_or_else(|| script_error(path, "Use at most eight request scripts"))?;
+            .filter(|rows| rows.len() + before.len() + after.len() + tests.len() <= MAX_SCRIPTS)
+            .ok_or_else(|| doc.error(script_field, "Use at most eight request scripts"))?;
         for row in rows {
             let phase = match row["type"].as_str() {
                 Some("before-request") => &mut before,
                 Some("after-response") => &mut after,
                 Some("tests") => &mut tests,
-                _ => return Err(script_error(path, "Unsupported request script hook")),
+                _ => return Err(doc.error(script_field, "Unsupported request script hook")),
             };
             let code = row["code"]
                 .as_str()
                 .filter(|code| code.len() <= SCRIPT_BYTES)
-                .ok_or_else(|| script_error(path, "Use script source up to 32 KiB"))?;
+                .ok_or_else(|| doc.error(script_field, "Use script source up to 32 KiB"))?;
             phase.push(code.to_owned());
         }
     }
     let variables = Variables::new(loaded, context)?;
     let variables = apply_hooks(path, variables, before, None, cancel).await?;
     let prepared = prepare_http(loaded, &variables)?;
+    if approved_origin.is_some_and(|approved| prepared.origin() != approved) {
+        return Err(loaded.request.error(
+            "http.url",
+            "The protected destination changed before sending. Check the URL or request script.",
+        ));
+    }
     let started = Instant::now();
     let mut response = execute(prepared, cancel).await?;
     let elapsed = started.elapsed().as_millis() as u64;

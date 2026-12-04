@@ -341,10 +341,12 @@ async fn bundled_edits_refuse_an_external_change_and_mixed_layout() {
         Err(Error::Conflict { .. })
     ));
     assert_eq!(Document::read(&file).await.unwrap().original(), external);
-    assert!(
-        create_environment(root.clone(), "other".into())
-            .await
-            .is_err()
+    create_environment(root.clone(), "other".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        collection_index(&root).await.unwrap().environments,
+        ["Test", "other"]
     );
     std::fs::write(
         root.join("outside.yml"),

@@ -1,5 +1,6 @@
 mod collection_import;
 mod commands;
+mod dotenv;
 mod git;
 mod recovery;
 mod session;
@@ -95,6 +96,12 @@ pub fn run() {
             commands::release_editor_revision,
             commands::read_variable_context,
             commands::create_environment,
+            commands::delete_environment,
+            commands::resolve_request,
+            commands::export_environment,
+            commands::import_environment,
+            commands::import_environment_keys,
+            dotenv::choose_dotenv,
             commands::read_history,
             commands::clear_history
         ])

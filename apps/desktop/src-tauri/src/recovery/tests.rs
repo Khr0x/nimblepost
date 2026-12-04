@@ -136,6 +136,8 @@ fn regular_backup_of_a_large_request_does_not_escape_the_body_twice() {
         root: Some(directory.path().into()),
         path: "large.yml".into(),
         environment: String::new(),
+        dotenv_id: None,
+        dotenv_path: None,
         value: Value::Null,
         edits: vec![],
         source: None,
