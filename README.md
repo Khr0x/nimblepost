@@ -23,6 +23,7 @@
 <p>
   <a href="#screenshots">Screenshots</a> ·
   <a href="#what-you-can-do">Features</a> ·
+  <a href="#benchmark">Benchmark</a> ·
   <a href="#run-the-desktop-app">Getting started</a> ·
   <a href="#try-the-included-example">Try it</a> ·
   <a href="#contributing">Contributing</a> ·
@@ -43,6 +44,19 @@ development. Public installers target macOS. Windows 11 x64 and Debian 13
 x86_64 passed interactive validation with the packages from
 [run 44791755659](https://github.com/Khr0x/nimblepost/actions/runs/44791755659).
 Performance targets are not guarantees. See [current limitations](#current-limitations).
+
+## Benchmark
+
+| Benchmark | NimblePost alpha.6 | Bruno 4.4.0 | Postman 12.38.6 | Test |
+|---|---:|---:|---:|---|
+| **App launch** | **227 ms** | 1,219 ms | 469 ms | First window · median of 5 launches |
+| **Idle memory** | **70 MiB** | 420 MiB | 595 MiB | Empty workspace |
+| **Large collection memory** | **101 MiB** | 582 MiB | 982 MiB | 5,000 saved requests |
+| **Memory after closing tabs** | **145 MiB** | 1,116 MiB | 2,107 MiB | 9 tabs closed after 114 MiB of responses |
+| **CPU during transfers** | **0.43%** | 1.81% | 3.90% | 15 transfers · average share of one core |
+| **Local HTTP response** | **3 ms** | 12 ms | 11 ms | 10 MiB JSON · median of 3 app timings |
+
+*Tested on an Apple Mac mini (M4).*
 
 ## Screenshots
 
