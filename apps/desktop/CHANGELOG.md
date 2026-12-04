@@ -1,5 +1,11 @@
 # @nimblepost/desktop
 
+## 0.2.0-alpha.7
+
+### Patch Changes
+
+- e38c749: Reduce memory usage on macOS when large responses are replaced or their tabs are closed.
+
 ## 0.2.0-alpha.6
 
 ### Minor Changes
