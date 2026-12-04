@@ -2,9 +2,10 @@ import type { RequestInfo, FieldEdit } from '../../desktop/api';
 
 // OpenCollection can contain fields this UI does not understand; keep them intact.
 export type Config = Record<string, any>;
-export interface Draft { revision: number; value: Config; edits: FieldEdit[]; diagnostics: string[] }
+export interface Draft { filePath?: string; revision: number; value: Config; sourceDocument?: string; edits: FieldEdit[]; diagnostics: string[] }
 export function draftFrom(view: RequestInfo): Draft {
-  return { revision: view.revision, value: JSON.parse(JSON.stringify(view.document)), edits: [], diagnostics: view.diagnostics };
+  return { filePath: view.filePath, revision: view.revision, value: JSON.parse(JSON.stringify(view.document)),
+    sourceDocument: view.sourceDocument, edits: [], diagnostics: view.diagnostics };
 }
 export function editDraft(draft: Draft, path: string[], value: unknown) {
   let node = draft.value;

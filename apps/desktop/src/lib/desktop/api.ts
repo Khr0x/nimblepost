@@ -11,12 +11,13 @@ const invoke = import.meta.env.VITE_NATIVE_VALIDATION === '1'
     finally { performance.measure(`native-ipc:${command}`, { start, end: performance.now() }); }
   } : tauriInvoke;
 
-export interface Collection { name: string; root: string; requests: string[]; folders: string[]; environments: string[]; readOnly: boolean; warning?: string | null }
+export interface Collection { name: string; root: string; requests: string[]; folders: string[]; folderNames?: Record<string, string>; environments: string[]; environmentColors?: Record<string, string>; bundled?: boolean; readOnly: boolean; warning?: string | null; missing?: boolean }
 export interface WorkspaceView { workspaces: { id: number; name: string }[]; activeWorkspaceId: number; collections: Collection[]; activeCollection: string | null; warning: string | null; watchWarning?: string | null; validationPlan?: { url: string; responses?: boolean; responseDiagnostics?: boolean; fineProfile?: boolean; heapProfile?: boolean; profileReady?: boolean; treeOnly?: boolean; responseOnly?: boolean; heapInspector?: boolean; hideResponseView?: boolean } | null }
 export interface CollectionChange { roots: string[]; warning: string | null }
-export interface RequestInspection { request: RequestInfo; changed: boolean | null }
+export interface RequestInspection { request: RequestInfo; changed: boolean | null; contentChanged: boolean | null }
+export interface DotenvFile { id: number; path: string; name: string; keys: string[] }
 export interface FieldEdit { path: string[]; value: unknown }
-export interface RequestInfo { name: string; method: string; url: string; revision: number; document: Record<string, any>; diagnostics: string[] }
+export interface RequestInfo { filePath?: string; name: string; method: string; url: string; revision: number; document: Record<string, any>; sourceDocument?: string; diagnostics: string[] }
 export interface RequestSummary { name: string; method: string }
 export interface CurlImport {
   document: {
@@ -26,24 +27,45 @@ export interface CurlImport {
   };
   omittedCredentials: number[];
 }
-export interface DefaultsSource { path: string; headers: { name: string; disabled: boolean }[]; variables: { name: string; disabled: boolean }[]; auth: string | null }
+export interface CollectionImportPreview {
+  name: string; folder: string; environment: string | null; requestCount: number; folderCount: number;
+  items: { id: number; name: string; path: string; kind: 'folder' | 'request'; method: string | null; blocked: string | null; secretNames?: string[] }[];
+  variables: { location: string; name: string; secret: boolean; disabled: boolean }[];
+  diagnostics: { location: string; severity: 'warning' | 'blocked'; message: string }[];
+}
+export interface OpenApiCatalog { name: string; fileName: string; servers: { url: string; relative: boolean }[] }
+interface CollectionImportSelection { folder: string; requestIds: number[]; reviewed: boolean; acceptOmissions: boolean }
+let collectionImportId = 0;
+export function nextCollectionImportId() { return ++collectionImportId; }
+export interface DefaultsSource {
+  path: string;
+  headers: { name: string; disabled: boolean }[];
+  variables: { name: string; disabled: boolean }[];
+  auth: string | null;
+  options: string[];
+  scripts: string[];
+  tests: { name: string; disabled: boolean }[];
+}
 export interface DefaultsView { path: string; document: RequestInfo; ancestors: DefaultsSource[]; missing: boolean }
 export interface VariablePreview { name: string; value: string | null; scope: string; path: string; secret: boolean }
 export interface ResponseMeta {
   id: number; status: number; headers: { name: string; value: string }[];
   bodyBytes: number; elapsedMs: number; text: boolean; historyWarning: string | null;
+  assertions?: { kind: 'declarative' | 'script'; index: number; status: 'passed' | 'failed' | 'error'; message: string }[];
 }
-export interface SendInput { path: string; environment: string | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> }
+export interface ResolvedVariable { name: string; value: string | null; scope: string | null; path: string | null; secret: boolean; missing: boolean }
+export interface RequestResolution { origin: string | null; destinationIssue: string | null; variables: ResolvedVariable[] }
+export interface SendInput { tabId: number; path: string; environment: string | null; dotenvId?: number | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; allowScripts?: boolean; approvedOrigin?: string }
 export interface HistoryEntry { timestamp: number; requestPath: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
 export interface HistoryView { entries: HistoryEntry[]; warning: string | null }
-export interface CreateRequestInput { name: string; fileName?: string; method?: string; url?: string; folder?: string; edits?: FieldEdit[]; document?: Record<string, any> }
+export interface CreateRequestInput { name: string; collectionRoot?: string; fileName?: string; method?: string; url?: string; folder?: string; edits?: FieldEdit[]; document?: Record<string, any> | string }
 export interface RenameRequestInput { revision: number; name: string; fileName: string }
-export interface RequestUpdate { collection: Collection; path: string; request: RequestInfo }
+export interface RequestUpdate { collection: Collection; path: string; request: RequestInfo; activationWarning?: string }
 export interface GitIssue { code: string; message: string }
 export interface GitEntry { path: string; index: string; worktree: string; conflict: boolean; blockedReason: string | null }
 export interface GitLocalBranch { name: string; oid: string; upstreamGone: boolean; checkedOut: boolean; merged: boolean }
 export interface GitStatus {
-  repoRoot: string; branch: string | null; headOid: string | null; revision: string; syncRevision: string;
+  repoRoot: string; hasCheckoutDrafts: boolean; branch: string | null; headOid: string | null; revision: string; syncRevision: string;
   entries: GitEntry[]; outsideStagedCount: number; mutationBlock: GitIssue | null; commitBlock: GitIssue | null;
   upstream: string | null; ahead: number; behind: number;
   sync: {
@@ -76,27 +98,35 @@ let gitOperationId = 0;
 export function nextGitOperationId() { return ++gitOperationId; }
 
 export const api = {
+  previewPostman: (id: number, collection: string, environment: string | null) => invoke<CollectionImportPreview>('preview_postman', { id, collection, environment }),
+  chooseOpenApi: (id: number) => invoke<OpenApiCatalog | null>('choose_openapi', { id }),
+  previewOpenApi: (id: number, server: number, origin: string | null) => invoke<CollectionImportPreview>('preview_openapi', { id, server, origin }),
+  cancelCollectionImport: (id: number) => invoke<void>('cancel_collection_import', { id }),
+  importCollection: (id: number, selection: CollectionImportSelection) => invoke<Collection | null>('import_collection', { id, selection }),
   previewCurlImport: (source: string) => invoke<CurlImport>('preview_curl_import', { source }),
-  git: (root: string, operationId: number, action: GitAction) => invoke<GitReply>('git_operation', { input: { root, operationId, action } }),
+  git: (root: string, operationId: number, action: GitAction, checkoutDraftFiles: string[]) => invoke<GitReply>('git_operation', { input: { root, operationId, action, checkoutDraftFiles } }),
   cancelGit: (operationId: number) => invoke<void>('git_cancel', { operationId }),
   recovery: () => invoke<RecoveryView>('read_recovery'),
   saveRecovery: (snapshot: RecoverySnapshot) => invoke<void>('save_recovery', { snapshot }),
   workspace: () => invoke<WorkspaceView>('read_workspace'),
   refreshCollections: () => invoke<WorkspaceView>('refresh_collections'),
-  inspectRequest: (root: string, path: string, revision: number) => invoke<RequestInspection>('inspect_request', { root, path, revision }),
+  inspectRequest: (root: string, path: string, revision: number, reopen = false) => invoke<RequestInspection>('inspect_request', { root, path, revision, reopen }),
   createWorkspace: (name: string) => invoke<WorkspaceView>('create_workspace', { name }),
   renameWorkspace: (id: number, name: string) => invoke<WorkspaceView>('rename_workspace', { id, name }),
   removeWorkspace: (id: number) => invoke<WorkspaceView>('remove_workspace', { id }),
   selectWorkspace: (id: number) => invoke<WorkspaceView>('select_workspace', { id }),
   selectCollection: (root: string) => invoke<Collection>('select_collection', { root }),
-  removeCollection: (root: string) => invoke<WorkspaceView>('remove_collection', { root }),
+  removeCollection: (root: string, missingOnly: boolean) => invoke<WorkspaceView>('remove_collection', { root, missingOnly }),
   open: () => invoke<Collection | null>('choose_collection'),
   example: () => invoke<Collection>('open_example'),
-  createCollection: (name: string, folder: string) => invoke<Collection | null>('create_collection', { name, folder }),
+  createCollection: (name: string, folder: string, activate = true) => invoke<Collection | null>('create_collection', { name, folder, activate }),
   createRequest: (input: CreateRequestInput) => invoke<RequestUpdate>('create_request', { input }),
   createFolder: (parent: string, name: string, folder: string) => invoke<Collection>('create_folder', { parent, name, folder }),
   renameFolder: (folder: string, name: string) => invoke<Collection>('rename_folder', { folder, name }),
   renameRequest: (input: RenameRequestInput) => invoke<RequestUpdate>('rename_request', { input }),
+  prepareRequestDelete: (path: string, editorRevision: number, inspectSource: boolean, allowExpired: boolean) =>
+    invoke<{ revision: number; name: string; sourceDocument?: string }>('prepare_request_delete', { path, editorRevision, inspectSource, allowExpired }),
+  cancelRequestDelete: (revision: number) => invoke<void>('cancel_request_delete', { revision }),
   deleteRequest: (revision: number) => invoke<Collection>('delete_request', { revision }),
   duplicateRequest: (input: RenameRequestInput) => invoke<RequestUpdate>('duplicate_request', { input }),
   request: (path: string) => invoke<RequestInfo>('read_request', { path }),
@@ -106,11 +136,19 @@ export const api = {
   chunk: (id: number, offset: number) => invoke<string>('read_response', { id, offset }),
   releaseResponse: (id: number) => invoke<void>('release_response', { id }),
   save: (revision: number, edits: FieldEdit[]) => invoke<RequestInfo>('save_document', { input: { revision, edits } }),
-  defaults: (folder: string) => invoke<DefaultsView>('read_defaults', { folder }),
+  defaults: (folder: string, inspectOnly = false) => invoke<DefaultsView>('read_defaults', { folder, inspectOnly }),
   createFolderDefaults: (folder: string, edits: FieldEdit[]) => invoke<RequestInfo>('create_folder_defaults', { folder, edits }),
   environment: (name: string) => invoke<RequestInfo>('read_environment', { name }),
-  variables: (path: string | null, environment: string | null) => invoke<VariablePreview[]>('read_variable_context', { path, environment }),
-  createEnvironment: (name: string) => invoke<RequestInfo>('create_environment', { name }),
+  inspectEnvironment: (name: string) => invoke<RequestInfo>('read_environment', { name, inspectOnly: true }),
+  variables: (path: string | null, environment: string | null, dotenvId: number | null) => invoke<VariablePreview[]>('read_variable_context', { path, environment, dotenvId }),
+  releaseEditorRevision: (revision: number) => invoke<void>('release_editor_revision', { revision }),
+  createEnvironment: (name: string, inspectOnly: boolean, copyRevision?: number) => invoke<RequestInfo>('create_environment', { name, inspectOnly, copyRevision }),
+  deleteEnvironment: (revision: number) => invoke<void>('delete_environment', { revision }),
+  resolveRequest: (input: SendInput) => invoke<RequestResolution>('resolve_request', { input }),
+  importEnvironment: () => invoke<RequestInfo | null>('import_environment'),
+  chooseDotenv: () => invoke<DotenvFile | null>('choose_dotenv'),
+  importEnvironmentKeys: (name: string, keys: string[]) => invoke<RequestInfo>('import_environment_keys', { name, keys }),
+  exportEnvironment: (name: string) => invoke<boolean>('export_environment', { name }),
   history: () => invoke<HistoryView>('read_history'),
   clearHistory: () => invoke<void>('clear_history'),
 };

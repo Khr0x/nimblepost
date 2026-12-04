@@ -2,6 +2,19 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { completeUrlVariable, isVariablePlaceholder, urlHighlightParts, urlVariableMatch } from '../../src/lib/features/requests/url-completion.ts';
 
+test('Unicode whitespace follows the Core template grammar in highlighting and completion', () => {
+  for (const space of ['\u0085', '\u00a0', '\u2003']) {
+    const slot = '{{' + space + 'token' + space + '}}';
+    assert.equal(isVariablePlaceholder(slot), true);
+    assert.deepEqual(urlHighlightParts(slot, 0, 0), [{text: slot, name: 'token', variable: true, selected: false}]);
+    const prefix = '{{' + space + 'to';
+    assert.deepEqual(completeUrlVariable(prefix + space + '}}', prefix.length, 'token'), {
+      value: '{{' + space + 'token}}', cursor: 10,
+    });
+  }
+  assert.equal(isVariablePlaceholder('{{\ufefftoken\ufeff}}'), false);
+});
+
 test('only complete variable references can be displayed in masked auth fields', () => {
   for (const value of ['{{token}}', '{{ api.token }}']) assert.equal(isVariablePlaceholder(value), true);
   for (const value of ['secret', '{{token', 'secret{{token}}', '{{token}}secret', '{{token}}{{other}}']) {

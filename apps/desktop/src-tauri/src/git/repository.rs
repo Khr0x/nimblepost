@@ -959,6 +959,7 @@ fn pathspec<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
 fn parse_status(raw: &[u8], prefix: &str) -> Result<Status> {
     let mut status = Status {
         repo_root: String::new(),
+        has_checkout_drafts: false,
         branch: None,
         head_oid: None,
         revision: String::new(),

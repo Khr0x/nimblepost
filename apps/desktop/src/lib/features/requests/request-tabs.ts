@@ -1,5 +1,5 @@
 import type { RequestInfo, RequestInspection, ResponseMeta } from '../../desktop/api';
-import { draftFrom, type Draft } from './draft.ts';
+import { draftFrom, type Config, type Draft } from './draft.ts';
 
 export interface RequestTab {
   id: number;
@@ -8,11 +8,13 @@ export interface RequestTab {
   source: RequestInfo | null;
   draft: Draft;
   environment: string;
+  dotenvId?: number | null;
   baseUrl: string;
   response: ResponseMeta | null;
   body: string;
   offset: number;
   decoder?: TextDecoder;
+  responseDraft?: string;
   restored?: boolean;
   recoveryNotice?: string;
   externalChange?: string;
@@ -23,23 +25,60 @@ export function untitledDraft(): Draft {
     document: { info: { name: 'Untitled', type: 'http' }, http: { method: 'GET', url: '' } } });
 }
 
-export function refreshTabDraft(tab: RequestTab, fresh: RequestInfo): Draft {
-  if (!tab.draft.edits.length) return draftFrom(fresh);
-  if (JSON.stringify(tab.source?.document) !== JSON.stringify(fresh.document)) {
-    throw new Error('This request changed on disk. Save or Discard its pending changes before reopening it.');
-  }
-  return { ...tab.draft, revision: fresh.revision, diagnostics: fresh.diagnostics };
+function clearTabResponse(tab: RequestTab) {
+  tab.response = null; tab.body = ''; tab.offset = 0; tab.decoder = undefined;
+  tab.responseDraft = undefined;
 }
 
-export function refreshExternalTab(tab: RequestTab, inspection: RequestInspection): boolean {
-  const changed = inspection.changed === true || JSON.stringify(tab.source?.document) !== JSON.stringify(inspection.request.document);
-  if (!changed) { tab.externalChange = ''; return false; }
+export function discardUntitledTab(tab: RequestTab) {
+  tab.draft = untitledDraft();
+  tab.recoveryNotice = '';
+  clearTabResponse(tab);
+}
+
+export function comparableRequestDocument(document: Config | undefined): string | undefined {
+  return JSON.stringify(document, (_key, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+}
+
+export function refreshTabDraft(tab: RequestTab, fresh: RequestInfo): Draft {
   if (tab.draft.edits.length) {
-    tab.externalChange = 'This file changed outside NimblePost. Your draft is preserved. Reload from disk to discard it, or Save copy to keep both versions.';
+    if (!tab.draft.sourceDocument || tab.draft.sourceDocument !== fresh.sourceDocument) {
+      throw new Error('This request changed on disk. Save or Discard its pending changes before reopening it.');
+    }
+    tab.draft = { ...tab.draft, filePath: fresh.filePath, revision: fresh.revision, diagnostics: fresh.diagnostics };
+  } else {
+    tab.draft = draftFrom(fresh);
+  }
+  tab.source = fresh; tab.restored = false; tab.externalChange = '';
+  return tab.draft;
+}
+
+export function refreshExternalTab(tab: RequestTab, inspection: RequestInspection, { bundled = false, reopen = false, discardEdits = false } = {}): boolean {
+  const source = tab.draft.sourceDocument;
+  const freshSource = inspection.request.sourceDocument;
+  const contentChanged = inspection.contentChanged ?? (source !== undefined && freshSource !== undefined
+    ? source !== freshSource
+    : comparableRequestDocument(tab.source?.document) !== comparableRequestDocument(inspection.request.document));
+  if (tab.draft.edits.length && !discardEdits) {
+    if (inspection.changed || contentChanged) {
+      tab.externalChange = 'This file changed outside NimblePost. Your draft is preserved. Reload from disk to discard it, or Save copy to keep both versions.';
+    } else if (inspection.changed === false) {
+      tab.externalChange = '';
+    } else if (reopen) {
+      tab.externalChange = 'This document revision expired. Your draft is preserved. Reload from disk to discard it, or Save copy to keep your edits.';
+    }
     return false;
   }
+  if (!inspection.changed && !contentChanged && !reopen && !discardEdits) { tab.externalChange = ''; return false; }
   tab.source = inspection.request; tab.draft = draftFrom(inspection.request);
   tab.externalChange = ''; tab.restored = false;
-  tab.response = null; tab.body = ''; tab.offset = 0; tab.decoder = undefined;
+  const discardedResponseDraft = discardEdits && tab.responseDraft !== undefined
+    && tab.responseDraft !== comparableRequestDocument(inspection.request.document);
+  if (contentChanged || (!bundled && inspection.changed) || discardedResponseDraft) {
+    clearTabResponse(tab);
+  }
   return true;
 }

@@ -1,0 +1,25 @@
+{
+  "info": {"name":"Postman migration fixture", "schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+  "variable": [{"key":"baseUrl", "value":"http://127.0.0.1:1"}, {"key":"region", "value":"collection"}],
+  "auth": {"type":"bearer", "bearer":[{"key":"token", "value":"{{session}}", "type":"string"}]},
+  "item": [
+    {"name":"Team APIs", "variable":[{"key":"region", "value":"folder"}], "item":[
+      {"name":"Events", "item":[
+        {"name":"Publish event", "request":{
+          "method":"POST", "url":{"raw":"{{baseUrl}}/events?tag=first&tag=second&api_key=private-query", "query":[
+            {"key":"tag", "value":"first"}, {"key":"tag", "value":"second"}, {"key":"off", "value":"ignored", "disabled":true}, {"key":"api_key", "value":"private-query"}
+          ]},
+          "header":[{"key":"X-Label", "value":"first"}, {"key":"X-Label", "value":"second"}, {"key":"Cookie", "value":"private-cookie"}],
+          "body":{"mode":"raw", "raw":"{\"region\":\"{{region}}\",\"nested\":{\"ok\":true}}", "options":{"raw":{"language":"json"}}}
+        }},
+        {"name":"Public status", "request":{"method":"GET", "url":"{{baseUrl}}/status", "auth":{"type":"noauth"}}},
+        {"name":"Profile credentials", "request":{"method":"GET", "url":"{{baseUrl}}/profile", "auth":{"type":"basic","basic":[{"key":"username","value":"private-user"},{"key":"password","value":"private-password"}]}}},
+        {"name":"Keyed service", "auth":{"type":"apikey","apikey":[{"key":"key","value":"X-Custom"},{"key":"value","value":"private-key"},{"key":"in","value":"header"}]}, "request":{"method":"GET","url":"{{baseUrl}}/key"}}
+      ]}
+    ]},
+    {"name":"With scripts", "event":[{"listen":"prerequest", "script":{"type":"text/javascript", "exec":["ignored-source-script"]}}], "item":[
+      {"name":"Script-dependent", "request":{"method":"GET", "url":"{{baseUrl}}/scripted"}}
+    ]},
+    {"name":"Upload", "request":{"method":"POST","url":"{{baseUrl}}/upload","body":{"mode":"formdata","formdata":[{"key":"file","type":"file","src":"/never/read/this/file"}]}}}
+  ]
+}

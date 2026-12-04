@@ -70,6 +70,8 @@ pub(crate) struct Request {
     pub root: PathBuf,
     pub operation_id: u32,
     pub action: Action,
+    #[serde(default)]
+    pub checkout_draft_files: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +140,13 @@ impl Action {
             Self::Fetch { .. } | Self::Pull { .. } | Self::Push { .. }
         )
     }
+
+    fn checks_checkout_drafts(&self) -> bool {
+        matches!(
+            self,
+            Self::Pull { .. } | Self::SwitchBranch { create: false, .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -151,6 +160,7 @@ pub(crate) enum Side {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
     repo_root: String,
+    has_checkout_drafts: bool,
     branch: Option<String>,
     head_oid: Option<String>,
     revision: String,
@@ -239,6 +249,30 @@ pub(crate) enum Reply {
     },
 }
 
+impl Reply {
+    pub(crate) fn set_checkout_drafts(&mut self, files: &[PathBuf]) {
+        let status = match self {
+            Self::Status { status } => Some(status),
+            Self::Mutation { status, .. } | Self::Sync { status, .. } => status.as_mut(),
+            Self::Diff { .. } => None,
+        };
+        if let Some(status) = status {
+            let repo = Path::new(&status.repo_root);
+            status.has_checkout_drafts = has_draft_in_repository(repo, files);
+        }
+    }
+}
+
+fn has_draft_in_repository(repo: &Path, files: &[PathBuf]) -> bool {
+    files.iter().any(|file| {
+        file.starts_with(repo)
+            && file
+                .parent()
+                .and_then(|parent| parent.ancestors().find(|dir| dir.is_dir()))
+                .is_some_and(|dir| repository::find(dir).is_ok_and(|root| root == repo))
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Effect {
@@ -251,8 +285,18 @@ pub(crate) async fn execute(
     root: &Path,
     action: Action,
     token: CancellationToken,
+    checkout_draft_files: &[PathBuf],
 ) -> Result<Reply> {
     let executable = process::executable()?;
+    if action.checks_checkout_drafts() && !checkout_draft_files.is_empty() {
+        let repo = repository::find(root)?;
+        if has_draft_in_repository(&repo, checkout_draft_files) {
+            return Err(Error::new(
+                "checkout-drafts",
+                "Save your drafts in this repository before switching branches or pulling.",
+            ));
+        }
+    }
     run(root, action, token, &executable).await
 }
 

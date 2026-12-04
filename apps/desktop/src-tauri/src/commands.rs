@@ -2,8 +2,8 @@ use crate::git;
 use crate::recovery::{RecoverySnapshot, RecoveryView};
 use crate::session::{
     CollectionView, CreateRequestInput, DefaultsView, HistoryView, RenameRequestInput,
-    RequestInspection, RequestSummary, RequestUpdate, RequestView, ResponseMeta, SaveInput,
-    SendInput, Session, WorkspaceView,
+    RequestDeletion, RequestInspection, RequestSummary, RequestUpdate, RequestView, ResponseMeta,
+    SaveInput, SendInput, Session, WorkspaceView,
 };
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -35,10 +35,10 @@ pub(crate) fn git_cancel(operation_id: u32, session: State<'_, Session>) {
 }
 
 #[tauri::command]
-pub(crate) fn read_recovery(session: State<'_, Session>) -> RecoveryView {
+pub(crate) async fn read_recovery(session: State<'_, Session>) -> Result<RecoveryView, String> {
     #[cfg(feature = "native-validation")]
     let _timing = crate::validation::Stage::start("recovery-read", 1);
-    session.read_recovery()
+    Ok(session.read_recovery().await)
 }
 
 #[tauri::command]
@@ -64,9 +64,12 @@ pub(crate) async fn inspect_request(
     root: std::path::PathBuf,
     path: String,
     revision: u64,
+    reopen: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<RequestInspection, String> {
-    session.inspect_request(root, path, revision).await
+    session
+        .inspect_request(root, path, revision, reopen.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 pub(crate) async fn create_workspace(
@@ -107,9 +110,12 @@ pub(crate) async fn select_collection(
 #[tauri::command]
 pub(crate) async fn remove_collection(
     root: std::path::PathBuf,
+    missing_only: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<WorkspaceView, String> {
-    session.remove_collection(root).await
+    session
+        .remove_collection(root, missing_only.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -155,6 +161,7 @@ pub(crate) async fn create_collection(
     session: State<'_, Session>,
     name: String,
     folder: String,
+    activate: Option<bool>,
 ) -> Result<Option<CollectionView>, String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
@@ -172,6 +179,7 @@ pub(crate) async fn create_collection(
                 parent.into_path().map_err(|_| "Invalid folder path")?,
                 name,
                 folder,
+                activate.unwrap_or(true),
             )
             .await
             .map(Some),
@@ -212,6 +220,24 @@ pub(crate) async fn rename_request(
     input: RenameRequestInput,
 ) -> Result<RequestUpdate, String> {
     session.rename_request(input).await
+}
+
+#[tauri::command]
+pub(crate) async fn prepare_request_delete(
+    session: State<'_, Session>,
+    path: String,
+    editor_revision: u64,
+    inspect_source: bool,
+    allow_expired: bool,
+) -> Result<RequestDeletion, String> {
+    session
+        .prepare_request_delete(&path, editor_revision, inspect_source, allow_expired)
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn cancel_request_delete(session: State<'_, Session>, revision: u64) {
+    session.cancel_request_delete(revision);
 }
 
 #[tauri::command]
@@ -285,18 +311,22 @@ pub(crate) async fn save_document(
 pub(crate) async fn read_variable_context(
     path: Option<String>,
     environment: Option<String>,
+    dotenv_id: Option<u32>,
     session: State<'_, Session>,
 ) -> Result<Vec<nimblepost_core::VariablePreview>, String> {
     session
-        .read_variable_context(path.as_deref(), environment.as_deref())
+        .read_variable_context(path.as_deref(), environment.as_deref(), dotenv_id)
         .await
 }
 #[tauri::command]
 pub(crate) async fn read_defaults(
     folder: std::path::PathBuf,
+    inspect_only: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<DefaultsView, String> {
-    session.read_defaults(&folder).await
+    session
+        .read_defaults(&folder, inspect_only.unwrap_or_default())
+        .await
 }
 
 #[tauri::command]
@@ -311,17 +341,119 @@ pub(crate) async fn create_folder_defaults(
 #[tauri::command]
 pub(crate) async fn read_environment(
     name: String,
+    inspect_only: Option<bool>,
     session: State<'_, Session>,
 ) -> Result<RequestView, String> {
-    session.read_environment(&name).await
+    session
+        .read_environment(&name, inspect_only.unwrap_or(false))
+        .await
+}
+#[tauri::command]
+pub(crate) fn release_editor_revision(revision: u64, session: State<'_, Session>) {
+    session.release_editor_revision(revision);
 }
 #[tauri::command]
 pub(crate) async fn create_environment(
     name: String,
+    inspect_only: Option<bool>,
+    copy_revision: Option<u64>,
     session: State<'_, Session>,
 ) -> Result<RequestView, String> {
-    session.create_environment(name).await
+    session
+        .create_environment(name, inspect_only.unwrap_or(false), copy_revision)
+        .await
 }
+#[tauri::command]
+pub(crate) async fn import_environment(
+    app: tauri::AppHandle,
+    session: State<'_, Session>,
+) -> Result<Option<RequestView>, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Import an OpenCollection environment")
+        .add_filter("OpenCollection YAML", &["yml", "yaml"])
+        .pick_file(move |file| {
+            let _ = sender.send(file);
+        });
+    let Some(file) = receiver
+        .await
+        .map_err(|_| "File picker closed unexpectedly")?
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|_| "Invalid environment path")?;
+    session.import_environment(&path).await.map(Some)
+}
+
+#[tauri::command]
+pub(crate) async fn import_environment_keys(
+    name: String,
+    keys: Vec<String>,
+    session: State<'_, Session>,
+) -> Result<RequestView, String> {
+    session.import_environment_keys(name, keys).await
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_request(
+    input: SendInput,
+    session: State<'_, Session>,
+) -> Result<nimblepost_core::RequestResolution, String> {
+    session.resolve_request(input).await
+}
+
+#[tauri::command]
+pub(crate) async fn export_environment(
+    name: String,
+    app: tauri::AppHandle,
+    session: State<'_, Session>,
+) -> Result<bool, String> {
+    let document = session.environment_export_source(&name).await?;
+    let stem: String = name
+        .chars()
+        .take(100)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Export environment without secret values")
+        .set_file_name(format!("environment-{stem}.yml"))
+        .add_filter("OpenCollection YAML", &["yml", "yaml"])
+        .save_file(move |path| {
+            let _ = sender.send(path);
+        });
+    let Some(path) = receiver
+        .await
+        .map_err(|_| "File picker closed unexpectedly")?
+    else {
+        return Ok(false);
+    };
+    let mut path = path.into_path().map_err(|_| "Invalid file path")?;
+    if path.extension().is_none() {
+        path.set_extension("yml");
+    }
+    nimblepost_core::export_environment(document, path)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub(crate) async fn delete_environment(
+    revision: u64,
+    session: State<'_, Session>,
+) -> Result<(), String> {
+    session.delete_environment(revision).await
+}
+
 #[tauri::command]
 pub(crate) fn read_history(session: State<'_, Session>) -> HistoryView {
     session.history()

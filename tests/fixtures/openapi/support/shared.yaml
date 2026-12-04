@@ -1,0 +1,10 @@
+ItemId:
+  in: path
+  name: item
+  required: true
+  schema: {type: string}
+  example: 'A/B #5'
+PayloadExample:
+  value:
+    active: true
+    count: 2

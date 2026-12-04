@@ -30,7 +30,7 @@
   const bodyOptions = $derived([...(!bodyTypes.includes(bodyType) ? [{ value: bodyType, label: `${bodyType} (retained)` }] : []), ...bodyTypes.map(value => ({ value, label: value }))]);
   const sections = $derived([
     { name: 'Params', label: 'Query params', count: value.http?.params?.length ?? 0 },
-    { name: 'Auth', count: 0 },
+    { name: 'Auth', label: 'Authorization', count: 0 },
     { name: 'Headers', count: value.http?.headers?.length ?? 0 },
     { name: 'Body', count: 0 },
     { name: 'Variables', count: value.runtime?.variables?.length ?? 0 },

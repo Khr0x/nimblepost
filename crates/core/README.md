@@ -6,15 +6,14 @@ reqwest, and rustls. It can run independently of Desktop and CLI.
 
 ```rust,no_run
 use nimblepost_core::{
-    CancellationToken, ExecutionContext, execute, load_request, prepare,
+    CancellationToken, ExecutionContext, load_request, run_request,
 };
 
 # async fn example() -> nimblepost_core::Result<()> {
 let loaded = load_request("examples/basic-http", "users/list.yml", Some("local")).await?;
 let context = ExecutionContext::default();
-let prepared = prepare(&loaded, &context)?;
 let token = CancellationToken::new(); // Another task can call token.clone().cancel().
-let response = execute(prepared, &token).await?;
+let response = run_request(&loaded, &context, false, &token).await?;
 
 assert_eq!(response.status, 200);
 // response.headers preserves duplicates. response.body contains the original bytes.
@@ -81,18 +80,21 @@ are valid responses.
 
 ## Supported subset
 
-- Filesystem collections and standalone requests. `collection_index()` finds
-  the tree and environments, and `request_info()` exposes saved templates.
-  Desktop and CLI share this library. Bundled collections and the runner are
-  planned.
+- Filesystem collections, single-file bundled collections and standalone requests.
+  `collection_index()` lists the tree and environments. Bundled request paths
+  use one-based item positions, such as `00001/00002.yml`. A bundled edit
+  checks the revision of the whole file before replacing its selected node.
 - YAML up to 8 MiB and 64 levels deep. Aliases, anchors, tags, merge keys,
   duplicate keys, and multiple documents are rejected. Schema validation runs
   locally.
 - Response bodies up to 16 MiB in memory. Desktop retrieves 64 KiB chunks via
   IPC. Streaming to a file is planned.
 - The engine disables explicit and system proxies. Persistent cookies, OAuth,
-  scripts, assertions, and custom certificates are outside the supported
-  subset.
+  and custom certificates are outside the supported subset.
+- `run_request` evaluates declarative HTTP assertions. Set its
+  `allow_scripts` argument to `true` for an execution that may run inline
+  JavaScript hooks and boolean tests. Inspect `HttpResponse.assertions`
+  alongside the HTTP status and body.
 - The engine follows enabled redirects within the original origin up to
   `maxRedirects`. A change of origin returns the original 3xx to protect
   credentials in custom headers and query parameters, even when the YAML

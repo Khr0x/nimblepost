@@ -23,7 +23,7 @@ base64.workspace = true
 nimblepost-core = { path = "../../../crates/core" }
 notify = "=8.2.0"
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "=0.10.9"
 tauri = { version = "=2.12.0", features = [] }
 tauri-plugin-dialog = "=2.8.0"

@@ -1,25 +1,28 @@
-use crate::git;
 use crate::recovery::{RecoverySnapshot, RecoveryStore, RecoveryView};
 use crate::watcher::{CollectionChange, CollectionWatcher};
 use crate::workspaces::{CollectionRef, Registry, Store};
+use crate::{dotenv, git};
 use base64::Engine;
 use nimblepost_core::{
-    CancellationToken, CollectionIndex, Document, DocumentKind, ExecutionContext, FieldEdit,
-    History, HistoryEntry, HttpResponse, LoadedRequest, VariablePreview, collection_index,
-    create_collection, create_environment, create_folder, create_folder_defaults,
-    create_request_from_draft, create_request_with_edits, delete_request, duplicate_request,
-    execute, inherited_variables, load_defaults, load_environment, load_request, prepare,
-    read_within, rename_folder, rename_request, save_document,
+    BundledEnvironmentRevision, CancellationToken, CollectionIndex, Document, DocumentKind,
+    ExecutionContext, FieldEdit, History, HistoryEntry, LoadedRequest, VariablePreview,
+    collection_index, create_collection, create_folder, create_folder_defaults,
+    create_request_from_draft_with_edits, create_request_with_edits,
+    delete_environment_with_revision, delete_request, duplicate_request, inherited_variables,
+    load_defaults, load_environment, load_request, read_collection_request, rename_folder,
+    rename_request, save_document, visit_collection_requests, write_environment,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
+const MAX_SNAPSHOTS: usize = 8;
 
 #[derive(Default)]
 pub struct Session {
@@ -40,8 +43,37 @@ struct Inner {
     read_only: bool,
     next_id: u64,
     active: Option<(u64, CancellationToken)>,
-    response: Option<(u64, HttpResponse)>,
+    responses: BTreeMap<u64, ResponseBody>,
     snapshots: BTreeMap<u64, (DocumentKind, Document)>,
+    pending_delete: Option<(u64, Document)>,
+    dotenv_files: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Inner {
+    fn register_dotenv(&mut self, root: &Path, path: &Path) -> Result<u32, String> {
+        let index = self
+            .dotenv_files
+            .iter()
+            .position(|(owner, file)| owner == root && file == path)
+            .unwrap_or(self.dotenv_files.len());
+        let id = u32::try_from(index).map_err(|_| "Too many .env files are attached")?;
+        if index == self.dotenv_files.len() {
+            self.dotenv_files.push((root.into(), path.into()));
+        }
+        Ok(id)
+    }
+
+    fn dotenv_path(&self, root: Option<&Path>, id: u32) -> Option<&Path> {
+        self.dotenv_files
+            .get(id as usize)
+            .filter(|(owner, _)| Some(owner.as_path()) == root)
+            .map(|(_, file)| file.as_path())
+    }
+}
+
+struct ResponseBody {
+    tab_id: Option<u64>,
+    bytes: Vec<u8>,
 }
 
 #[derive(Serialize)]
@@ -51,9 +83,15 @@ pub struct CollectionView {
     root: String,
     requests: Vec<String>,
     folders: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    folder_names: BTreeMap<String, String>,
     environments: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    environment_colors: BTreeMap<String, String>,
+    bundled: bool,
     read_only: bool,
     warning: Option<String>,
+    missing: bool,
 }
 
 #[derive(Serialize)]
@@ -76,18 +114,25 @@ pub struct WorkspaceView {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestInspection {
     request: RequestView,
     changed: Option<bool>,
+    content_changed: Option<bool>,
 }
 
 #[derive(Serialize)]
 pub struct RequestView {
+    #[serde(rename = "filePath")]
+    file_path: String,
     name: String,
     method: String,
     url: String,
     revision: u64,
     document: serde_json::Value,
+    // WebView JSON numbers cannot round-trip every OpenCollection integer.
+    #[serde(rename = "sourceDocument", skip_serializing_if = "Option::is_none")]
+    source_document: Option<String>,
     diagnostics: Vec<String>,
 }
 
@@ -95,6 +140,14 @@ pub struct RequestView {
 pub struct RequestSummary {
     name: String,
     method: String,
+}
+
+#[derive(Serialize)]
+pub struct RequestDeletion {
+    revision: u64,
+    name: String,
+    #[serde(rename = "sourceDocument", skip_serializing_if = "Option::is_none")]
+    source_document: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +162,9 @@ pub struct DefaultsSource {
     headers: Vec<DefaultsRow>,
     variables: Vec<DefaultsRow>,
     auth: Option<String>,
+    options: Vec<&'static str>,
+    scripts: Vec<String>,
+    tests: Vec<DefaultsRow>,
 }
 
 #[derive(Serialize)]
@@ -122,8 +178,10 @@ pub struct DefaultsView {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SendInput {
+    pub tab_id: Option<u64>,
     pub path: String,
     pub environment: Option<String>,
+    pub dotenv_id: Option<u32>,
     pub method: String,
     pub url: String,
     pub base_url: String,
@@ -133,8 +191,13 @@ pub struct SendInput {
     pub edits: Vec<FieldEdit>,
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
+    /// An untitled document, or a serialized Rust source with pending field edits.
     #[serde(default)]
     pub document: Option<serde_json::Value>,
+    #[serde(default)]
+    pub allow_scripts: bool,
+    #[serde(default)]
+    pub approved_origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +212,8 @@ pub struct SaveInput {
 pub struct CreateRequestInput {
     pub name: String,
     #[serde(default)]
+    pub collection_root: Option<PathBuf>,
+    #[serde(default)]
     pub file_name: String,
     #[serde(default = "default_request_method")]
     pub method: String,
@@ -158,6 +223,7 @@ pub struct CreateRequestInput {
     pub folder: String,
     #[serde(default)]
     pub edits: Vec<FieldEdit>,
+    /// An untitled document, or a serialized Rust source with pending field edits.
     #[serde(default)]
     pub document: Option<serde_json::Value>,
 }
@@ -179,6 +245,8 @@ pub struct RequestUpdate {
     collection: CollectionView,
     path: String,
     request: RequestView,
+    #[serde(rename = "activationWarning", skip_serializing_if = "Option::is_none")]
+    activation_warning: Option<String>,
 }
 
 impl CollectionView {
@@ -188,9 +256,13 @@ impl CollectionView {
             root: index.root.to_string_lossy().into(),
             requests: index.requests,
             folders: index.folders,
+            folder_names: index.folder_names,
             environments: index.environments,
+            environment_colors: index.environment_colors,
+            bundled: index.bundled,
             read_only,
             warning: None,
+            missing: false,
         }
     }
 }
@@ -217,6 +289,8 @@ pub struct ResponseMeta {
     elapsed_ms: u128,
     text: bool,
     history_warning: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assertions: Vec<nimblepost_core::AssertionResult>,
 }
 
 struct ActiveGuard<'a> {
@@ -251,10 +325,63 @@ impl Session {
     pub fn init_recovery(&self, path: PathBuf) {
         *self.recovery.lock().unwrap() = RecoveryStore::open(path);
     }
-    pub fn read_recovery(&self) -> RecoveryView {
-        self.recovery.lock().unwrap().view.clone()
+    pub async fn read_recovery(&self) -> RecoveryView {
+        let mut view = self.recovery.lock().unwrap().view.clone();
+        if let Some(snapshot) = &mut view.snapshot {
+            let workspace = self.workspaces.lock().unwrap().registry.active().clone();
+            for tab in &mut snapshot.tabs {
+                let (Some(root), Some(path)) = (&tab.root, tab.dotenv_path.take()) else {
+                    continue;
+                };
+                if snapshot.workspace_id != workspace.id
+                    || !workspace
+                        .collections
+                        .iter()
+                        .any(|owner| &owner.root == root)
+                {
+                    continue;
+                }
+                let Ok(name) = dotenv::file_name(&path) else {
+                    continue;
+                };
+                let Ok(id) = self.inner.lock().unwrap().register_dotenv(root, &path) else {
+                    continue;
+                };
+                tab.dotenv_id = Some(id);
+                let files = view.dotenv_files.entry(root.clone()).or_default();
+                if files.iter().any(|file| file.id == id) {
+                    continue;
+                }
+                let keys = dotenv::read_attached(&path)
+                    .await
+                    .unwrap_or_default()
+                    .into_keys()
+                    .collect();
+                files.push(dotenv::DotenvFile {
+                    id,
+                    path: path.to_string_lossy().into_owned(),
+                    name: name.into(),
+                    keys,
+                });
+            }
+        }
+        view
     }
-    pub async fn save_recovery(&self, snapshot: RecoverySnapshot) -> Result<(), String> {
+    pub async fn save_recovery(&self, mut snapshot: RecoverySnapshot) -> Result<(), String> {
+        {
+            let inner = self.inner.lock().unwrap();
+            for tab in &mut snapshot.tabs {
+                if tab.dotenv_path.is_some() {
+                    return Err("Recovery requires an attached .env file ID".into());
+                }
+                if let Some(id) = tab.dotenv_id.take() {
+                    let path = inner
+                        .dotenv_path(tab.root.as_deref(), id)
+                        .ok_or("Attach the .env file to this collection before using it")?;
+                    tab.dotenv_path = Some(path.to_owned());
+                }
+            }
+        }
         let recovery = self.recovery.clone();
         tokio::task::spawn_blocking(move || recovery.lock().unwrap().save(snapshot))
             .await
@@ -281,8 +408,9 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         inner.root = None;
         inner.read_only = false;
-        inner.response = None;
+        inner.responses.clear();
         inner.snapshots.clear();
+        inner.pending_delete = None;
     }
     async fn edit_workspaces(
         &self,
@@ -306,22 +434,31 @@ impl Session {
         for reference in &workspace.collections {
             #[cfg(feature = "native-validation")]
             let timing = crate::validation::Stage::start("collection-index", 1);
-            let index = collection_index(&reference.root).await.map_err(|error| error.to_string())
+            let index = collection_index(&reference.root).await.map_err(|error| {
+                let missing = matches!(&error, nimblepost_core::Error::Io {
+                    path, kind: ErrorKind::NotFound | ErrorKind::NotADirectory
+                } if path == &reference.root);
+                (missing, error.to_string())
+            })
                 .and_then(|index| if index.root == reference.root { Ok(index) } else {
-                    Err("Collection folder now points to a different location. Remove its reference and open it again".into())
+                    Err((false, "Collection folder now points to a different location. Remove its reference and open it again".into()))
                 });
             #[cfg(feature = "native-validation")]
             drop(timing);
             let view = match index {
                 Ok(index) => CollectionView::from_index(index, reference.read_only),
-                Err(error) => CollectionView {
+                Err((missing, warning)) => CollectionView {
                     name: reference.name.clone(),
                     root: reference.root.to_string_lossy().into(),
                     read_only: reference.read_only,
                     requests: vec![],
                     folders: vec![],
+                    folder_names: BTreeMap::new(),
                     environments: vec![],
-                    warning: Some(error.to_string()),
+                    environment_colors: BTreeMap::new(),
+                    bundled: false,
+                    warning: Some(warning),
+                    missing,
                 },
             };
             collections.push(view);
@@ -335,8 +472,9 @@ impl Session {
             let mut inner = self.inner.lock().unwrap();
             let root = selected.map(|collection| PathBuf::from(&collection.root));
             if inner.root != root {
-                inner.response = None;
+                inner.responses.retain(|_, body| body.tab_id.is_some());
                 inner.snapshots.clear();
+                inner.pending_delete = None;
             }
             inner.root = root;
             inner.read_only = selected.is_some_and(|collection| collection.read_only);
@@ -383,7 +521,7 @@ impl Session {
                 "Another collection operation is running. Try again.",
             )
         })?;
-        let allowed = self
+        let roots = self
             .workspaces
             .lock()
             .unwrap()
@@ -391,8 +529,10 @@ impl Session {
             .active()
             .collections
             .iter()
-            .any(|owner| owner.root == input.root && !owner.read_only);
-        if !allowed {
+            .filter(|owner| !owner.read_only)
+            .map(|owner| owner.root.clone())
+            .collect::<Vec<_>>();
+        if !roots.contains(&input.root) {
             return Err(git::Error::new(
                 "invalid-path",
                 "Choose a writable collection in this workspace.",
@@ -407,7 +547,20 @@ impl Session {
             }
         }
         let _active = ClearOnDrop(&self.active_git);
-        git::execute(&input.root, input.action, token).await
+        let drafts = input
+            .checkout_draft_files
+            .into_iter()
+            .filter(|file| {
+                roots.iter().any(|root| file.strip_prefix(root).is_ok_and(|relative| {
+                    !relative.as_os_str().is_empty() && relative.components().all(|part| {
+                        matches!(part, std::path::Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))
+                    })
+                }))
+            })
+            .collect::<Vec<_>>();
+        let mut reply = git::execute(&input.root, input.action, token, &drafts).await?;
+        reply.set_checkout_drafts(&drafts);
+        Ok(reply)
     }
 
     pub fn cancel_git(&self, operation_id: u32) {
@@ -423,7 +576,20 @@ impl Session {
         root: PathBuf,
         path: String,
         revision: u64,
+        reopen: bool,
     ) -> Result<RequestInspection, String> {
+        let _operation = if reopen {
+            let operation = self
+                .operation
+                .try_lock()
+                .map_err(|_| "Another operation is running")?;
+            if self.root()? != root {
+                return Err("Collection is not selected".into());
+            }
+            Some(operation)
+        } else {
+            None
+        };
         if !self
             .workspaces
             .lock()
@@ -451,23 +617,35 @@ impl Session {
         {
             return Err("Select a request inside the collection".into());
         }
-        let document = read_within(&root, relative)
+        let document = read_collection_request(&root, relative)
             .await
             .map_err(|error| error.to_string())?;
         if document.value()["info"]["type"] != "http" {
             return Err("Select an HTTP request".into());
         }
-        let changed = self
+        let (changed, content_changed) = self
             .inner
             .lock()
             .unwrap()
             .snapshots
             .get(&revision)
             .filter(|(_, original)| original.path() == document.path())
-            .map(|(_, original)| original.original() != document.original());
+            .map(|(_, original)| {
+                (
+                    Some(!original.same_revision(&document)),
+                    Some(original.value() != document.value()),
+                )
+            })
+            .unwrap_or_default();
+        let request = if reopen {
+            self.snapshot(DocumentKind::HttpRequest, document)
+        } else {
+            Self::request_view(DocumentKind::HttpRequest, &document, 0)
+        };
         Ok(RequestInspection {
-            request: Self::request_view(DocumentKind::HttpRequest, &document, 0),
+            request,
             changed,
+            content_changed,
         })
     }
     pub async fn read_workspace(&self) -> Result<WorkspaceView, String> {
@@ -564,12 +742,24 @@ impl Session {
         }
         self.adopt_collection(index, reference.read_only).await
     }
-    pub async fn remove_collection(&self, root: PathBuf) -> Result<WorkspaceView, String> {
+    pub async fn remove_collection(
+        &self,
+        root: PathBuf,
+        missing_only: bool,
+    ) -> Result<WorkspaceView, String> {
         let _operation = self
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running")?;
         self.ensure_idle()?;
+        if missing_only
+            && !tokio::fs::metadata(&root).await.is_err_and(|error| {
+                matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+            })
+        {
+            return Err("The collection folder is available again or could not be checked. Refresh collections and try again.".into());
+        }
+        let restore = !missing_only || self.inner.lock().unwrap().root.as_ref() == Some(&root);
         let registry = self
             .edit_workspaces(move |registry| {
                 let workspace = registry.active_mut();
@@ -584,15 +774,19 @@ impl Session {
                     .collections
                     .retain(|collection| collection.root != root);
                 if workspace.active_collection.as_ref() == Some(&root) {
-                    workspace.active_collection = workspace
-                        .collections
-                        .first()
-                        .map(|collection| collection.root.clone());
+                    workspace.active_collection = if missing_only {
+                        None
+                    } else {
+                        workspace
+                            .collections
+                            .first()
+                            .map(|collection| collection.root.clone())
+                    };
                 }
                 Ok(())
             })
             .await?;
-        Ok(self.workspace_view(registry, true).await)
+        Ok(self.workspace_view(registry, restore).await)
     }
 
     pub async fn open(&self, root: PathBuf) -> Result<CollectionView, String> {
@@ -619,6 +813,16 @@ impl Session {
         index: CollectionIndex,
         read_only: bool,
     ) -> Result<CollectionView, String> {
+        self.register_collection(&index, read_only, true).await?;
+        Ok(CollectionView::from_index(index, read_only))
+    }
+
+    async fn register_collection(
+        &self,
+        index: &CollectionIndex,
+        read_only: bool,
+        activate: bool,
+    ) -> Result<(), String> {
         self.ensure_idle()?;
         let reference = CollectionRef {
             root: index.root.clone(),
@@ -626,16 +830,23 @@ impl Session {
             read_only,
         };
         self.edit_workspaces(move |registry| {
-            registry.attach(reference);
+            if activate {
+                registry.attach(reference);
+            } else {
+                registry.register(reference);
+            }
             Ok(())
         })
         .await?;
-        let mut inner = self.inner.lock().unwrap();
-        inner.root = Some(index.root.clone());
-        inner.read_only = read_only;
-        inner.response = None;
-        inner.snapshots.clear();
-        Ok(CollectionView::from_index(index, read_only))
+        if activate {
+            let mut inner = self.inner.lock().unwrap();
+            inner.root = Some(index.root.clone());
+            inner.read_only = read_only;
+            inner.responses.retain(|_, body| body.tab_id.is_some());
+            inner.snapshots.clear();
+            inner.pending_delete = None;
+        }
+        Ok(())
     }
 
     pub async fn create_collection(
@@ -643,6 +854,7 @@ impl Session {
         parent: PathBuf,
         name: String,
         folder: String,
+        activate: bool,
     ) -> Result<CollectionView, String> {
         let _operation = self
             .operation
@@ -659,7 +871,37 @@ impl Session {
             .map_err(|e| e.to_string())?;
         let index = collection_index(root).await.map_err(|e| e.to_string())?;
         let created_path = index.root.display().to_string();
-        self.adopt_collection(index, false).await.map_err(|error| format!("Collection created at {created_path}, but could not be added to the workspace: {error}"))
+        self.register_collection(&index, false, activate).await.map_err(|error| format!("Collection created at {created_path}, but could not be added to the workspace: {error}"))?;
+        Ok(CollectionView::from_index(index, false))
+    }
+
+    pub async fn import_collection(
+        &self,
+        publish: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) -> Result<CollectionView, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        self.ensure_idle()?;
+        if let Some(warning) = self.workspace_warning.lock().unwrap().clone() {
+            return Err(warning);
+        }
+        let root = tokio::task::spawn_blocking(publish)
+            .await
+            .map_err(|_| "The collection could not be imported")??;
+        let attach_error = |error: String| {
+            format!(
+                "Collection created at {}, but could not be added to the workspace: {error}",
+                root.display()
+            )
+        };
+        let index = collection_index(&root)
+            .await
+            .map_err(|error| attach_error(error.to_string()))?;
+        self.adopt_collection(index, false)
+            .await
+            .map_err(attach_error)
     }
 
     pub async fn create_request(&self, input: CreateRequestInput) -> Result<RequestUpdate, String> {
@@ -667,16 +909,44 @@ impl Session {
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running")?;
-        let root = self.writable_root()?;
+        let (root, activate) = if let Some(root) = input.collection_root {
+            self.ensure_idle()?;
+            if !self
+                .workspaces
+                .lock()
+                .unwrap()
+                .registry
+                .active()
+                .collections
+                .iter()
+                .any(|owner| owner.root == root && !owner.read_only)
+            {
+                return Err("Choose a writable collection in this workspace".into());
+            }
+            let activate = self.inner.lock().unwrap().root.as_ref() != Some(&root);
+            (root, activate)
+        } else {
+            (self.writable_root()?, false)
+        };
         let index = collection_index(&root).await.map_err(|e| e.to_string())?;
+        if index.root != root {
+            return Err("Collection folder now points to a different location".into());
+        }
         if index.requests.len() >= 10_000 {
             return Err("This version indexes up to 10,000 requests".into());
         }
         let document = if let Some(document) = input.document {
-            if !input.edits.is_empty() || !input.file_name.is_empty() {
+            if (!document.is_string() && !input.edits.is_empty()) || !input.file_name.is_empty() {
                 return Err("A complete draft cannot also supply field edits or a filename".into());
             }
-            create_request_from_draft(root, input.folder, input.name, document).await
+            create_request_from_draft_with_edits(
+                root,
+                input.folder,
+                input.name,
+                document,
+                input.edits,
+            )
+            .await
         } else {
             create_request_with_edits(
                 root,
@@ -690,7 +960,12 @@ impl Session {
             .await
         }
         .map_err(|e| e.to_string())?;
-        Ok(self.request_update(index, document, None))
+        let activation_warning = if activate {
+            self.register_collection(&index, false, true).await.err()
+        } else {
+            None
+        };
+        Ok(self.request_update(index, document, None, activation_warning))
     }
 
     fn writable_root(&self) -> Result<PathBuf, String> {
@@ -712,6 +987,7 @@ impl Session {
         mut index: CollectionIndex,
         document: Document,
         replaced: Option<&Path>,
+        activation_warning: Option<String>,
     ) -> RequestUpdate {
         let path = document
             .path()
@@ -731,10 +1007,16 @@ impl Session {
             index.requests.push(path.clone());
         }
         index.requests.sort();
+        let request = if activation_warning.is_some() {
+            Self::request_view(DocumentKind::HttpRequest, &document, 0)
+        } else {
+            self.snapshot(DocumentKind::HttpRequest, document)
+        };
         RequestUpdate {
             collection: CollectionView::from_index(index, false),
             path,
-            request: self.snapshot(DocumentKind::HttpRequest, document),
+            request,
+            activation_warning,
         }
     }
 
@@ -810,6 +1092,65 @@ impl Session {
         self.copy_request(input, true).await
     }
 
+    pub async fn prepare_request_delete(
+        &self,
+        path: &str,
+        editor_revision: u64,
+        inspect_source: bool,
+        allow_expired: bool,
+    ) -> Result<RequestDeletion, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        let root = self.writable_root()?;
+        let snapshot = if editor_revision == 0 {
+            None
+        } else {
+            let inner = self.inner.lock().unwrap();
+            match inner.snapshots.get(&editor_revision) {
+                Some((DocumentKind::HttpRequest, original)) => Some(original.clone()),
+                Some(_) => return Err("Select an HTTP request".into()),
+                None if allow_expired => None,
+                None => return Err("This document revision expired. Reload it".into()),
+            }
+        };
+        let document = match snapshot {
+            Some(document) => document,
+            None => read_collection_request(&root, Path::new(path))
+                .await
+                .map_err(|e| e.to_string())?,
+        };
+        if document.path() != root.join(path) || document.value()["info"]["type"] != "http" {
+            return Err("Select an HTTP request".into());
+        }
+        let name = document.value()["info"]["name"]
+            .as_str()
+            .unwrap_or("Untitled")
+            .to_owned();
+        let source_document = inspect_source.then(|| document.value().to_string());
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_id += 1;
+        let revision = inner.next_id;
+        inner.pending_delete = Some((revision, document));
+        Ok(RequestDeletion {
+            revision,
+            name,
+            source_document,
+        })
+    }
+
+    pub fn cancel_request_delete(&self, revision: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .pending_delete
+            .as_ref()
+            .is_some_and(|(id, _)| *id == revision)
+        {
+            inner.pending_delete = None;
+        }
+    }
+
     pub async fn delete_request(&self, revision: u64) -> Result<CollectionView, String> {
         let _operation = self
             .operation
@@ -817,14 +1158,19 @@ impl Session {
             .map_err(|_| "Another operation is running")?;
         let root = self.writable_root()?;
         let mut index = collection_index(&root).await.map_err(|e| e.to_string())?;
-        let (kind, original, _) = self.draft(revision, &[])?;
-        if kind != DocumentKind::HttpRequest {
-            return Err("Select an HTTP request".into());
-        }
+        let original = self
+            .inner
+            .lock()
+            .unwrap()
+            .pending_delete
+            .as_ref()
+            .filter(|(id, _)| *id == revision)
+            .map(|(_, document)| document.clone())
+            .ok_or("This delete confirmation expired. Reopen it")?;
         let path = original.path().to_owned();
         let relative = path
             .strip_prefix(&root)
-            .unwrap()
+            .map_err(|_| "The request belongs to another collection")?
             .to_string_lossy()
             .replace('\\', "/");
         if !index.requests.contains(&relative) {
@@ -833,6 +1179,7 @@ impl Session {
         delete_request(root, original)
             .await
             .map_err(|e| e.to_string())?;
+        self.cancel_request_delete(revision);
         index.requests.retain(|request| *request != relative);
         self.inner
             .lock()
@@ -877,7 +1224,7 @@ impl Session {
         if rename {
             self.inner.lock().unwrap().snapshots.remove(&input.revision);
         }
-        Ok(self.request_update(index, document, rename.then_some(old.as_path())))
+        Ok(self.request_update(index, document, rename.then_some(old.as_path()), None))
     }
 
     fn root(&self) -> Result<PathBuf, String> {
@@ -919,29 +1266,26 @@ impl Session {
             return Err("Collection folder now points to a different location".into());
         }
         let mut summaries = BTreeMap::new();
-        for path in paths {
-            let Ok(document) = read_within(&root, Path::new(&path)).await else {
-                continue;
-            };
+        visit_collection_requests(&root, &paths, |path, document| {
             let value = document.value();
             if value["info"]["type"] != "http" {
-                continue;
+                return;
             }
             let Some(method) = value["http"]["method"]
                 .as_str()
                 .filter(|method| !method.is_empty())
             else {
-                continue;
+                return;
             };
             summaries.insert(
-                path.clone(),
+                path.to_owned(),
                 RequestSummary {
                     name: value["info"]["name"]
                         .as_str()
                         .filter(|name| !name.trim().is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| {
-                            Path::new(&path)
+                            Path::new(path)
                                 .file_stem()
                                 .unwrap_or_default()
                                 .to_string_lossy()
@@ -950,7 +1294,9 @@ impl Session {
                     method: method.to_ascii_uppercase(),
                 },
             );
-        }
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         Ok(summaries)
     }
 
@@ -961,7 +1307,7 @@ impl Session {
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running")?;
-        let document = read_within(&self.root()?, Path::new(path))
+        let document = read_collection_request(&self.root()?, Path::new(path))
             .await
             .map_err(|e| e.to_string())?;
         if document.value()["info"]["type"] != "http" {
@@ -974,13 +1320,25 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         inner.next_id += 1;
         let revision = inner.next_id;
-        inner
-            .snapshots
-            .retain(|_, (_, old)| old.path() != document.path());
+        inner.snapshots.retain(|_, (old_kind, old)| {
+            old.path() != document.path()
+                && !(kind == DocumentKind::Environment && *old_kind == DocumentKind::Environment)
+        });
         let view = Self::request_view(kind, &document, revision);
         inner.snapshots.insert(revision, (kind, document));
-        while inner.snapshots.len() > 8 {
-            inner.snapshots.pop_first();
+        // Defaults revisions are owned by their tabs. Only requests rotate through
+        // the cache, sharing its budget with the single environment editor.
+        let cached = inner.snapshots.values().filter(|(kind, _)| {
+            matches!(kind, DocumentKind::HttpRequest | DocumentKind::Environment)
+        });
+        if cached.count() > MAX_SNAPSHOTS {
+            let oldest = inner
+                .snapshots
+                .iter()
+                .find_map(|(&id, (kind, _))| (*kind == DocumentKind::HttpRequest).then_some(id));
+            if let Some(id) = oldest {
+                inner.snapshots.remove(&id);
+            }
         }
         view
     }
@@ -988,6 +1346,8 @@ impl Session {
     fn request_view(kind: DocumentKind, document: &Document, revision: u64) -> RequestView {
         let value = document.value().clone();
         RequestView {
+            source_document: (kind == DocumentKind::HttpRequest).then(|| value.to_string()),
+            file_path: document.file_path().to_string_lossy().into(),
             revision,
             name: value["info"]["name"]
                 .as_str()
@@ -1022,7 +1382,11 @@ impl Session {
         Ok((kind, original, edited))
     }
 
-    pub async fn read_environment(&self, name: &str) -> Result<RequestView, String> {
+    pub async fn read_environment(
+        &self,
+        name: &str,
+        inspect_only: bool,
+    ) -> Result<RequestView, String> {
         #[cfg(feature = "native-validation")]
         let _timing = crate::validation::Stage::start("environment-read", 1);
         let _operation = self
@@ -1032,13 +1396,91 @@ impl Session {
         let document = load_environment(&self.root()?, name)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(self.snapshot(DocumentKind::Environment, document))
+        Ok(self.environment_view(document, inspect_only))
+    }
+
+    fn environment_view(&self, document: Document, inspect_only: bool) -> RequestView {
+        if inspect_only {
+            Self::request_view(DocumentKind::Environment, &document, 0)
+        } else {
+            self.snapshot(DocumentKind::Environment, document)
+        }
+    }
+
+    pub fn release_editor_revision(&self, revision: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(
+            inner.snapshots.get(&revision),
+            Some((
+                DocumentKind::Environment | DocumentKind::Collection | DocumentKind::Folder,
+                _
+            ))
+        ) {
+            inner.snapshots.remove(&revision);
+        }
+    }
+
+    pub(crate) async fn attach_dotenv(&self, path: PathBuf) -> Result<dotenv::DotenvFile, String> {
+        let root = self.root()?;
+        let name = dotenv::file_name(&path)?.to_owned();
+        let values = dotenv::read_dotenv(&path).await?;
+        let path = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|_| "The .env file could not be attached")?;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.root.as_ref() != Some(&root) {
+            return Err("The collection changed before the .env file was attached".into());
+        }
+        Ok(dotenv::DotenvFile {
+            id: inner.register_dotenv(&root, &path)?,
+            path: path.to_string_lossy().into_owned(),
+            name,
+            keys: values.into_keys().collect(),
+        })
+    }
+
+    async fn load_dotenv_environment(
+        &self,
+        root: Option<&Path>,
+        id: u32,
+        loaded: &mut LoadedRequest,
+    ) -> nimblepost_core::Result<BTreeMap<String, String>> {
+        let config_error = |message: &'static str| nimblepost_core::Error::Config {
+            path: loaded.request.path().into(),
+            field: "environment".into(),
+            message,
+        };
+        let path = self
+            .inner
+            .lock()
+            .unwrap()
+            .dotenv_path(root, id)
+            .map(Path::to_owned)
+            .ok_or_else(|| {
+                config_error("Attach the .env file to this collection before using it")
+            })?;
+        let values = dotenv::read_attached(&path).await.map_err(config_error)?;
+        let declarations: Vec<_> = values
+            .keys()
+            .map(|key| serde_json::json!({"name":key,"secret":true,"type":"string"}))
+            .collect();
+        let name = dotenv::file_name(&path).map_err(|_| config_error("Invalid .env file name"))?;
+        let environment = Document::from_yaml(
+            name,
+            serde_json::json!({
+                "name": name, "variables": declarations
+            })
+            .to_string(),
+        )?;
+        loaded.set_dotenv_environment(environment)?;
+        Ok(values)
     }
 
     pub async fn read_variable_context(
         &self,
         path: Option<&str>,
         environment: Option<&str>,
+        dotenv_id: Option<u32>,
     ) -> Result<Vec<VariablePreview>, String> {
         #[cfg(feature = "native-validation")]
         let _timing = crate::validation::Stage::start("variables-read", 1);
@@ -1047,7 +1489,10 @@ impl Session {
             return Ok(Vec::new());
         };
         // Read-only metadata does not create snapshots or block Send/Save.
-        let loaded =
+        if environment.is_some() && dotenv_id.is_some() {
+            return Err("Select one environment at a time".into());
+        }
+        let mut loaded =
             if let Some(path) = path {
                 load_request(&root, path, environment).await
             } else {
@@ -1057,9 +1502,18 @@ impl Session {
                 LoadedRequest::in_collection(&root, document, environment).await
             }
             .map_err(|e| e.to_string())?;
+        if let Some(id) = dotenv_id {
+            self.load_dotenv_environment(Some(&root), id, &mut loaded)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         inherited_variables(&loaded).map_err(|e| e.to_string())
     }
-    pub async fn read_defaults(&self, folder: &Path) -> Result<DefaultsView, String> {
+    pub async fn read_defaults(
+        &self,
+        folder: &Path,
+        inspect_only: bool,
+    ) -> Result<DefaultsView, String> {
         let _operation = self
             .operation
             .try_lock()
@@ -1100,6 +1554,33 @@ impl Session {
                         .as_str()
                         .or(defaults["auth"]["type"].as_str())
                         .map(str::to_owned),
+                    options: ["timeout", "followRedirects", "maxRedirects"]
+                        .into_iter()
+                        .filter(|name| {
+                            let value = &defaults["settings"]["http"][*name];
+                            !(value.is_null()
+                                || value == "inherit"
+                                || (*name == "timeout" && value == 0))
+                        })
+                        .collect(),
+                    scripts: defaults["scripts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row["type"].as_str().map(str::to_owned))
+                        .collect(),
+                    tests: doc.value()["extensions"]["nimblepost"]["assertions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|row| DefaultsRow {
+                            name: row["expression"]
+                                .as_str()
+                                .unwrap_or("[invalid expression]")
+                                .into(),
+                            disabled: row["disabled"] == true,
+                        })
+                        .collect(),
                 }
             })
             .collect();
@@ -1108,7 +1589,7 @@ impl Session {
         } else {
             DocumentKind::Folder
         };
-        let document = if scope.missing {
+        let document = if scope.missing || inspect_only {
             Self::request_view(kind, &scope.document, 0)
         } else {
             self.snapshot(kind, scope.document)
@@ -1141,7 +1622,12 @@ impl Session {
         Ok(self.snapshot(DocumentKind::Folder, document))
     }
 
-    pub async fn create_environment(&self, name: String) -> Result<RequestView, String> {
+    pub async fn create_environment(
+        &self,
+        name: String,
+        inspect_only: bool,
+        copy_revision: Option<u64>,
+    ) -> Result<RequestView, String> {
         let _operation = self
             .operation
             .try_lock()
@@ -1160,11 +1646,82 @@ impl Session {
         {
             return Err("Environment name already exists".into());
         }
-        let document = create_environment(root, name)
+        let original = if let Some(revision) = copy_revision {
+            let (kind, original, _) = self.draft(revision, &[])?;
+            if kind != DocumentKind::Environment {
+                return Err("Select an environment to duplicate".into());
+            }
+            Some(original)
+        } else {
+            None
+        };
+        let (document, bundle_revision) = write_environment(root, name, original)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(self.snapshot(DocumentKind::Environment, document))
+        self.advance_environment_write(bundle_revision);
+        Ok(self.environment_view(document, inspect_only))
     }
+
+    pub async fn import_environment(&self, source: &Path) -> Result<RequestView, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        let root = self.writable_root()?;
+        let source = Document::read(source).await.map_err(|e| e.to_string())?;
+        let (document, revision) = nimblepost_core::import_environment(root, source)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.advance_environment_write(revision);
+        Ok(self.environment_view(document, false))
+    }
+
+    pub async fn import_environment_keys(
+        &self,
+        name: String,
+        keys: Vec<String>,
+    ) -> Result<RequestView, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        let (document, revision) =
+            nimblepost_core::create_environment_from_keys(self.writable_root()?, name, keys)
+                .await
+                .map_err(|e| e.to_string())?;
+        self.advance_environment_write(revision);
+        Ok(self.environment_view(document, false))
+    }
+
+    fn advance_environment_write(&self, revision: Option<BundledEnvironmentRevision>) {
+        if let Some(revision) = revision {
+            let mut inner = self.inner.lock().unwrap();
+            for (kind, snapshot) in inner.snapshots.values_mut() {
+                if *kind == DocumentKind::HttpRequest {
+                    revision.advance_request(snapshot);
+                }
+            }
+        }
+    }
+
+    pub async fn delete_environment(&self, revision: u64) -> Result<(), String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        let root = self.writable_root()?;
+        let (kind, original, _) = self.draft(revision, &[])?;
+        if kind != DocumentKind::Environment {
+            return Err("Select an environment to delete".into());
+        }
+        let bundle_revision = delete_environment_with_revision(root, original)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.advance_environment_write(bundle_revision);
+        self.inner.lock().unwrap().snapshots.remove(&revision);
+        Ok(())
+    }
+
     pub async fn save(&self, input: SaveInput) -> Result<RequestView, String> {
         let _operation = self
             .operation
@@ -1191,9 +1748,15 @@ impl Session {
                 return Err("Environment name already exists".into());
             }
         }
+        let environment_before = (kind == DocumentKind::Environment).then(|| original.clone());
         let saved = save_document(original, edited)
             .await
             .map_err(|e| e.to_string())?;
+        self.advance_environment_write(
+            environment_before.as_ref().and_then(|before| {
+                BundledEnvironmentRevision::from_environment_save(before, &saved)
+            }),
+        );
         self.inner.lock().unwrap().snapshots.remove(&input.revision);
         Ok(self.snapshot(kind, saved))
     }
@@ -1247,6 +1810,103 @@ impl Session {
         warning
     }
 
+    async fn load_send_input(
+        &self,
+        root: Option<PathBuf>,
+        input: SendInput,
+    ) -> nimblepost_core::Result<(LoadedRequest, ExecutionContext)> {
+        if input.environment.is_some() && input.dotenv_id.is_some() {
+            return Err(nimblepost_core::Error::Config {
+                path: PathBuf::new(),
+                field: "environment".into(),
+                message: "Select one environment at a time",
+            });
+        }
+        let transient = input.document.is_some();
+        let mut loaded = if let Some(value) = input.document {
+            let path = root
+                .as_ref()
+                .map(|root| root.join("Untitled.yml"))
+                .unwrap_or_else(|| PathBuf::from("Untitled.yml"));
+            let edits = if value.is_string() {
+                input.edits.as_slice()
+            } else {
+                &[]
+            };
+            let document = Document::from_request_draft(path, value, edits)?;
+            match &root {
+                Some(root) => {
+                    LoadedRequest::in_collection(root, document, input.environment.as_deref())
+                        .await?
+                }
+                None => LoadedRequest::standalone(document)?,
+            }
+        } else {
+            load_request(
+                root.as_ref()
+                    .ok_or_else(|| nimblepost_core::Error::Config {
+                        path: PathBuf::new(),
+                        field: "request".into(),
+                        message: "Open a collection first",
+                    })?,
+                &input.path,
+                input.environment.as_deref(),
+            )
+            .await?
+        };
+        if let Some(revision) = input.revision.filter(|_| !transient) {
+            let (_, original, edited) =
+                self.draft(revision, &input.edits)
+                    .map_err(|_| nimblepost_core::Error::Config {
+                        path: loaded.request.path().into(),
+                        field: "draft".into(),
+                        message: "This draft cannot be sent. Save it or reload from disk.",
+                    })?;
+            if !loaded.request.same_revision(&original) {
+                return Err(nimblepost_core::Error::Conflict {
+                    path: original.path().into(),
+                    temporary: None,
+                });
+            }
+            loaded.request = edited;
+        }
+        loaded.set_http_target(input.method, input.url);
+        let mut secrets = input.secrets;
+        if let Some(id) = input.dotenv_id {
+            secrets.extend(
+                self.load_dotenv_environment(root.as_deref(), id, &mut loaded)
+                    .await?,
+            );
+        }
+        let context = ExecutionContext {
+            overrides: if input.base_url.is_empty() {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([("baseUrl".into(), input.base_url)])
+            },
+            secrets,
+        };
+        Ok((loaded, context))
+    }
+
+    pub async fn resolve_request(
+        &self,
+        input: SendInput,
+    ) -> Result<nimblepost_core::RequestResolution, String> {
+        let root = self.inner.lock().unwrap().root.clone();
+        let (loaded, context) = self
+            .load_send_input(root, input)
+            .await
+            .map_err(|e| e.to_string())?;
+        nimblepost_core::resolve_request(&loaded, &context).map_err(|e| e.to_string())
+    }
+
+    pub async fn environment_export_source(&self, name: &str) -> Result<Document, String> {
+        load_environment(&self.root()?, name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn send(&self, input: SendInput) -> Result<ResponseMeta, String> {
         let _operation = self
             .operation
@@ -1265,37 +1925,24 @@ impl Session {
             inner.next_id += 1;
             let id = inner.next_id;
             inner.active = Some((id, token.clone()));
-            inner.response = None;
+            inner
+                .responses
+                .retain(|_, body| body.tab_id != input.tab_id);
             (root, id)
         };
         let _guard = ActiveGuard { session: self, id };
         let started = Instant::now();
+        let tab_id = input.tab_id;
         let history_path = input.path.clone();
         let history_method = input.method.clone();
         let result = tokio::select! {
             biased;
             _ = token.cancelled() => Err(nimblepost_core::Error::Cancelled),
             result = async {
-                let transient = input.document.is_some();
-                let mut loaded = if let Some(value) = input.document {
-                    let path = root.as_ref().map(|root|root.join("Untitled.yml")).unwrap_or_else(||PathBuf::from("Untitled.yml"));
-                    let document = Document::from_yaml(path, value.to_string())?;
-                    match &root {
-                        Some(root) => LoadedRequest::in_collection(root, document, input.environment.as_deref()).await?,
-                        None => LoadedRequest::standalone(document)?,
-                    }
-                } else {
-                    load_request(root.unwrap(), &input.path, input.environment.as_deref()).await?
-                };
-                if let Some(revision) = input.revision.filter(|_|!transient) {
-                    let (_, original, edited) = self.draft(revision, &input.edits).map_err(|_| nimblepost_core::Error::Config { path: loaded.request.path().into(), field: "draft".into(), message: "This draft cannot be sent. Save it or reload from disk." })?;
-                    if loaded.request.path() != original.path() || loaded.request.original() != original.original() { return Err(nimblepost_core::Error::Conflict { path: original.path().into(), temporary: None }); }
-                    loaded.request = edited;
-                }
-                loaded.set_http_target(input.method, input.url);
-                let context = ExecutionContext { overrides: if input.base_url.is_empty() { BTreeMap::new() }
-                    else { BTreeMap::from([("baseUrl".into(), input.base_url)]) }, secrets: input.secrets };
-                execute(prepare(&loaded, &context)?, &token).await
+                let allow_scripts = input.allow_scripts;
+                let approved_origin = input.approved_origin.clone();
+                let (loaded, context) = self.load_send_input(root, input).await?;
+                nimblepost_core::run_request_with_origin(&loaded, &context, allow_scripts, approved_origin.as_deref(), &token).await
             } => result,
         };
         let outcome = match &result {
@@ -1330,6 +1977,7 @@ impl Session {
             elapsed_ms,
             text: std::str::from_utf8(&response.body).is_ok(),
             history_warning,
+            assertions: response.assertions.clone(),
             headers: response
                 .headers
                 .iter()
@@ -1339,7 +1987,13 @@ impl Session {
                 })
                 .collect(),
         };
-        self.inner.lock().unwrap().response = Some((id, response));
+        self.inner.lock().unwrap().responses.insert(
+            id,
+            ResponseBody {
+                tab_id,
+                bytes: response.body,
+            },
+        );
         Ok(meta)
     }
 
@@ -1353,8 +2007,10 @@ impl Session {
     pub fn validation_memory(&self) -> serde_json::Value {
         let inner = self.inner.lock().unwrap();
         serde_json::json!({
-            "responseBytes": inner.response.as_ref().map_or(0, |(_, response)| response.body.len()),
-            "responseCapacity": inner.response.as_ref().map_or(0, |(_, response)| response.body.capacity()),
+            "responseCount": inner.responses.len(),
+            "maxResponseCapacity": inner.responses.values().map(|body| body.bytes.capacity()).max().unwrap_or(0),
+            "responseBytes": inner.responses.values().map(|body| body.bytes.len()).sum::<usize>(),
+            "responseCapacity": inner.responses.values().map(|body| body.bytes.capacity()).sum::<usize>(),
             "snapshots": inner.snapshots.len(),
             "activeRequest": inner.active.is_some(),
         })
@@ -1364,26 +2020,20 @@ impl Session {
         #[cfg(feature = "native-validation")]
         let _timing = crate::validation::Stage::start("response-chunk", 1);
         let inner = self.inner.lock().unwrap();
-        let (current, response) = inner.response.as_ref().ok_or("No response is available")?;
-        if *current != id {
-            return Err("This response is no longer available".into());
-        }
-        if offset > response.body.len() {
+        let body = &inner
+            .responses
+            .get(&id)
+            .ok_or("This response is no longer available")?
+            .bytes;
+        if offset > body.len() {
             return Err("Invalid body offset".into());
         }
-        let end = offset.saturating_add(CHUNK_BYTES).min(response.body.len());
-        Ok(base64::engine::general_purpose::STANDARD.encode(&response.body[offset..end]))
+        let end = offset.saturating_add(CHUNK_BYTES).min(body.len());
+        Ok(base64::engine::general_purpose::STANDARD.encode(&body[offset..end]))
     }
 
     pub fn release_response(&self, id: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner
-            .response
-            .as_ref()
-            .is_some_and(|(current, _)| *current == id)
-        {
-            inner.response = None;
-        }
+        self.inner.lock().unwrap().responses.remove(&id);
     }
 }
 

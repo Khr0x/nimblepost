@@ -1,9 +1,9 @@
 use crate::{
-    Document, DocumentKind, Error, Result,
+    Document, DocumentKind, Error, Result, bundled,
     collection::{read_collection, read_within},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -12,7 +12,10 @@ pub struct CollectionIndex {
     pub name: String,
     pub requests: Vec<String>,
     pub folders: Vec<String>,
+    pub folder_names: BTreeMap<String, String>,
     pub environments: Vec<String>,
+    pub environment_colors: BTreeMap<String, String>,
+    pub bundled: bool,
 }
 
 pub struct RequestInfo {
@@ -52,9 +55,14 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
         .await
         .map_err(|e| Error::io(root.as_ref(), e))?;
     let collection = read_collection(&root).await?;
+    if collection.value()["bundled"] == true {
+        return bundled::index(root, &collection);
+    }
     let mut requests = Vec::new();
     let mut directories = Vec::new();
+    let mut folder_names = BTreeMap::new();
     let mut environments = BTreeSet::new();
+    let mut environment_colors = BTreeMap::new();
     let mut folders = vec![(root.clone(), 0)];
     while let Some((folder, depth)) = folders.pop() {
         if depth > 64 {
@@ -72,10 +80,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
             let file_type = entry.file_type().await.map_err(|e| Error::io(&path, e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             // Symlink roots can be opened explicitly; discovery never follows links.
-            if file_type.is_symlink()
-                || name.starts_with('.')
-                || ["node_modules", "scripts", "fixtures", "auth"].contains(&name.as_str())
-            {
+            if file_type.is_symlink() || skip_folder_entry(&name) {
                 continue;
             }
             if file_type.is_dir() {
@@ -106,6 +111,9 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                                 doc.error("name", "Environment name is empty or already used")
                             );
                         }
+                        if let Some(color) = doc.value["color"].as_str() {
+                            environment_colors.insert(name.into(), color.into());
+                        }
                     }
                 } else if name != "environments" {
                     directories.push(relative_path(&root, &path)?);
@@ -117,6 +125,22 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                         ));
                     }
                     folders.push((path, depth + 1));
+                }
+            } else if file_type.is_file() && name == "folder.yml" && folder != root {
+                // Labels are optional. Index the path even if its metadata is large or invalid.
+                if entry
+                    .metadata()
+                    .await
+                    .is_ok_and(|metadata| metadata.len() <= 64 * 1024)
+                    && let Ok(doc) = read_within(&root, path.strip_prefix(&root).unwrap()).await
+                    && let Some(label) = doc.value()["info"]["name"].as_str().filter(|label| {
+                        !label.trim().is_empty() && !label.chars().any(char::is_control)
+                    })
+                {
+                    let relative = relative_path(&root, &folder)?;
+                    if Some(label) != relative.rsplit('/').next() {
+                        folder_names.insert(relative, label.into());
+                    }
                 }
             } else if file_type.is_file()
                 && is_yaml(&path)
@@ -140,7 +164,10 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
         root,
         requests,
         folders: directories,
+        folder_names,
         environments: environments.into_iter().collect(),
+        environment_colors,
+        bundled: false,
     })
 }
 
@@ -153,7 +180,11 @@ fn relative_path(root: &Path, path: &Path) -> Result<String> {
         .replace('\\', "/"))
 }
 
-fn is_yaml(path: &Path) -> bool {
+pub(crate) fn skip_folder_entry(name: &str) -> bool {
+    name.starts_with('.') || ["node_modules", "scripts", "fixtures", "auth"].contains(&name)
+}
+
+pub(crate) fn is_yaml(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|s| s.to_str()),
         Some("yml" | "yaml")

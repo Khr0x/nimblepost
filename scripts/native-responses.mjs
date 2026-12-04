@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { family, fixtures, parseStat } from './native-performance.mjs';
 import { hash } from './performance-report.mjs';
 import { serveResponses } from './response-fixtures.mjs';
-import { responseProtocol, responseLaunchCount, summarizeResponses } from './response-report.mjs';
+import { responseProtocol, responsePhases, responseLaunchCount, summarizeResponses } from './response-report.mjs';
 import { diagnosticProtocol, parseAllocator, smapsCounters } from './response-diagnostics.mjs';
 import { attachHeapProfile, smapsGroups } from './response-heap-profile.mjs';
 
@@ -99,7 +99,8 @@ async function runLaunch(binary, sha, server, iteration, checkpoint, allocatorLi
         await delay(100);
       }
     })();
-    for (let index = 0; index < (fineProfile ? 11 : allocatorLibrary ? 29 : 28); index++) {
+    const phaseCount = 1 + (fineProfile ? 1 : 3) * responsePhases.length + (allocatorLibrary ? 1 : 0);
+    for (let index = 0; index < phaseCount; index++) {
       const probe = await marker(`responses-${index}`), observed = performance.now(), phase = { probe, samples: [] };
       if (allocatorLibrary) assert.equal(probe.backendTimingDropped, 0, 'Diagnostic timing buffer overflowed');
       phases.push(phase);
@@ -217,7 +218,7 @@ export async function main(args) {
   const fineProfile=heapRequested || uiProfile; assert(!fineProfile || allocatorLibrary,'Fine profiling requires the diagnostic mode');
   if (allocatorLibrary) assert.equal(launchCount, 1, 'Allocator diagnostics are not acceptance series');
   const server = await serveResponses();
-  const report = { schemaVersion: 1, protocol: heapRequested ? 'responses-linux-profile-v3' : uiProfile ? 'responses-linux-ui-profile-v2' : allocatorLibrary ? diagnosticProtocol : responseProtocol, seriesId: randomUUID(), status: 'running', source, launchCount, launches: [],
+  const report = { schemaVersion: 1, protocol: heapRequested ? 'responses-linux-profile-v4' : uiProfile ? 'responses-linux-ui-profile-v3' : allocatorLibrary ? diagnosticProtocol : responseProtocol, seriesId: randomUUID(), status: 'running', source, launchCount, launches: [],
     mode: 'instrumented-release-ephemeral', absoluteTargetsEvaluated: false,
     binary: { sha256: hash(bytes), bytes: (await stat(binary)).size }, fixtures: server.fixtures,
     environment: { platform: process.platform, arch: process.arch, hostHash: hash(hostname()), cpu: cpus()[0].model, cpuCount: cpus().length,

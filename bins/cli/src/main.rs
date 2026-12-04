@@ -1,8 +1,7 @@
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use nimblepost_core::{
-    CancellationToken, Document, Error, ExecutionContext, LoadedRequest, execute, load_request,
-    prepare,
+    CancellationToken, Document, Error, ExecutionContext, LoadedRequest, load_request, run_request,
 };
 use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
 
@@ -31,6 +30,9 @@ enum Command {
         /// Supply a declared secret from one explicitly named process variable.
         #[arg(long = "secret-env", value_name = "NAME=ENV_VAR", value_parser = parse_variable)]
         secret_environment: Vec<(String, String)>,
+        /// Allow this request's inline JavaScript hooks for this execution.
+        #[arg(long)]
+        allow_scripts: bool,
     },
 }
 
@@ -45,7 +47,8 @@ fn parse_variable(text: &str) -> std::result::Result<(String, String), String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Args::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(3),
         Err(error @ Error::Cancelled) => {
             eprintln!("{error}");
             ExitCode::from(130)
@@ -57,13 +60,14 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> nimblepost_core::Result<()> {
+async fn run(args: Args) -> nimblepost_core::Result<bool> {
     let Command::Run {
         request,
         collection,
         env,
         variables,
         secret_environment,
+        allow_scripts,
     } = args.command;
     let mut overrides = BTreeMap::new();
     for (name, value) in variables {
@@ -96,12 +100,12 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
         result = async {
             let loaded = if let Some(root) = collection { load_request(root, &request, env.as_deref()).await? }
                 else { LoadedRequest::standalone(Document::read(&request).await?)? };
-            execute(prepare(&loaded, &context)?, &cancel).await
+            run_request(&loaded, &context, allow_scripts, &cancel).await
         } => result,
         _ = tokio::signal::ctrl_c() => { cancel.cancel(); Err(Error::Cancelled) }
     }?;
     let body_text = std::str::from_utf8(&result.body).ok();
-    let output = serde_json::json!({
+    let mut output = serde_json::json!({
         "status": result.status,
         "headers": result.headers.iter().map(|header| serde_json::json!({
             "name": header.name, "value": String::from_utf8_lossy(&header.value),
@@ -111,9 +115,16 @@ async fn run(args: Args) -> nimblepost_core::Result<()> {
         "bodyEncoding": if body_text.is_some() { "utf8" } else { "base64" },
         "bodyBytes": result.body.len()
     });
+    let passed = result
+        .assertions
+        .iter()
+        .all(|check| check.status == "passed");
+    if !result.assertions.is_empty() {
+        output["assertions"] = serde_json::json!(result.assertions);
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&output).expect("JSON values serialize")
     );
-    Ok(())
+    Ok(passed)
 }

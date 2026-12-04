@@ -11,12 +11,14 @@
   import VariableInput from './VariableInput.svelte';
   import { GripVertical, Trash2 } from '@lucide/svelte';
   import { reorderRows } from './reorder-rows';
-  let { rows = [], path, mode, disabled = false, environment = false, variables = [], onvariableedit, onedit }: {
+  let { rows = [], path, mode, disabled = false, environment = false, secretValue, rowFilter, variables = [], onvariableedit, onedit }: {
     rows?: Row[]; path: string[]; mode: 'headers' | 'params' | 'variables'; disabled?: boolean;
+    secretValue?: Snippet<[name: string, disabled: boolean]>;
+    rowFilter?: (row: Row, index: number) => boolean;
     environment?: boolean; variables?: VariablePreview[]; onvariableedit?: (name: string, value: string) => void; onedit: (path: string[], value: unknown) => void;
   } = $props();
   const emptyRow = $derived<Row>(mode === 'params' ? { name: '', value: '', type: 'query' } : { name: '', value: '' });
-  const visibleRows = $derived([...rows, emptyRow]);
+  const visibleRows = $derived([...rows, emptyRow].map((row, index) => ({row, index})).filter(({ row, index }) => !rowFilter || rowFilter(row, index)));
   const fieldTooltip = Tooltip.createTether<string>();
   let textMetrics: CanvasRenderingContext2D | null = null;
   let host: HTMLDivElement;
@@ -111,7 +113,7 @@
   <span class="sr-only" role="status">{reorderNotice}</span>
   <div class="rows-table">
   <Table.Root><Table.Header><Table.Row><Table.Head><span class="sr-only">Enabled</span></Table.Head><Table.Head>Name</Table.Head><Table.Head>Value</Table.Head>{#if environment}<Table.Head>Description</Table.Head><Table.Head>Secret</Table.Head>{/if}<Table.Head><span class="sr-only">Remove</span></Table.Head></Table.Row></Table.Header>
-    <Table.Body>{#each visibleRows as row, index}
+    <Table.Body>{#each visibleRows as {row, index} (index)}
       {@const value = row.secret ? '' : text(row)}
       {@const description = typeof row.description === 'string' ? row.description : row.description?.content ?? ''}
       {#snippet valueField()}
@@ -127,18 +129,25 @@
       <Table.Row
       class={dragging === index ? 'row-dragging' : dropTarget === index && dragging !== null ? dragging > index ? 'row-drop-before' : dragging < index ? 'row-drop-after' : '' : ''}>
       <Table.Cell>{#if index < rows.length}<div class="row-controls"><Button type="button" variant="ghost" size="icon-xs" class="row-drag-handle" data-row-handle={index}
-        aria-label={`Reorder ${mode} row ${index + 1}`} title="Drag to reorder · ↑/↓ to move" disabled={disabled || rows.length < 2}
+        aria-label={`Reorder ${mode} row ${index + 1}`} title="Drag to reorder · ↑/↓ to move" disabled={disabled || rows.length < 2 || !!rowFilter}
         onkeydown={(event) => reorderKey(event, index)}
         onpointerdown={(event) => startDrag(event, index)} onpointermove={dragMove} onpointerup={endDrag}
         onpointercancel={finishDrag} onlostpointercapture={finishDrag}><GripVertical size={14} aria-hidden="true" /></Button><Checkbox aria-label={`Enable ${mode} row ${index + 1}`} checked={!row.disabled} {disabled} onCheckedChange={(checked) => set(index, 'disabled', !checked)} /></div>{/if}</Table.Cell>
       <Table.Cell><VariableInput {variables} {onvariableedit} class="h-[28px]" aria-label={`${mode} name ${index + 1}`} value={row.name ?? ''} {disabled} oninput={(e) => set(index, 'name', e.currentTarget.value)} placeholder={mode === 'headers' ? 'Header name' : 'Name'} /></Table.Cell>
-      <Table.Cell>{@render preview(value, valueField)}</Table.Cell>
+      <Table.Cell>
+        {#if secretValue && row.secret && typeof row.name === 'string' && row.name}
+          {@render secretValue(row.name, !!row.disabled)}
+        {:else}
+          {@render preview(value, valueField)}
+        {/if}
+      </Table.Cell>
       {#if environment}
         <Table.Cell>{@render preview(description, descriptionField)}</Table.Cell>
         <Table.Cell>{#if index < rows.length}<Checkbox aria-label={`Secret variable ${index + 1}`} checked={!!row.secret} {disabled} onCheckedChange={(checked) => secret(index, checked)} />{/if}</Table.Cell>
       {/if}
-      <Table.Cell>{#if index < rows.length}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label={`Remove ${mode} row ${index + 1}`} {disabled}
-        onclick={() => onedit(mode === 'params' && rows.length === 1 ? path : [...path, String(index)], null)}><Trash2 aria-hidden="true" /></Button>{/if}</Table.Cell>
+      <Table.Cell><div class="row-controls">
+        {#if index < rows.length}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label={`Remove ${mode} row ${index + 1}`} {disabled}
+        onclick={() => onedit(mode === 'params' && rows.length === 1 ? path : [...path, String(index)], null)}><Trash2 aria-hidden="true" /></Button>{/if}</div></Table.Cell>
     </Table.Row>{/each}</Table.Body>
   </Table.Root>
   </div>

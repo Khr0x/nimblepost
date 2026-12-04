@@ -41,7 +41,7 @@
 
 <section class="response-panel" aria-label="Response">
   <div class="response-heading"><h2>Response</h2><div class="response-stats"><span class="status" class:bad={response.status >= 400}>{response.status}</span><span>{response.elapsedMs} ms</span><span>{size(response.bodyBytes)}</span></div></div>
-  <Tabs.Root bind:value={tab} class="min-h-0 flex-1 gap-0"><Tabs.List variant="line" aria-label="Response sections" class="response-tabs w-full justify-start border-b border-border"><Tabs.Trigger class="flex-none px-3" value="body">Body</Tabs.Trigger><Tabs.Trigger class="flex-none px-3" value="headers">Headers{#if response.headers.length}<span class="section-count">{response.headers.length}</span>{/if}</Tabs.Trigger></Tabs.List>
+  <Tabs.Root bind:value={tab} class="min-h-0 flex-1 gap-0"><Tabs.List variant="line" aria-label="Response sections" class="response-tabs w-full justify-start border-b border-border"><Tabs.Trigger class="flex-none px-3" value="body">Body</Tabs.Trigger><Tabs.Trigger class="flex-none px-3" value="headers">Headers{#if response.headers.length}<span class="section-count">{response.headers.length}</span>{/if}</Tabs.Trigger>{#if response.assertions?.length}<Tabs.Trigger class="flex-none px-3" value="tests">Tests<span class="section-count">{response.assertions.filter(check => check.status === 'passed').length}/{response.assertions.length}</span></Tabs.Trigger>{/if}</Tabs.List>
     <Tabs.Content value="body" class="response-content response-body-content">
       <div class="response-body-toolbar">
         <Select.Root type="single" value={displayMode} items={formats} allowDeselect={false} onValueChange={(value) => { mode = value; copied = 0; copyError = ''; }}>
@@ -56,5 +56,14 @@
       {#if !complete}<div class="body-more"><span>{size(offset)} of {size(response.bodyBytes)} loaded{mode === 'pretty' && response.text ? ' · JSON formatting requires the complete body' : ''}</span><Button variant="outline" size="sm" onclick={onloadMore} disabled={chunkLoading}>{chunkLoading ? 'Loading…' : 'Load next 64 KB'}</Button></div>{/if}
     </Tabs.Content>
     <Tabs.Content value="headers" class="response-content">{#if response.headers.length}<Table.Root><Table.Header><Table.Row><Table.Head>Name</Table.Head><Table.Head>Value</Table.Head></Table.Row></Table.Header><Table.Body>{#each response.headers as header}<Table.Row><Table.Cell>{header.name}</Table.Cell><Table.Cell>{header.value}</Table.Cell></Table.Row>{/each}</Table.Body></Table.Root>{:else}<p class="response-body-note">No response headers.</p>{/if}</Tabs.Content>
+    {#if response.assertions?.length}
+      <Tabs.Content value="tests" class="response-content">
+        <Table.Root aria-label="Test results"><Table.Header><Table.Row><Table.Head>Test</Table.Head><Table.Head>Result</Table.Head><Table.Head>Details</Table.Head></Table.Row></Table.Header>
+          <Table.Body>{#each response.assertions as check}
+            <Table.Row><Table.Cell>{check.kind === 'script' ? 'Script test' : 'Assertion'} {check.index}</Table.Cell><Table.Cell><span class="status" class:bad={check.status !== 'passed'}>{check.status === 'passed' ? 'Passed' : check.status === 'failed' ? 'Failed' : 'Error'}</span></Table.Cell><Table.Cell>{check.message}</Table.Cell></Table.Row>
+          {/each}</Table.Body>
+        </Table.Root>
+      </Tabs.Content>
+    {/if}
   </Tabs.Root>
 </section>

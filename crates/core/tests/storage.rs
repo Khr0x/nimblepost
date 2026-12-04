@@ -153,6 +153,76 @@ async fn defaults_preserve_yaml_and_only_allow_the_supported_scope_fields() {
 }
 
 #[tokio::test]
+async fn scoped_request_options_save_without_overwriting_other_http_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = create_collection(temp.path().into(), "API".into(), "api".into())
+        .await
+        .unwrap();
+    fs::write(
+        root.join("opencollection.yml"),
+        "opencollection: '1.0.0'\ninfo: {name: API}\nrequest:\n  settings:\n    http:\n      encodeUrl: true # keep this option\n      timeout: 0\n",
+    )
+    .unwrap();
+    let document = load_defaults(&root, std::path::Path::new(""))
+        .await
+        .unwrap()
+        .document;
+    let http_option = |name, value| edit(&["request", "settings", "http", name], Some(value));
+    for invalid in [
+        http_option("timeout", json!(0)),
+        http_option("timeout", json!(0.5)),
+        http_option("followRedirects", json!("false")),
+        http_option("maxRedirects", json!(21)),
+        http_option("encodeUrl", json!(false)),
+    ] {
+        assert!(
+            document
+                .edited(DocumentKind::Collection, &[invalid])
+                .is_err()
+        );
+    }
+    let edited = document
+        .edited(
+            DocumentKind::Collection,
+            &[
+                http_option("timeout", json!(1500)),
+                http_option("followRedirects", json!(false)),
+                http_option("maxRedirects", json!(20)),
+            ],
+        )
+        .unwrap();
+    let saved = save_document(document, edited).await.unwrap();
+    assert_eq!(
+        saved.value()["request"]["settings"]["http"],
+        json!({"encodeUrl":true,"timeout":1500,"followRedirects":false,"maxRedirects":20})
+    );
+    assert!(
+        saved
+            .original()
+            .contains("encodeUrl: true # keep this option")
+    );
+
+    fs::create_dir(root.join("nested")).unwrap();
+    let folder = std::path::Path::new("nested");
+    create_folder_defaults(
+        root.clone(),
+        folder.into(),
+        vec![
+            http_option("timeout", json!("inherit")),
+            http_option("followRedirects", json!(true)),
+            http_option("maxRedirects", json!(0)),
+        ],
+    )
+    .await
+    .unwrap();
+    let scope = load_defaults(&root, folder).await.unwrap();
+    assert_eq!(
+        scope.document.value()["request"]["settings"]["http"],
+        json!({"timeout":"inherit","followRedirects":true,"maxRedirects":0})
+    );
+}
+
+#[tokio::test]
 async fn missing_folder_defaults_are_explicit_exclusive_and_fenced_to_the_root() {
     let temp = tempfile::tempdir().unwrap();
     let root = create_collection(temp.path().into(), "API".into(), "api".into())
@@ -268,6 +338,36 @@ async fn saving_recovered_copies_keeps_full_configuration_and_never_overwrites_f
             .is_err()
     );
     assert!(!root.join("invalid.yml").exists());
+}
+
+#[test]
+fn rebuilding_a_dense_multiline_draft_keeps_it_under_the_yaml_file_limit() {
+    let mut source = String::from(
+        "info: {name: Lines, type: http}\nhttp:\n method: POST\n url: http://localhost/original\n body:\n  type: text\n  data: |\n",
+    );
+    source.push_str(&"   [\"A\",\"B\"]\n".repeat(575_000));
+    source.push_str(
+        "   Preserve the Unicode separators \u{0085}, \u{2028}, \u{2029}, and embedded \u{feff}.\n",
+    );
+    let original = Document::from_yaml("original.yml", source).unwrap();
+    original.validate(DocumentKind::HttpRequest).unwrap();
+    let exact = original.value().to_string();
+    assert!(exact.len() > 8 * 1024 * 1024);
+    let rebuilt = Document::from_request_draft(
+        "recovered.yml",
+        json!(exact),
+        &[edit(
+            &["http", "url"],
+            Some(json!("http://localhost/edited")),
+        )],
+    )
+    .unwrap();
+    assert!(rebuilt.original().len() < 8 * 1024 * 1024);
+    assert_eq!(rebuilt.value()["http"]["url"], "http://localhost/edited");
+    assert_eq!(
+        rebuilt.value()["http"]["body"],
+        original.value()["http"]["body"]
+    );
 }
 
 #[tokio::test]

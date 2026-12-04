@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use serde_json::{Map, Value};
@@ -11,7 +11,7 @@ use yaml_rust2::{
     scanner::{Scanner, Token, TokenType},
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, bundled};
 
 pub const MAX_YAML_BYTES: usize = 8 * 1024 * 1024;
 
@@ -27,8 +27,9 @@ pub enum DocumentKind {
 #[derive(Clone)]
 pub struct Document {
     pub(crate) path: PathBuf,
-    source: String,
+    pub(crate) source: String,
     pub(crate) value: Value,
+    pub(crate) backing: Option<bundled::Backing>,
 }
 
 static VALIDATORS: LazyLock<BTreeMap<DocumentKind, jsonschema::Validator>> = LazyLock::new(|| {
@@ -45,6 +46,15 @@ static VALIDATORS: LazyLock<BTreeMap<DocumentKind, jsonschema::Validator>> = Laz
     .into_iter()
     .map(|(kind, definition)| {
         let mut selected = schema.clone();
+        selected["$defs"]["Extensions"]["properties"]["nimblepost"] = serde_json::json!({
+            "type": "object",
+            "properties": { "assertions": {
+                "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/Assertion" }
+            }}
+        });
+        // Filesystem folders can carry the same NimblePost extension as collections.
+        selected["$defs"]["Folder"]["properties"]["extensions"] =
+            schema["properties"]["extensions"].clone();
         if let Some(name) = definition {
             // Keep $defs for local references; validate the selected file type.
             selected.as_object_mut().unwrap().remove("properties");
@@ -62,55 +72,7 @@ impl Document {
     pub fn from_yaml(path: impl Into<PathBuf>, source: impl Into<String>) -> Result<Self> {
         let path = path.into();
         let source = source.into();
-        if source.len() > MAX_YAML_BYTES {
-            return Err(Error::config(path, "yaml", "File exceeds 8 MiB"));
-        }
-        // Scan before allocating the tree: reject alias expansion and deep nesting.
-        let mut scanner = Scanner::new(source.chars());
-        let mut depth = 0usize;
-        for Token(_, token) in scanner.by_ref() {
-            match token {
-                TokenType::Anchor(_)
-                | TokenType::Alias(_)
-                | TokenType::Tag(..)
-                | TokenType::TagDirective(..) => {
-                    return Err(Error::config(
-                        path,
-                        "yaml",
-                        "YAML anchors, aliases, and tags are unsupported",
-                    ));
-                }
-                TokenType::VersionDirective(major, minor) if (major, minor) != (1, 2) => {
-                    return Err(Error::config(path, "yaml", "YAML 1.2 is required"));
-                }
-                TokenType::BlockMappingStart
-                | TokenType::BlockSequenceStart
-                | TokenType::FlowMappingStart
-                | TokenType::FlowSequenceStart => {
-                    depth += 1;
-                    if depth > 64 {
-                        return Err(Error::config(path, "yaml", "Maximum depth is 64"));
-                    }
-                }
-                TokenType::BlockEnd | TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => {
-                    depth = depth.saturating_sub(1)
-                }
-                _ => {}
-            }
-        }
-        if let Some(error) = scanner.get_error() {
-            return Err(yaml_error(&path, &error));
-        }
-        let mut docs =
-            YamlLoader::load_from_str(&source).map_err(|error| yaml_error(&path, &error))?;
-        if docs.len() != 1 {
-            return Err(Error::config(
-                path,
-                "yaml",
-                "Exactly one YAML document is required",
-            ));
-        }
-        let value = json_value(docs.remove(0), &path)?;
+        let value = parse_yaml(&path, &source)?;
         if !value.is_object() {
             return Err(Error::config(path, "yaml", "The root must be an object"));
         }
@@ -118,6 +80,7 @@ impl Document {
             path,
             source,
             value,
+            backing: None,
         })
     }
 
@@ -141,6 +104,22 @@ impl Document {
         let source = String::from_utf8(bytes)
             .map_err(|_| Error::config(path, "yaml", "UTF-8 encoding is required"))?;
         Self::from_yaml(path, source)
+    }
+
+    /// Physical file containing this document, including projections of a bundled collection.
+    pub fn file_path(&self) -> &Path {
+        self.backing
+            .as_ref()
+            .map_or(&self.path, |backing| backing.path())
+    }
+
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.path == other.path
+            && match (&self.backing, &other.backing) {
+                (Some(left), Some(right)) => left.same_revision(right),
+                (None, None) => self.source == other.source,
+                _ => false,
+            }
     }
 
     pub fn original(&self) -> &str {
@@ -191,6 +170,57 @@ impl Document {
     }
 }
 
+pub(crate) fn parse_yaml(path: &Path, source: &str) -> Result<Value> {
+    if source.len() > MAX_YAML_BYTES {
+        return Err(Error::config(path, "yaml", "File exceeds 8 MiB"));
+    }
+    // Scan before allocating the tree: reject alias expansion and deep nesting.
+    let mut scanner = Scanner::new(source.chars());
+    let mut depth = 0usize;
+    for Token(_, token) in scanner.by_ref() {
+        match token {
+            TokenType::Anchor(_)
+            | TokenType::Alias(_)
+            | TokenType::Tag(..)
+            | TokenType::TagDirective(..) => {
+                return Err(Error::config(
+                    path,
+                    "yaml",
+                    "YAML anchors, aliases, and tags are unsupported",
+                ));
+            }
+            TokenType::VersionDirective(major, minor) if (major, minor) != (1, 2) => {
+                return Err(Error::config(path, "yaml", "YAML 1.2 is required"));
+            }
+            TokenType::BlockMappingStart
+            | TokenType::BlockSequenceStart
+            | TokenType::FlowMappingStart
+            | TokenType::FlowSequenceStart => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(Error::config(path, "yaml", "Maximum depth is 64"));
+                }
+            }
+            TokenType::BlockEnd | TokenType::FlowMappingEnd | TokenType::FlowSequenceEnd => {
+                depth = depth.saturating_sub(1)
+            }
+            _ => {}
+        }
+    }
+    if let Some(error) = scanner.get_error() {
+        return Err(yaml_error(path, &error));
+    }
+    let mut docs = YamlLoader::load_from_str(source).map_err(|error| yaml_error(path, &error))?;
+    if docs.len() != 1 {
+        return Err(Error::config(
+            path,
+            "yaml",
+            "Exactly one YAML document is required",
+        ));
+    }
+    json_value(docs.remove(0), path)
+}
+
 fn yaml_error(path: &Path, error: &yaml_rust2::scanner::ScanError) -> Error {
     Error::Yaml {
         path: path.into(),
@@ -205,15 +235,11 @@ fn json_value(node: Yaml, path: &Path) -> Result<Value> {
         Yaml::Integer(value) => Value::from(value),
         Yaml::Boolean(value) => Value::Bool(value),
         Yaml::Null => Value::Null,
-        Yaml::Real(value) => Value::Number(
-            value
-                .parse::<f64>()
-                .ok()
-                .and_then(serde_json::Number::from_f64)
-                .ok_or_else(|| {
-                    Error::config(path, "yaml", "Number cannot be represented in JSON")
-                })?,
-        ),
+        Yaml::Real(value) => {
+            Value::Number(crate::json::yaml_number(&value).ok_or_else(|| {
+                Error::config(path, "yaml", "Number cannot be represented in JSON")
+            })?)
+        }
         Yaml::Array(values) => Value::Array(
             values
                 .into_iter()
@@ -246,6 +272,7 @@ pub struct LoadedRequest {
     pub request: Document,
     pub(crate) defaults: Vec<Document>,
     pub(crate) environment: Option<Document>,
+    pub(crate) dotenv: bool,
 }
 
 impl LoadedRequest {
@@ -257,13 +284,19 @@ impl LoadedRequest {
     ) -> Result<Self> {
         request.validate(DocumentKind::HttpRequest)?;
         let root = root.as_ref();
+        let collection = read_collection(root).await?;
+        let environment = match environment {
+            Some(name) if collection.value["bundled"] == true => {
+                Some(bundled::environment(&collection, name)?)
+            }
+            Some(name) => Some(read_filesystem_environment(root, name).await?),
+            None => None,
+        };
         Ok(Self {
             request,
-            defaults: vec![read_collection(root).await?],
-            environment: match environment {
-                Some(name) => Some(load_environment(root, name).await?),
-                None => None,
-            },
+            defaults: vec![collection],
+            environment,
+            dotenv: false,
         })
     }
 
@@ -274,7 +307,16 @@ impl LoadedRequest {
             request,
             defaults: Vec::new(),
             environment: None,
+            dotenv: false,
         })
+    }
+
+    /// Use a validated environment provided by the caller for this execution only.
+    pub fn set_dotenv_environment(&mut self, environment: Document) -> Result<()> {
+        environment.validate(DocumentKind::Environment)?;
+        self.environment = Some(environment);
+        self.dotenv = true;
+        Ok(())
     }
 
     /// Edit only the in-memory execution target. The original YAML is unchanged.
@@ -321,13 +363,33 @@ pub async fn load_request(
         ));
     }
     let collection = read_collection(&root).await?;
+    if collection.value["bundled"] == true {
+        return bundled::load(collection, relative, environment);
+    }
     let mut defaults = vec![collection];
+    defaults.extend(filesystem_folder_defaults(&root, relative.parent()).await?);
+    let request = read_within(&root, relative).await?;
+    request.validate(DocumentKind::HttpRequest)?;
+    let environment = match environment {
+        Some(name) => Some(read_filesystem_environment(&root, name).await?),
+        None => None,
+    };
+    Ok(LoadedRequest {
+        request,
+        defaults,
+        environment,
+        dotenv: false,
+    })
+}
+
+async fn filesystem_folder_defaults(root: &Path, parent: Option<&Path>) -> Result<Vec<Document>> {
+    let mut defaults = vec![];
     let mut folder_path = PathBuf::new();
-    if let Some(parent) = relative.parent() {
+    if let Some(parent) = parent {
         for component in parent.components() {
             folder_path.push(component);
             let metadata = folder_path.join("folder.yml");
-            match read_within(&root, &metadata).await {
+            match read_within(root, &metadata).await {
                 Ok(folder) => {
                     folder.validate(DocumentKind::Folder)?;
                     defaults.push(folder);
@@ -340,17 +402,70 @@ pub async fn load_request(
             }
         }
     }
-    let request = read_within(&root, relative).await?;
-    request.validate(DocumentKind::HttpRequest)?;
-    let environment = match environment {
-        Some(name) => Some(load_environment(&root, name).await?),
-        None => None,
-    };
-    Ok(LoadedRequest {
-        request,
-        defaults,
-        environment,
-    })
+    Ok(defaults)
+}
+
+#[derive(serde::Serialize)]
+pub struct VariableUsage {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct VariableUsages {
+    pub requests: Vec<VariableUsage>,
+    pub skipped: usize,
+}
+
+pub async fn environment_variable_usage(root: &Path, name: &str) -> Result<VariableUsages> {
+    let index = crate::collection_index(root).await?;
+    let collection = read_collection(&index.root).await?;
+    let mut result = VariableUsages::default();
+    let mut folder_defaults = None;
+    for path in index.requests {
+        let entry = if index.bundled {
+            bundled::variable_usage(&collection, Path::new(&path), name)
+        } else {
+            let relative = Path::new(&path);
+            let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+            if folder_defaults
+                .as_ref()
+                .is_none_or(|(cached, _)| cached != parent)
+            {
+                folder_defaults = Some((
+                    parent.to_path_buf(),
+                    filesystem_folder_defaults(&index.root, Some(parent)).await,
+                ));
+            }
+            match &folder_defaults.as_ref().unwrap().1 {
+                Ok(defaults) => read_within(&index.root, relative).await.map(|doc| {
+                    let referenced = doc.value()["info"]["type"] == "http"
+                        && crate::http::referenced_names(
+                            doc.value(),
+                            std::iter::once(collection.value())
+                                .chain(defaults.iter().map(Document::value)),
+                        )
+                        .contains(name);
+                    referenced.then(|| {
+                        doc.value()["info"]["name"]
+                            .as_str()
+                            .unwrap_or("Request")
+                            .to_owned()
+                    })
+                }),
+                Err(_) => {
+                    result.skipped += 1;
+                    continue;
+                }
+            }
+        };
+        match entry {
+            Ok(Some(name)) => result.requests.push(VariableUsage { path, name }),
+            Ok(None) => {}
+            Err(_) => result.skipped += 1,
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
@@ -381,13 +496,14 @@ pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
             return Err(collection.error(key, "Root field is unsupported for execution"));
         }
     }
-    if collection.value["bundled"] == true
-        || nonempty(&collection.value["items"])
+    if collection.value["bundled"] == true {
+        bundled::reject_mixed(root, &collection).await?;
+    } else if nonempty(&collection.value["items"])
         || nonempty(&collection.value["config"]["environments"])
     {
         return Err(collection.error(
             "bundled/items",
-            "Only filesystem collections can be executed. Bundled and mixed layouts are unsupported.",
+            "Inline items and environments require bundled: true",
         ));
     }
     reject_active(
@@ -396,6 +512,55 @@ pub(crate) async fn read_collection(root: &Path) -> Result<Document> {
         &["proxy", "clientCertificates", "protobuf"],
     )?;
     Ok(collection)
+}
+
+/// Read a persisted request by the layout's workspace-relative identifier.
+pub async fn read_collection_request(root: &Path, path: &Path) -> Result<Document> {
+    let collection = read_collection(root).await?;
+    if collection.value["bundled"] == true {
+        bundled::request_document(&collection, path, Arc::from(collection.original()))
+    } else {
+        read_within(root, path).await
+    }
+}
+
+/// Read visible request documents, parsing a bundled collection only once.
+pub async fn visit_collection_requests(
+    root: &Path,
+    paths: &[String],
+    mut visit: impl FnMut(&str, &Document),
+) -> Result<()> {
+    let collection = read_collection(root).await?;
+    let bundled_source: Option<Arc<str>> =
+        (collection.value["bundled"] == true).then(|| Arc::from(collection.original()));
+    for path in paths {
+        let result = if let Some(source) = &bundled_source {
+            bundled::request_document(&collection, Path::new(path), source.clone())
+        } else {
+            read_within(root, Path::new(path)).await
+        };
+        if let Ok(document) = result {
+            visit(path, &document);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_filesystem(root: &Path) -> Result<()> {
+    let collection = read_collection(root).await?;
+    if collection.value["bundled"] == true {
+        return Err(collection.error("bundled", "This operation requires a filesystem collection"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn optional_collection(root: &Path) -> Result<Option<Document>> {
+    let marker = root.join("opencollection.yml");
+    match tokio::fs::symlink_metadata(&marker).await {
+        Ok(_) => read_collection(root).await.map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io(marker, error)),
+    }
 }
 
 pub async fn read_within(root: &Path, relative: &Path) -> Result<Document> {
@@ -491,6 +656,15 @@ pub async fn load_defaults(root: &Path, folder: &Path) -> Result<DefaultsDocumen
 }
 
 pub async fn load_environment(root: &Path, name: &str) -> Result<Document> {
+    if let Some(collection) = optional_collection(root).await?
+        && collection.value["bundled"] == true
+    {
+        return bundled::environment(&collection, name);
+    }
+    read_filesystem_environment(root, name).await
+}
+
+async fn read_filesystem_environment(root: &Path, name: &str) -> Result<Document> {
     let dir = root.join("environments");
     let mut entries = tokio::fs::read_dir(&dir)
         .await

@@ -73,6 +73,16 @@
         dom.setAttribute('aria-label', `Variable ${name}`);
         const title = document.createElement('strong'); title.textContent = `{{${name}}}`;
         const source = document.createElement('small'); source.textContent = origin(variable);
+        if (variable?.scope === 'dotenv') {
+          source.textContent = '.env file';
+          const note = document.createElement('small');
+          note.textContent = 'Edit this value in the .env file.';
+          dom.append(title, source, note);
+          dom.addEventListener('keydown', event => {
+            if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); view.dispatch({ effects: closeHoverTooltips }); view.focus(); }
+          });
+          return { dom, destroy() { if (variableForm === dom) variableForm = null; } };
+        }
         const label = document.createElement('label'); label.textContent = secret ? 'New secret value' : 'Value';
         const input = !secret && /[\r\n]/.test(variable?.value ?? '') ? document.createElement('textarea') : document.createElement('input');
         if (input instanceof HTMLInputElement) input.type = secret ? 'password' : 'text';

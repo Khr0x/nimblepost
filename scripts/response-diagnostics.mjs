@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-export const diagnosticProtocol = 'responses-linux-diagnostic-v2';
+export const diagnosticProtocol = 'responses-linux-diagnostic-v3';
 
 // Read only glibc's aggregate footer; summing heap children would double count it.
 export function parseAllocator(xml) {

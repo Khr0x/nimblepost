@@ -1,6 +1,6 @@
 use base64::Engine;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::Duration,
 };
 
@@ -11,8 +11,10 @@ use reqwest::{
 use serde_json::Value;
 
 use crate::{
-    CancellationToken, Document, DocumentKind, Error, ExecutionContext, LoadedRequest,
-    NetworkError, Result, VariableOrigin, collection::reject_active, environment::Variables,
+    AssertionResult, CancellationToken, Document, DocumentKind, Error, ExecutionContext,
+    LoadedRequest, NetworkError, Result, VariableOrigin,
+    collection::reject_active,
+    environment::{Variables, placeholders},
 };
 
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -30,6 +32,10 @@ pub struct PreparedRequest {
 }
 
 impl PreparedRequest {
+    pub(crate) fn origin(&self) -> String {
+        self.url.origin().ascii_serialization()
+    }
+
     /// Provenance contains no resolved values or secrets.
     pub fn variable_origins(&self) -> &BTreeMap<String, VariableOrigin> {
         &self.origins
@@ -47,20 +53,60 @@ pub struct HttpResponse {
     pub headers: Vec<ResponseHeader>,
     /// Raw bytes; callers choose decoding instead of losing binary data.
     pub body: Vec<u8>,
+    pub assertions: Vec<AssertionResult>,
 }
 
 pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<PreparedRequest> {
+    validate_http(loaded, false, false)?;
+    prepare_http(loaded, &Variables::new(loaded, context)?)
+}
+
+pub(crate) fn validate_http(
+    loaded: &LoadedRequest,
+    allow_scripts: bool,
+    allow_assertions: bool,
+) -> Result<()> {
     let doc = &loaded.request;
     doc.validate(DocumentKind::HttpRequest)?;
     if doc.value["info"]["type"] != "http" {
         return Err(doc.error("info.type", "An HTTP request is required"));
     }
-    reject_active(
-        doc,
-        &doc.value["runtime"],
-        &["scripts", "assertions", "actions"],
-    )?;
-    let variables = Variables::new(loaded, context)?;
+    let runtime = &doc.value["runtime"];
+    if !allow_scripts && crate::collection::nonempty(&runtime["scripts"]) {
+        return Err(doc.error(
+            "runtime.scripts",
+            "Enable request scripts to send this request",
+        ));
+    }
+    if !allow_assertions {
+        reject_active(doc, runtime, &["assertions"])?;
+    }
+    reject_active(doc, runtime, &["actions"])?;
+    for defaults in &loaded.defaults {
+        let scope = &defaults.value["request"];
+        reject_active(defaults, scope, &["metadata"])?;
+        if !allow_scripts && crate::collection::nonempty(&scope["scripts"]) {
+            return Err(defaults.error(
+                "request.scripts",
+                "Enable request scripts to send this request",
+            ));
+        }
+        if !allow_assertions {
+            reject_active(
+                defaults,
+                &defaults.value["extensions"]["nimblepost"],
+                &["assertions"],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_http(
+    loaded: &LoadedRequest,
+    variables: &Variables,
+) -> Result<PreparedRequest> {
+    let doc = &loaded.request;
     let interpolate = |value: &Value, field: &str| -> Result<String> {
         let text = value
             .as_str()
@@ -75,35 +121,15 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         .ok_or_else(|| doc.error("http.method", "HTTP method is required"))?;
     let method = Method::from_bytes(method_text.as_bytes())
         .map_err(|_| doc.error("http.method", "Invalid HTTP method"))?;
-    let url_text = interpolate(&doc.value["http"]["url"], "http.url")?;
-    let mut url =
-        Url::parse(&url_text).map_err(|_| doc.error("http.url", "Invalid absolute URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(doc.error(
-            "http.url",
-            "Only absolute HTTP and HTTPS URLs are supported",
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(doc.error("http.url", "Use http.auth to supply credentials"));
-    }
-    if url.fragment().is_some() {
-        return Err(doc.error("http.url", "Request URLs cannot include fragments"));
-    }
-
+    let mut url = target_url(doc, variables, None)?;
     let mut headers = HeaderMap::new();
     let mut settings = BTreeMap::new();
     let mut auth = None;
     for defaults in &loaded.defaults {
-        reject_active(
-            defaults,
-            &defaults.value["request"],
-            &["scripts", "metadata"],
-        )?;
         merge_headers(
             defaults,
             &defaults.value["request"]["headers"],
-            &variables,
+            variables,
             &mut headers,
         )?;
         merge_settings(
@@ -115,7 +141,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
             auth = Some(candidate);
         }
     }
-    merge_headers(doc, &doc.value["http"]["headers"], &variables, &mut headers)?;
+    merge_headers(doc, &doc.value["http"]["headers"], variables, &mut headers)?;
     merge_settings(&doc.value["settings"], &mut settings);
     let candidate = &doc.value["http"]["auth"];
     if !candidate.is_null() && candidate != "inherit" {
@@ -149,7 +175,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
             }
         };
         let data = interpolate(&raw_body["data"], "http.body.data")?;
-        if raw_body["type"] == "json" && serde_json::from_str::<Value>(&data).is_err() {
+        if raw_body["type"] == "json" && crate::json::JsonReader::parse(data.as_bytes()).is_err() {
             return Err(doc.error("http.body.data", "Invalid JSON after variable substitution"));
         }
         if !headers.contains_key(CONTENT_TYPE) {
@@ -158,7 +184,7 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         body = Some(data.into_bytes());
     }
     if let Some(auth) = auth {
-        apply_auth(doc, auth, &variables, &mut headers, &mut url)?;
+        apply_auth(doc, auth, variables, &mut headers, &mut url)?;
     }
     for omitted in settings
         .get("omitHeaders")
@@ -220,6 +246,141 @@ pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Pre
         max_redirects,
         origins: variables.origins(),
     })
+}
+
+fn target_url(doc: &Document, variables: &Variables, mask: Option<&str>) -> Result<Url> {
+    let text = doc.value["http"]["url"]
+        .as_str()
+        .ok_or_else(|| doc.error("http.url", "A string is required"))?;
+    let url_text = variables
+        .interpolate_with(text, "http.url", mask)
+        .map_err(|error| with_path(error, doc))?;
+    let url = Url::parse(&url_text).map_err(|_| doc.error("http.url", "Invalid absolute URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(doc.error(
+            "http.url",
+            "Only absolute HTTP and HTTPS URLs are supported",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(doc.error("http.url", "Use http.auth to supply credentials"));
+    }
+    if url.fragment().is_some() {
+        return Err(doc.error("http.url", "Request URLs cannot include fragments"));
+    }
+
+    Ok(url)
+}
+
+#[derive(serde::Serialize)]
+pub struct ResolvedVariable {
+    pub name: String,
+    pub value: Option<String>,
+    pub scope: Option<&'static str>,
+    pub path: Option<std::path::PathBuf>,
+    pub secret: bool,
+    pub missing: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestResolution {
+    pub origin: Option<String>,
+    pub destination_issue: Option<String>,
+    pub variables: Vec<ResolvedVariable>,
+}
+
+pub fn resolve_request(
+    loaded: &LoadedRequest,
+    context: &ExecutionContext,
+) -> Result<RequestResolution> {
+    let variables = Variables::new(loaded, context)?;
+    let names = referenced_names(
+        loaded.request.value(),
+        loaded.defaults.iter().map(Document::value),
+    );
+    let (origin, destination_issue) = match target_url(&loaded.request, &variables, None) {
+        Ok(url) => {
+            let origin = url.origin();
+            // A secret used only in the path/query is safe. Never return an origin
+            // whose host, scheme or port depends on a substituted secret.
+            let public = ["nimblepost-redacted", "8021"].into_iter().all(|mask| {
+                target_url(&loaded.request, &variables, Some(mask))
+                    .is_ok_and(|masked| masked.origin() == origin)
+            });
+            if public {
+                (Some(origin.ascii_serialization()), None)
+            } else {
+                (None, Some("The destination depends on a secret.".into()))
+            }
+        }
+        Err(error) => (None, Some(error.to_string())),
+    };
+    Ok(RequestResolution {
+        origin,
+        destination_issue,
+        variables: names
+            .into_iter()
+            .map(|name| variables.preview(name))
+            .collect(),
+    })
+}
+
+pub(crate) fn referenced_names<'a>(
+    request: &Value,
+    defaults: impl IntoIterator<Item = &'a Value>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut add = |value: &Value, field: &str| {
+        if let Some(text) = value.as_str() {
+            for (_, name) in placeholders(text, field).map_while(Result::ok) {
+                if let Some(name) = name {
+                    names.insert(name.into());
+                }
+            }
+        }
+    };
+    let http = &request["http"];
+    add(&http["url"], "http.url");
+    add(&http["body"]["data"], "http.body.data");
+    for row in http["params"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["disabled"] != true && row["type"] == "query")
+    {
+        add(&row["name"], "http.params.name");
+        add(&row["value"], "http.params.value");
+    }
+    let mut auth = &Value::Null;
+    for scope in defaults
+        .into_iter()
+        .map(|doc| &doc["request"])
+        .chain(std::iter::once(http))
+    {
+        for row in scope["headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["disabled"] != true)
+        {
+            add(&row["value"], "headers.value");
+        }
+        let candidate = &scope["auth"];
+        if !candidate.is_null() && candidate != "inherit" {
+            auth = candidate;
+        }
+    }
+    let fields: &[&str] = match auth["type"].as_str() {
+        Some("basic") => &["username", "password"],
+        Some("bearer") => &["token"],
+        Some("apikey") => &["key", "value"],
+        _ => &[],
+    };
+    for field in fields {
+        add(&auth[field], "http.auth");
+    }
+    names
 }
 
 fn with_path(error: Error, doc: &Document) -> Error {
@@ -462,6 +623,7 @@ async fn send(prepared: PreparedRequest) -> Result<HttpResponse> {
         status,
         headers,
         body,
+        assertions: vec![],
     })
 }
 

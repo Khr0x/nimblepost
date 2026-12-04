@@ -138,14 +138,58 @@ to start editing. Its first save asks for a name, collection and destination fol
 
 Choose **Import cURL** in **New request** to turn one HTTP(S)
 cURL command into an editable draft. Review the method, URL, headers and body
-before opening it. Recognized credentials require confirmation to leave them
-out. The command is parsed locally and the draft uses the usual **Save** flow.
+before opening it. Confirm the omission of recognized credential headers.
+Remove credentials from the URL before importing. The command is parsed locally
+and the draft uses the usual **Save** flow.
+
+Choose **Collections → ⋯ → Import → Postman** to migrate a local
+Postman Collection v2.1 JSON file and an optional environment export. Review
+which requests can be imported and select a location for a new collection.
+Unsupported active scripts and settings block the affected requests. Recognized
+credentials become empty secret declarations in an environment. Review the
+source files for other sensitive data before confirming the import.
+When a URL variable can affect the origin, the preview checks that the raw and
+structured destinations agree even when the value is supplied at send time.
+
+Choose **Collections → ⋯ → Import → OpenAPI** to review a local OpenAPI 3.0 or
+3.1 document in JSON or YAML. Select a server and the compatible operations to
+create a new collection. Relative servers require an HTTP(S) origin. Supported
+security schemes and sensitive header or query parameters use empty secret
+declarations. The importer checks composed schemas and blocks sensitive path
+parameters. Local reference files can be read from the source folder.
+
+HTTP requests can include inline `runtime.scripts` with `before-request` and
+`after-response` hooks. Enable **Run scripts** for a send in Desktop or pass
+`--allow-scripts` to `nimblepost run`. Hooks use
+`api.variables.get(name)` and `api.variables.set(name, value)` for public
+string variables in the current execution. After-response hooks read
+`response.status` and `response.bodyBytes`. The runtime limits time and
+memory and exposes no file, network, or process APIs.
+
+Use `runtime.assertions` to check `response.status`, `response.time` (HTTP
+milliseconds), `response.headers.<name>` or `response.body#<JSON Pointer>`.
+Operators are `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains` and
+`exists`. For example, add `{expression: response.status, operator: eq,
+value: "200"}` under `runtime.assertions`. Opt-in `tests` hooks return a
+boolean. Desktop presents the results in **Tests**. CLI includes them in the
+response JSON and exits with code 3 if a test fails. Numeric assertions compare
+decimal values exactly. A numeric operand longer than 1,024 characters or an
+exponent outside ±1,000,000 produces a test error and the same exit code.
 
 To compile the native executable without creating an installer:
 
 ```sh
 npm run desktop:build
 ```
+
+### Bundled collections
+
+Bundle layouts can be opened using **Open collection** on the folder containing
+an OpenCollection 1.0.0 `opencollection.yml` with `bundled: true`. Embedded
+HTTP requests and environments can be edited in place. CLI uses logical paths,
+for example `nimblepost run 00001/00002.yml --collection ./api --env Local`.
+Logical paths refer to item positions. The tree and defaults editor provide
+structural editing for filesystem collections.
 
 ## Try the included example
 
@@ -167,9 +211,11 @@ cargo run -p nimblepost-cli -- run users/list.yml --collection examples/basic-ht
 The CLI executes one request per invocation and prints the response as JSON.
 Ctrl+C cancels execution. It supports repeatable `--var NAME=VALUE` overrides
 and declared secrets supplied through `--secret-env NAME=ENV_VAR` without
-putting the secret value in command-line arguments. HTTP 4xx/5xx responses are
-successful executions (exit code 0); load or transport failures return 1,
-invalid arguments return 2, and cancellation returns 130.
+putting the secret value in command-line arguments. The CLI returns 0 for a
+completed response when all enabled checks pass, including for HTTP 4xx/5xx.
+A failed or errored check returns 3 and preserves the response. Load, hook
+and transport failures return 1, invalid arguments return 2, and cancellation
+returns 130.
 
 To build the CLI binary separately:
 
@@ -221,7 +267,7 @@ package acceptance or performance on every platform.
   a clean working tree and index. Fetch and Push leave local changes in place.
   Use your Git tools to manage remotes, resolve divergence, sign commits, run
   hooks, or work with Git LFS files.
-- Importers, scripts/assertions, collection runners, GraphQL, gRPC and WebSocket
+- Collection runners, GraphQL, gRPC and WebSocket
   support are planned.
 
 ## Repository layout

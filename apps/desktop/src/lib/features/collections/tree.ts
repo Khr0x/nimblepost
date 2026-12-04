@@ -34,7 +34,19 @@ export function treeWindow(length: number, scrollTop: number, height: number) {
   return { start: Math.max(0, Math.floor(top / TREE_ROW_HEIGHT) - TREE_OVERSCAN), end: Math.min(length, Math.ceil((top + height) / TREE_ROW_HEIGHT) + TREE_OVERSCAN) };
 }
 
-export function fileTree(paths: string[], folders: string[] = []): TreeNode[] {
+export function folderLabel(path: string, folderNames: Record<string, string> = {}) {
+  return Object.hasOwn(folderNames, path) ? folderNames[path] : path.slice(path.lastIndexOf('/') + 1);
+}
+
+export function requestFolderLabels(path: string, folderNames: Record<string, string> = {}) {
+  let folder = '';
+  return path.split('/').slice(0, -1).map(segment => {
+    folder = folder ? `${folder}/${segment}` : segment;
+    return folderLabel(folder, folderNames);
+  });
+}
+
+export function fileTree(paths: string[], folders: string[] = [], folderNames: Record<string, string> = {}, bundled = false): TreeNode[] {
   const roots: TreeNode[] = [];
   const index = new Map<string, TreeNode>();
   for (const path of [...folders.map(path => `${path}/`), ...paths]) {
@@ -47,12 +59,19 @@ export function fileTree(paths: string[], folders: string[] = []): TreeNode[] {
       let node = index.get(prefix);
       if (!node) { node = { name, children: [] }; nodes.push(node); index.set(prefix, node); }
       if (i === parts.length - 1 && !path.endsWith('/')) node.path = path;
-      else node.folderPath = prefix;
+      else {
+        node.folderPath = prefix;
+        node.name = folderLabel(prefix, folderNames);
+      }
       nodes = node.children;
     }
   }
   function sort(nodes: TreeNode[]) {
-    nodes.sort((a, b) => Number(!!a.path) - Number(!!b.path) || a.name.localeCompare(b.name));
+    const fileName = (node: TreeNode) => (node.folderPath ?? node.path)?.split('/').pop() ?? node.name;
+    nodes.sort((a, b) => {
+      const folderOrder = bundled ? 0 : Number(!!a.path) - Number(!!b.path);
+      return folderOrder || fileName(a).localeCompare(fileName(b));
+    });
     nodes.forEach(node => sort(node.children));
   }
   sort(roots);

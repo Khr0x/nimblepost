@@ -1,28 +1,52 @@
 //! Shared, headless OpenCollection execution engine.
 #![doc = include_str!("../README.md")]
 
+mod assertions;
+mod bundled;
 mod collection;
+mod collection_import;
+mod credentials;
 mod curl_import;
 mod environment;
 mod error;
 mod history;
 mod http;
+mod json;
+mod scripts;
 mod storage;
 mod workspace;
 
+pub use assertions::AssertionResult;
+pub use bundled::BundledEnvironmentRevision;
 pub use collection::{
-    DefaultsDocument, Document, DocumentKind, LoadedRequest, load_defaults, load_environment,
-    load_request, read_within,
+    DefaultsDocument, Document, DocumentKind, LoadedRequest, VariableUsage, VariableUsages,
+    environment_variable_usage, load_defaults, load_environment, load_request,
+    read_collection_request, read_within, visit_collection_requests,
+};
+pub use collection_import::{
+    CollectionImportPlan as PostmanPlan, CollectionImportPreview as PostmanPreview,
+    ImportError as PostmanImportError,
+};
+pub use collection_import::{
+    CollectionImportPlan, CollectionImportPreview, ImportError as CollectionImportError,
+    OpenApiCatalog, OpenApiSource, preview_postman_import,
 };
 pub use curl_import::{CurlImport, CurlImportError, preview_curl_import};
 pub use environment::{ExecutionContext, VariableOrigin, VariablePreview, inherited_variables};
 pub use error::{Error, NetworkError, Result};
 pub use history::{History, HistoryEntry};
-pub use http::{HttpResponse, PreparedRequest, ResponseHeader, execute, prepare};
+pub use http::{
+    HttpResponse, PreparedRequest, RequestResolution, ResponseHeader, execute, prepare,
+    resolve_request,
+};
+pub use scripts::{run_request, run_request_with_origin};
 pub use storage::{
-    FieldEdit, create_collection, create_environment, create_folder, create_folder_defaults,
-    create_request, create_request_from_draft, create_request_with_edits, delete_request,
-    duplicate_request, rename_folder, rename_request, save_document,
+    FieldEdit, create_collection, create_environment, create_environment_from_keys, create_folder,
+    create_folder_defaults, create_request, create_request_from_draft,
+    create_request_from_draft_with_edits, create_request_with_edits, delete_environment,
+    delete_environment_with_revision, delete_request, duplicate_environment, duplicate_request,
+    export_environment, import_environment, rename_folder, rename_request, save_document,
+    write_environment,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use workspace::{CollectionIndex, RequestInfo, collection_index};

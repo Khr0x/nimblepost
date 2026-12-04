@@ -57,8 +57,11 @@ impl Registry {
             .unwrap()
     }
     pub fn attach(&mut self, collection: CollectionRef) {
+        self.active_mut().active_collection = Some(collection.root.clone());
+        self.register(collection);
+    }
+    pub fn register(&mut self, collection: CollectionRef) {
         let workspace = self.active_mut();
-        workspace.active_collection = Some(collection.root.clone());
         if let Some(existing) = workspace
             .collections
             .iter_mut()

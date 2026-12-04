@@ -5,7 +5,10 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{Document, DocumentKind, collection::MAX_YAML_BYTES};
+use crate::{
+    Document, DocumentKind, collection::MAX_YAML_BYTES, credentials::credential_key,
+    storage::compact_generated_yaml,
+};
 
 const MAX_ARGUMENTS: usize = 2_048;
 type ImportResult<T> = std::result::Result<T, CurlImportError>;
@@ -111,12 +114,21 @@ fn tokenize(source: &str) -> ImportResult<Vec<String>> {
                     word.push(next);
                 }
             }
+            (None, '~') if word.is_none() => {
+                return Err(CurlImportError::unsupported(
+                    argument,
+                    "Quote a leading tilde to use it literally.",
+                ));
+            }
+            (None, '#') if word.is_none() => {
+                return Err(CurlImportError::unsupported(
+                    argument,
+                    "Remove shell comments.",
+                ));
+            }
             (None | Some(Quote::Double), '$' | '`')
-            | (
-                None,
-                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~'
-                | '#',
-            ) => {
+            | (None, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}') =>
+            {
                 return Err(CurlImportError::unsupported(
                     argument,
                     "Use a literal cURL command. Quote literal shell characters and remove expansions or shell operators.",
@@ -187,14 +199,7 @@ fn check_url(raw: &str, argument: usize) -> ImportResult<()> {
     {
         return Err(invalid());
     }
-    if authority.contains('@')
-        || parsed.query_pairs().any(|(name, _)| {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "access_token" | "api_key" | "apikey" | "password" | "token"
-            )
-        })
-    {
+    if authority.contains('@') || parsed.query_pairs().any(|(name, _)| credential_key(&name)) {
         return Err(CurlImportError {
             code: "secret-decision",
             argument: Some(argument),
@@ -237,13 +242,7 @@ fn read_header(
         return Err(invalid());
     }
     match canonical.as_str() {
-        "authorization"
-        | "proxy-authorization"
-        | "cookie"
-        | "api-key"
-        | "x-api-key"
-        | "x-auth-token"
-        | "x-access-token" => omitted.push(argument),
+        name if credential_key(name) => omitted.push(argument),
         "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" => {
             return Err(CurlImportError::unsupported(
                 argument,
@@ -424,7 +423,7 @@ pub fn preview_curl_import(source: &str) -> ImportResult<CurlImport> {
             .map(|(_, value)| value.split(';').next().unwrap().trim().to_ascii_lowercase());
         let kind = match media_type.as_deref() {
             Some(value) if value == "application/json" || value.ends_with("+json") => {
-                if serde_json::from_str::<Value>(data).is_err() {
+                if crate::json::JsonReader::parse(data.as_bytes()).is_err() {
                     return Err(CurlImportError::invalid(
                         argument,
                         "Supply a valid JSON body for the JSON media type.",
@@ -454,13 +453,14 @@ pub fn preview_curl_import(source: &str) -> ImportResult<CurlImport> {
         "http": http,
         "settings": { "followRedirects": false }
     });
-    let source = document.to_string();
+    let mut source = document.to_string();
+    compact_generated_yaml(&mut source, &document);
     if source.len() > MAX_YAML_BYTES {
         return Err(CurlImportError::limit(
             "The imported request exceeds 8 MiB.",
         ));
     }
-    Document::from_yaml("curl-import", source)
+    Document::from_generated_yaml("curl-import".into(), source, &document)
         .and_then(|document| document.validate(DocumentKind::HttpRequest))
         .map_err(|_| {
             CurlImportError::invalid(

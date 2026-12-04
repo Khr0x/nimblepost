@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { stats } from './performance-report.mjs';
-import { responseFixtures, fixtureIdentity } from './response-fixtures.mjs';
+import { responseFixtures, fixtureIdentity, tabFixtures } from './response-fixtures.mjs';
 
-export const responseProtocol = 'responses-linux-v2';
-export const responseAcceptancePolicy = 'alpha-responses-v3';
+export const responseProtocol = 'responses-linux-v3';
+export const responseAcceptancePolicy = 'alpha-responses-v4';
 export const responseLaunchCount = 3;
-export const responsePhases = ['four-responses', 'json', 'copy', 'line', 'copy', 'excess', 'after-cancel', 'closed', 'reset'];
+export const responsePhases = ['four-partial', 'four-responses', 'json', 'copy', 'line', 'copy', 'excess', 'after-cancel', 'closed', 'reset'];
 const actionBudgets = {
   chunk: { p95: 150, max: 250 }, scroll: { p95: 150, max: 250 },
   wrap: { p95: 100, max: 250 },
@@ -33,13 +33,18 @@ function validateFamily(sample) {
   assert.equal(sample.pssBytes, sample.processes.reduce((sum, p) => sum + p.pssBytes, 0));
   assert.equal(sample.rssBytes, sample.processes.reduce((sum, p) => sum + p.rssBytes, 0));
 }
+const knownFixtures = fixtureIdentity(responseFixtures());
+const tabBodies = tabFixtures.map(key => knownFixtures[key]);
+const totalTabBytes = tabBodies.reduce((sum, fixture) => sum + fixture.bytes, 0);
+const largestTabBytes = Math.max(...tabBodies.map(fixture => fixture.bytes));
+const completedFixture = { json: 'json', line: 'line', 'four-responses': tabFixtures.at(-1), 'after-cancel': 'text' };
 export function summarizeResponses(report) {
   assert.equal(report.schemaVersion, 1); assert.equal(report.protocol, responseProtocol); assert.equal(report.status, 'passed');
   assert.equal(report.mode, 'instrumented-release-ephemeral'); assert.equal(report.absoluteTargetsEvaluated, false);
   assert(report.seriesId && /^[a-f0-9]{40}$/.test(report.source.sha) && !report.source.dirty);
   assert(/^[a-f0-9]{64}$/.test(report.binary.sha256));
   assert.equal(report.environment.platform, 'linux'); assert.equal(report.environment.arch, 'x64');
-  assert.deepEqual(report.fixtures, fixtureIdentity(responseFixtures()), 'Unknown fixture recipe');
+  assert.deepEqual(report.fixtures, knownFixtures, 'Unknown fixture recipe');
   assert(report.launches.length === responseLaunchCount && report.launchCount === responseLaunchCount, 'Three complete launches required');
   const interactions = [], cancellations = [], deltas = [], resets = [], byAction = {};
   const failures = [];
@@ -56,9 +61,21 @@ export function summarizeResponses(report) {
       assert.equal(p.index, index); assert.equal(probe.buildSha, report.source.sha);
       assert.equal(probe.debugAssertions, false); assert.equal(probe.inspector, false);
       assert.equal(p.recoveryWarning, '');
-      const capacity = probe.backendMemory.responseCapacity;
-      assert(Number.isInteger(capacity) && capacity >= probe.backendMemory.responseBytes && capacity <= 16 * MiB, 'Receive capacity exceeded the body budget');
-      if (p.name === 'closed' || p.name === 'reset') assert.equal(capacity, 0);
+      const { responseCount, responseBytes, responseCapacity, maxResponseCapacity } = probe.backendMemory;
+      if (p.name === 'four-partial') {
+        // Each fixture advertises Content-Length, so the receive buffer is exactly its size.
+        assert.equal(p.tabs.length, 64);
+        assert.equal(p.error, '');
+        assert.equal(p.bodyBytes, tabBodies.at(-1).bytes);
+        assert.equal(responseCount, tabBodies.length);
+        assert.equal(responseBytes, totalTabBytes);
+        assert.equal(responseCapacity, responseBytes, 'Unexpected aggregate receive capacity');
+        assert.equal(maxResponseCapacity, largestTabBytes);
+        assert(maxResponseCapacity <= 16 * MiB, 'Per-response capacity exceeded the body limit');
+        assert(p.activeOffset > 0 && p.activeOffset < p.bodyBytes, 'Expected an unfinished response');
+      } else {
+        for (const value of [responseCount, responseBytes, responseCapacity, maxResponseCapacity]) assert.equal(value, 0, 'Unexpected retained response');
+      }
       if (index) { assert.equal(p.cycle, Math.floor((index - 1) / responsePhases.length) + 1); assert.equal(p.name, responsePhases[(index - 1) % responsePhases.length]); }
       for (const action of p.actions) {
         assert(Object.hasOwn(actionBudgets, action.name), 'Unknown response action');
@@ -68,6 +85,7 @@ export function summarizeResponses(report) {
         (action.name === 'cancel' ? cancellations : interactions).push(action.durationMs);
       }
       if (p.name === 'copy') {
+        assert.equal(p.kind, responsePhases[(index - 2) % responsePhases.length]);
         assert.deepEqual(p.content, report.fixtures[p.kind]);
         assert.equal(phase.clipboardSha256, p.content.sha256, 'Real clipboard content differs');
         continue;
@@ -77,13 +95,13 @@ export function summarizeResponses(report) {
         assert(sample.afterMarkerMs >= 3000 && (!j || sample.afterMarkerMs - phase.samples[j - 1].afterMarkerMs >= 199));
         validateFamily(sample);
       }
-      if (p.name === 'json' || p.name === 'line' || p.name === 'four-responses' || p.name === 'after-cancel') {
-        assert.deepEqual(p.content, report.fixtures[p.name === 'json' ? 'json' : p.name === 'line' ? 'line' : 'text']);
+      if (Object.hasOwn(completedFixture, p.name)) {
+        assert.deepEqual(p.content, knownFixtures[completedFixture[p.name]]);
         assert.equal(p.activeOffset, p.bodyBytes); assert.equal(p.bodyBytes, p.content.bytes); assert.equal(p.error, '');
       }
       if (p.name === 'four-responses') {
         assert.equal(p.tabs.length, 64); assert.equal(p.cachedBodyChars > 0, true);
-        assert.deepEqual(p.loaded, Array(4).fill(report.fixtures.text));
+        assert.deepEqual(p.loaded, tabBodies);
       }
       if (p.name === 'excess') { assert.match(p.error, /16777216/); assert.equal(p.bodyBytes, 0); assert.equal(probe.backendMemory.responseBytes, 0); }
       if (p.name === 'closed' || p.name === 'reset') {
@@ -95,6 +113,9 @@ export function summarizeResponses(report) {
         launchResets.push(median(phase.samples.map(s => s.pssBytes)));
       }
     }
+    const tabRequests = launch.traffic.filter(t => tabFixtures.includes(t.name));
+    assert.deepEqual(tabRequests.map(t => t.name), Array.from({ length: 3 }, () => tabFixtures).flat());
+    assert(tabRequests.every(t => t.finished && t.closed && t.bytesWritten === knownFixtures[t.name].bytes), 'Incomplete tab fixture transfer');
     const slow = launch.traffic.filter(t => t.name === 'slow');
     assert.equal(slow.length, 3); assert(slow.every(t => t.bytesWritten > 0 && t.bytesWritten < 10 * MiB && t.closed && !t.finished), 'Cancellation was not during transfer');
     assert.equal(launch.traffic.filter(t => t.name === 'excess' && t.bytesWritten > 16 * MiB).length, 3, 'Real streamed excess not observed');
