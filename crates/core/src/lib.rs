@@ -12,6 +12,7 @@ mod error;
 mod history;
 mod http;
 mod json;
+mod response_body;
 mod scripts;
 mod storage;
 mod workspace;
@@ -39,7 +40,8 @@ pub use http::{
     HttpResponse, PreparedRequest, RequestResolution, ResponseHeader, execute, prepare,
     resolve_request,
 };
-pub use scripts::{run_request, run_request_with_origin};
+pub use response_body::ResponseBody;
+pub use scripts::{run_request, run_request_with_origin, run_request_with_reclaimable_body};
 pub use storage::{
     FieldEdit, create_collection, create_environment, create_environment_from_keys, create_folder,
     create_folder_defaults, create_request, create_request_from_draft,

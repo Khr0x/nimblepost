@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{
     AssertionResult, CancellationToken, Document, DocumentKind, Error, ExecutionContext,
-    LoadedRequest, NetworkError, Result, VariableOrigin,
+    LoadedRequest, NetworkError, ResponseBody, Result, VariableOrigin,
     collection::reject_active,
     environment::{Variables, placeholders},
 };
@@ -47,13 +47,30 @@ pub struct ResponseHeader {
     pub value: Vec<u8>,
 }
 
-pub struct HttpResponse {
+pub struct HttpResponse<B = Vec<u8>> {
     pub status: u16,
     /// An array, not a map: duplicate headers and non-UTF-8 values survive.
     pub headers: Vec<ResponseHeader>,
     /// Raw bytes; callers choose decoding instead of losing binary data.
-    pub body: Vec<u8>,
+    pub body: B,
     pub assertions: Vec<AssertionResult>,
+}
+
+impl HttpResponse<ResponseBody> {
+    pub(crate) fn into_heap(self) -> HttpResponse {
+        let Self {
+            status,
+            headers,
+            body,
+            assertions,
+        } = self;
+        HttpResponse {
+            status,
+            headers,
+            body: body.into_vec(),
+            assertions,
+        }
+    }
 }
 
 pub fn prepare(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<PreparedRequest> {
@@ -540,16 +557,26 @@ pub async fn execute(
     prepared: PreparedRequest,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse> {
+    execute_with_buffer(prepared, cancel, false)
+        .await
+        .map(HttpResponse::into_heap)
+}
+
+pub(crate) async fn execute_with_buffer(
+    prepared: PreparedRequest,
+    cancel: &CancellationToken,
+    reclaimable: bool,
+) -> Result<HttpResponse<ResponseBody>> {
     let timeout_ms = prepared.timeout_ms;
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Error::Cancelled),
-        result = tokio::time::timeout(Duration::from_millis(timeout_ms), send(prepared)) =>
+        result = tokio::time::timeout(Duration::from_millis(timeout_ms), send(prepared, reclaimable)) =>
             result.map_err(|_| Error::Timeout { timeout_ms })?,
     }
 }
 
-async fn send(prepared: PreparedRequest) -> Result<HttpResponse> {
+async fn send(prepared: PreparedRequest, reclaimable: bool) -> Result<HttpResponse<ResponseBody>> {
     // Keep redirects on the original origin even with forwardAuthorizationHeader enabled.
     // This also protects credentials in custom headers and query parameters.
     let original = prepared.url.clone();
@@ -598,26 +625,14 @@ async fn send(prepared: PreparedRequest) -> Result<HttpResponse> {
             limit: MAX_RESPONSE_BYTES,
         });
     }
-    // ponytail: bounded in-memory response for the initial engine; add file-backed
-    // streaming before supporting bodies larger than 16 MiB or sending them over IPC.
-    let mut body = Vec::with_capacity(response.content_length().unwrap_or(0) as usize);
+    let mut body = ResponseBody::new(response.content_length().unwrap_or(0) as usize, reclaimable);
     while let Some(chunk) = response.chunk().await.map_err(network_error)? {
         if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
             return Err(Error::BodyTooLarge {
                 limit: MAX_RESPONSE_BYTES,
             });
         }
-        let required = body.len() + chunk.len();
-        if required > body.capacity() {
-            // Vec's automatic doubling may otherwise reserve beyond the body limit.
-            let capacity = body
-                .capacity()
-                .saturating_mul(2)
-                .max(required)
-                .min(MAX_RESPONSE_BYTES);
-            body.reserve_exact(capacity - body.len());
-        }
-        body.extend_from_slice(&chunk);
+        body.append(&chunk);
     }
     Ok(HttpResponse {
         status,

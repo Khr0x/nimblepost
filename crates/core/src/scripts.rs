@@ -9,12 +9,11 @@ use serde_json::{Value, json};
 
 use crate::{
     AssertionResult, CancellationToken, Error, ExecutionContext, HttpResponse, LoadedRequest,
-    Result,
+    ResponseBody, Result,
     assertions::{Assertion, evaluate},
     collection::nonempty,
     environment::Variables,
-    execute,
-    http::{prepare_http, validate_http},
+    http::{execute_with_buffer, prepare_http, validate_http},
 };
 
 const HEAP_BYTES: usize = 8 * 1024 * 1024;
@@ -64,6 +63,46 @@ pub async fn run_request_with_origin(
     approved_origin: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse> {
+    run_request_buffered(
+        loaded,
+        context,
+        allow_scripts,
+        approved_origin,
+        cancel,
+        false,
+    )
+    .await
+    .map(HttpResponse::into_heap)
+}
+
+/// Execute a desktop request with a response body that can be released
+/// independently of the system heap on macOS.
+pub async fn run_request_with_reclaimable_body(
+    loaded: &LoadedRequest,
+    context: &ExecutionContext,
+    allow_scripts: bool,
+    approved_origin: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<HttpResponse<ResponseBody>> {
+    run_request_buffered(
+        loaded,
+        context,
+        allow_scripts,
+        approved_origin,
+        cancel,
+        true,
+    )
+    .await
+}
+
+async fn run_request_buffered(
+    loaded: &LoadedRequest,
+    context: &ExecutionContext,
+    allow_scripts: bool,
+    approved_origin: Option<&str>,
+    cancel: &CancellationToken,
+    reclaimable: bool,
+) -> Result<HttpResponse<ResponseBody>> {
     validate_http(loaded, allow_scripts, true)?;
     let path = loaded.request.path();
     let mut checks = Vec::new();
@@ -129,7 +168,7 @@ pub async fn run_request_with_origin(
         ));
     }
     let started = Instant::now();
-    let mut response = execute(prepared, cancel).await?;
+    let mut response = execute_with_buffer(prepared, cancel, reclaimable).await?;
     let elapsed = started.elapsed().as_millis() as u64;
     response.assertions = evaluate(&checks, &response, elapsed);
     if after.is_empty() && tests.is_empty() {
@@ -152,7 +191,7 @@ pub async fn run_request_with_origin(
     Ok(response)
 }
 
-fn test_response(response: &HttpResponse, mut summary: Value, public: bool) -> Value {
+fn test_response(response: &HttpResponse<ResponseBody>, mut summary: Value, public: bool) -> Value {
     if !public {
         return summary;
     }
