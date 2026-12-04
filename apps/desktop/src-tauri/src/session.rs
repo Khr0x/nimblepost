@@ -73,7 +73,7 @@ impl Inner {
 
 struct ResponseBody {
     tab_id: Option<u64>,
-    bytes: Vec<u8>,
+    bytes: nimblepost_core::ResponseBody,
 }
 
 #[derive(Serialize)]
@@ -1942,7 +1942,7 @@ impl Session {
                 let allow_scripts = input.allow_scripts;
                 let approved_origin = input.approved_origin.clone();
                 let (loaded, context) = self.load_send_input(root, input).await?;
-                nimblepost_core::run_request_with_origin(&loaded, &context, allow_scripts, approved_origin.as_deref(), &token).await
+                nimblepost_core::run_request_with_reclaimable_body(&loaded, &context, allow_scripts, approved_origin.as_deref(), &token).await
             } => result,
         };
         let outcome = match &result {

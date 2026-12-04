@@ -6,7 +6,7 @@ use reqwest::header::HeaderName;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{Document, HttpResponse, Result, json::JsonReader};
+use crate::{Document, HttpResponse, ResponseBody, Result, json::JsonReader};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AssertionResult {
@@ -131,7 +131,7 @@ impl<'a> Assertion<'a> {
 
 pub(crate) fn evaluate(
     checks: &[Assertion<'_>],
-    response: &HttpResponse,
+    response: &HttpResponse<ResponseBody>,
     elapsed_ms: u64,
 ) -> Vec<AssertionResult> {
     let body = checks

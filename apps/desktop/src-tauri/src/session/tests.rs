@@ -2316,6 +2316,7 @@ async fn defaults_revisions_survive_request_rotation_and_release_per_tab() {
 
 #[tokio::test]
 async fn partial_responses_belong_to_their_tabs_until_replaced_or_released() {
+    const BODY_BYTES: usize = 2 * 1024 * 1024 + 7;
     let session = Session::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/report", listener.local_addr().unwrap());
@@ -2324,12 +2325,13 @@ async fn partial_responses_belong_to_their_tabs_until_replaced_or_released() {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
             assert!(socket.read(&mut request).await.unwrap() > 0);
-            let len = CHUNK_BYTES + 7;
             socket
-                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").as_bytes())
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY_BYTES}\r\n\r\n").as_bytes(),
+                )
                 .await
                 .unwrap();
-            socket.write_all(&vec![byte; len]).await.unwrap();
+            socket.write_all(&vec![byte; BODY_BYTES]).await.unwrap();
         }
     });
     let input = |tab_id| SendInput {
@@ -2350,7 +2352,7 @@ async fn partial_responses_belong_to_their_tabs_until_replaced_or_released() {
     let b = session.send(input(2)).await.unwrap();
     let last_chunk = |id| {
         base64::engine::general_purpose::STANDARD
-            .decode(session.read_response(id, CHUNK_BYTES).unwrap())
+            .decode(session.read_response(id, BODY_BYTES - 7).unwrap())
             .unwrap()
     };
     assert_eq!(last_chunk(a.id), [b'A'; 7]);
