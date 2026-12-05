@@ -13,7 +13,7 @@ use crate::{
     assertions::{Assertion, evaluate},
     collection::nonempty,
     environment::Variables,
-    http::{execute_with_buffer, prepare_http, validate_http},
+    http::{execute_with_buffer, prepare_http, sensitive_fields, validate_http},
 };
 
 const HEAP_BYTES: usize = 8 * 1024 * 1024;
@@ -182,7 +182,9 @@ async fn run_request_buffered(
         let input = test_response(
             &response,
             summary,
-            context.secrets.is_empty() && !variables.has_secret_values(),
+            context.secrets.is_empty()
+                && !variables.has_private_values()
+                && sensitive_fields(loaded).next().is_none(),
         );
         response
             .assertions

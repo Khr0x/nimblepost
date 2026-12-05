@@ -319,6 +319,14 @@ pub(crate) async fn read_variable_context(
         .await
 }
 #[tauri::command]
+pub(crate) async fn read_request_sources(
+    path: Option<String>,
+    session: State<'_, Session>,
+) -> Result<Vec<crate::session::DefaultsSource>, String> {
+    session.read_request_sources(path.as_deref()).await
+}
+
+#[tauri::command]
 pub(crate) async fn read_defaults(
     folder: std::path::PathBuf,
     inspect_only: Option<bool>,

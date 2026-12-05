@@ -96,8 +96,12 @@ function renderQueryRow(row: Config) {
   return `${encodeParam(row.name ?? '')}=${encodeParam(value ?? '')}`;
 }
 
+function editableQueryRow(row: Config) {
+  return !row.disabled && row.type === 'query' && !row.sensitive;
+}
+
 export function requestUrlWithParams(url: string, params: Config[] = []) {
-  const entries = params.filter(row => !row.disabled && row.type === 'query').map(renderQueryRow);
+  const entries = params.filter(editableQueryRow).map(renderQueryRow);
   if (!entries.length) return url;
   const { base, query, fragment } = splitUrl(url);
   return `${base}?${[query, ...entries].filter(Boolean).join('&')}${fragment}`;
@@ -121,7 +125,7 @@ export function editRequestUrl(draft: Draft, text: string) {
   const rowsByName = new Map<string, Config[]>();
   const renderedCounts = new Map<string, number>();
   for (const row of rows) {
-    if (row.disabled || row.type !== 'query') continue;
+    if (!editableQueryRow(row)) continue;
     const rendered = renderQueryRow(row).replace(queryTemplate, canonicalTemplate);
     renderedCounts.set(rendered, (renderedCounts.get(rendered) ?? 0) + 1);
     const name = (row.name ?? '').replace(queryTemplate, canonicalTemplate);
@@ -268,9 +272,9 @@ export function editRequestUrl(draft: Draft, text: string) {
     parsed.push({ ...original, type: 'query', name, value: original.value?.type === 'string'
       ? { ...original.value, data: value } : value });
   }
-  // Keep disabled and unsupported rows, including their metadata and relative order.
+  // Rows outside the URL editor keep their values, metadata and relative order.
   let next = 0;
-  const params = rows.flatMap(row => row.disabled || row.type !== 'query' ? [row] : next < parsed.length ? [parsed[next++]] : []);
+  const params = rows.flatMap(row => !editableQueryRow(row) ? [row] : next < parsed.length ? [parsed[next++]] : []);
   params.push(...parsed.slice(next));
   const rawQuery = literalEnd ? fields.slice(0, literalEnd).map(field => field.text).join('&') : query === '' ? '' : undefined;
   const url = joinUrl(base, rawQuery, fragment);

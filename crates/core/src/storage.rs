@@ -308,7 +308,7 @@ fn apply_field_edit(
             "This field cannot be edited in this version",
         ));
     }
-    if let (["request", "settings", "http", field], Some(value)) =
+    if let (["request", "settings", "http", field] | ["settings", field], Some(value)) =
         (fields.as_slice(), edit.value.as_ref())
         && value != "inherit"
     {
@@ -330,20 +330,20 @@ fn apply_field_edit(
     }
     if let Some(value) = edit.value.as_ref() {
         let code = match fields.as_slice() {
-            ["request", "scripts", _] => {
-                if !matches!(
-                    value["type"].as_str(),
-                    Some("before-request" | "after-response")
-                ) {
+            [scope @ ("request" | "runtime"), "scripts", _] => {
+                let hook = value["type"].as_str();
+                if !(matches!(hook, Some("before-request" | "after-response"))
+                    || (*scope == "runtime" && hook == Some("tests")))
+                {
                     return Err(Error::config(
                         path,
-                        "request.scripts",
+                        edit.path.join("."),
                         "Choose an HTTP request script hook",
                     ));
                 }
                 Some(&value["code"])
             }
-            ["request", "scripts", _, "code"] => Some(value),
+            ["request" | "runtime", "scripts", _, "code"] => Some(value),
             _ => None,
         };
         if code.is_some_and(|code| {
@@ -352,7 +352,7 @@ fn apply_field_edit(
         }) {
             return Err(Error::config(
                 path,
-                "request.scripts",
+                edit.path.join("."),
                 "Use script source up to 32 KiB",
             ));
         }
@@ -587,7 +587,7 @@ fn allowed(kind: DocumentKind, fields: &[&str]) -> bool {
         ["request", "headers", rest @ ..]
             if matches!(kind, DocumentKind::Collection | DocumentKind::Folder) =>
         {
-            row_path(rest, &["name", "value", "disabled"])
+            row_path(rest, &["name", "value", "disabled"]) || row_options_path(rest)
         }
         ["request", "auth"]
         | [
@@ -600,6 +600,7 @@ fn allowed(kind: DocumentKind, fields: &[&str]) -> bool {
         {
             row_path(rest, &["name", "value", "disabled"])
                 || matches!(rest, [index, "value", "type" | "data"] if index.parse::<usize>().is_ok())
+                || row_options_path(rest)
         }
         ["info", "name"] | ["http", "method" | "url" | "auth" | "body"]
             if kind == DocumentKind::HttpRequest =>
@@ -613,10 +614,23 @@ fn allowed(kind: DocumentKind, fields: &[&str]) -> bool {
         ] if kind == DocumentKind::HttpRequest => true,
         ["http", "body", "type" | "data"] if kind == DocumentKind::HttpRequest => true,
         ["http", "headers" | "params", rest @ ..] if kind == DocumentKind::HttpRequest => {
-            row_path(rest, &["name", "value", "disabled", "type"])
+            row_path(rest, &["name", "value", "disabled", "type"]) || row_options_path(rest)
+        }
+        ["settings", "timeout" | "followRedirects" | "maxRedirects"]
+            if kind == DocumentKind::HttpRequest =>
+        {
+            true
+        }
+        ["runtime", "scripts", index] | ["runtime", "scripts", index, "code"]
+            if kind == DocumentKind::HttpRequest =>
+        {
+            index.parse::<usize>().is_ok()
+        }
+        ["runtime", "assertions", rest @ ..] if kind == DocumentKind::HttpRequest => {
+            row_path(rest, &["expression", "operator", "value", "disabled"])
         }
         ["runtime", "variables", rest @ ..] if kind == DocumentKind::HttpRequest => {
-            variable_path(rest)
+            variable_path(rest) || row_options_path(rest)
         }
         ["name" | "color"] if kind == DocumentKind::Environment => true,
         ["variables", rest @ ..] if kind == DocumentKind::Environment => {
@@ -637,6 +651,10 @@ fn row_path(path: &[&str], fields: &[&str]) -> bool {
 fn variable_path(path: &[&str]) -> bool {
     row_path(path, &["name", "value", "disabled", "secret", "type"])
         || matches!(path, [index, "value", "type" | "data"] if index.parse::<usize>().is_ok())
+}
+
+fn row_options_path(path: &[&str]) -> bool {
+    matches!(path, [index, "required" | "sensitive" | "description"] | [index, "description", "content"] if index.parse::<usize>().is_ok())
 }
 
 fn change_value(

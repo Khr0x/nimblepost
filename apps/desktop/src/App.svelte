@@ -25,6 +25,7 @@
   import UrlInput from '$lib/features/requests/UrlInput.svelte';
   import { editRequestUrl, requestUrlWithParams } from '$lib/features/requests/request-url';
   import RequestEditor from '$lib/features/requests/RequestEditor.svelte';
+  import { httpOptionPath, invalidHttpOptions } from '$lib/features/requests/http-options';
   import RequestTabs from '$lib/features/requests/RequestTabs.svelte';
   let validationHideResponseView = $state(false);
   import ResponseText from '$lib/features/responses/ResponseText.svelte';
@@ -38,7 +39,7 @@
   import * as Select from '$lib/components/ui/select';
   import * as ContextMenu from '$lib/components/ui/context-menu';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Shield, Sun, Trash2, X } from '@lucide/svelte';
+  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, LockKeyhole, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Shield, Sun, Trash2, X } from '@lucide/svelte';
 
   let { initialAppearance, systemTheme }: { initialAppearance: Appearance; systemTheme: MediaQueryList } = $props();
   let appearance = $state(untrack(() => initialAppearance));
@@ -256,10 +257,13 @@
   let decoder = new TextDecoder();
   let selectionVersion = 0;
   let draft = $state<Draft | null>(null);
-  const displayedUrl = $derived(urlTyping ?? requestUrlWithParams(url, draft?.value.http?.params));
+  const queryRows = $derived(Array.isArray(draft?.value.http?.params) ? draft.value.http.params as Config[] : []);
+  const displayedUrl = $derived(urlTyping ?? requestUrlWithParams(url, queryRows));
+  const hasSensitiveParams = $derived(queryRows.some(row => !row.disabled && row.type === 'query' && row.sensitive === true));
   let bodyEditorReset = $state(0);
   let requestTabs = $state<RequestTab[]>([]);
   let activeRequestTab = $state(0);
+  let requestSection = $state('Params');
   const pendingResponseBodies = new Set<number>();
   async function releaseResponseBody(id: number) {
     if (!pendingResponseBodies.delete(id)) return;
@@ -271,9 +275,6 @@
     const visibleIds = new Set(requestTabs.map(tab => (tab.id === activeRequestTab ? response : tab.response)?.id));
     for (const id of pendingResponseBodies) if (!visibleIds.has(id)) void releaseResponseBody(id);
   });
-  let scriptsForTab = $state<number | null>(null);
-  const canRunScripts = $derived(!!collection || !!draft?.value.runtime?.scripts?.length);
-  $effect(() => { activeRequestTab; draft?.revision; scriptsForTab = null; });
   let nextRequestTab = 0;
   let closingRequestTab = $state<number | null>(null);
   let closeTabError = $state('');
@@ -282,8 +283,11 @@
   const closingTabReadOnly = $derived(workspace?.collections.some(item => item.root === closingTab?.root && (item.readOnly || !!item.warning)) ?? false);
   const untitled = $derived(!!draft && !selected);
   const workbenchOpen = $derived(!home && (!!selected || !!draft || requestTabs.length > 0));
+  $effect(() => { if (!workbenchOpen || !draft) requestSection = 'Params'; });
   const unsavedTabs = $derived(requestTabs.some(item => item.id === activeRequestTab ? !!draft?.edits.length : !!item.draft.edits.length));
   const isEdited = $derived(!!draft?.edits.length);
+  const invalidRequestOptions = $derived(invalidHttpOptions(draft?.value.settings, draft?.edits ?? [], httpOptionPath));
+  const requestOptionsIssue = $derived(invalidRequestOptions[0]?.error ?? '');
   let activeToolId = $state<string | null>(null);
   let envDraft = $state<Draft | null>(null);
   $effect(() => {
@@ -324,15 +328,18 @@
     return () => { current = false; };
   });
   const variables = $derived.by(() => {
-    const rows = new Map((loadedContext === variableContextKey ? inherited : []).map(row => [row.name, row]));
+    const rows = new Map<string, VariablePreview>((loadedContext === variableContextKey ? inherited : []).map(row => [row.name, row]));
     for (const row of Array.isArray(draft?.value.runtime?.variables) ? draft?.value.runtime.variables : []) {
       if (row.disabled || typeof row.name !== 'string' || !/^[\w.-]+$/.test(row.name)) continue;
-      const text = typeof row.value === 'string' ? row.value : row.value?.type === 'string' ? row.value.data : null;
-      rows.set(row.name, { name: row.name, value: row.secret ? null : typeof text === 'string' ? text : null,
-        scope: 'request', path: '', secret: row.secret === true });
+      const text = typeof row.value === 'string' ? row.value : row.value?.data;
+      rows.set(row.name, { name: row.name, value: row.secret || row.sensitive ? null : typeof text === 'string' ? text : null,
+        scope: 'request', path: '', secret: row.secret === true, sensitive: row.sensitive === true });
     }
-    if (baseUrl) rows.set('baseUrl', { name: 'baseUrl', value: rows.get('baseUrl')?.secret ? null : baseUrl,
-      scope: 'runtime', path: '', secret: rows.get('baseUrl')?.secret ?? false });
+    if (baseUrl) {
+      const previous = rows.get('baseUrl');
+      rows.set('baseUrl', { name: 'baseUrl', value: previous?.secret || previous?.sensitive ? null : baseUrl,
+        scope: 'runtime', path: '', secret: previous?.secret ?? false, sensitive: previous?.sensitive });
+    }
     return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name));
   });
 
@@ -818,11 +825,12 @@
     }
     const rows = Array.isArray(draft.value.runtime?.variables) ? draft.value.runtime.variables : [];
     const index = rows.findIndex((row: Config) => row.name === name && !row.disabled);
-    if (index < 0) change(['runtime', 'variables'], [...rows, { name, value: text }]);
-    else change(['runtime', 'variables', String(index), 'value', ...(typeof rows[index].value === 'object' && rows[index].value?.type === 'string' ? ['data'] : [])], text);
+    if (index < 0) change(['runtime', 'variables'], [...rows, { name, value: text, ...(variable?.sensitive ? { sensitive: true } : {}) }]);
+    else change(['runtime', 'variables', String(index), 'value', ...(typeof rows[index].value?.data === 'string' ? ['data'] : [])], text);
   }
   function change(path: string[], value: unknown) {
     if (!draft || updatingWorkspace) return;
+    if (error && error === requestOptionsIssue) error = '';
     if (path[0] === 'http' && ['url', 'params'].includes(path[1])) restoreUrlInput();
     editDraft(draft, path, value); requestName = draft.value.info?.name ?? requestName; method = draft.value.http?.method ?? method; url = draft.value.http?.url ?? url; notice = '';
   }
@@ -860,6 +868,7 @@
   }
   async function saveRequest() {
     if (!draft || busy || loading || urlEditIssue) return false;
+    if (requestOptionsIssue) { error = requestOptionsIssue; return false; }
     if (activeExternalChange) { error = activeExternalChange; return false; }
     finishRequestName();
     if (untitled) {
@@ -1656,6 +1665,7 @@
     try {
       if (creation === 'save-request') {
         if (!draft || !saveCollection) throw new Error('Choose a writable collection to save this request.');
+        if (requestOptionsIssue) throw new Error(requestOptionsIssue);
         const switching = saveRoot !== collection?.root;
         if (switching && (collectionEditorsDirty || requestTabs.some(item => item.path && item.draft.edits.length
           && !(savingExternalCopy && item.id === activeRequestTab)))) {
@@ -1776,7 +1786,7 @@
     return { tabId: activeRequestTab, path: selected || 'Untitled', environment: nextEnvironment || null,
       dotenvId: comparison === undefined ? dotenvId : null, method, url, baseUrl,
       revision: untitled ? undefined : draft.revision, edits: untitled && !draft.sourceDocument ? [] : draft.edits,
-      secrets: supplied, allowScripts: canRunScripts && scriptsForTab === activeRequestTab,
+      secrets: supplied,
       ...(untitled ? { document: draft.sourceDocument ?? draft.value } : {}) };
   }
 
@@ -1784,6 +1794,7 @@
     if (!draft || urlEditIssue || activeToolId || workspaceBusy || chunkLoading || addingEnvironment || creation
       || deletingWorkspace || deletingRequest || protectedSend) return;
     if (activeExternalChange) { error = activeExternalChange; return; }
+    if (requestOptionsIssue) { error = requestOptionsIssue; return; }
     const input = requestInput();
     if (collection && activeEnvironmentProtected) {
       const key = protectionKey(collection.root, environment);
@@ -1810,7 +1821,6 @@
   }
   async function executeSend(input: SendInput) {
     if (!draft) return;
-    scriptsForTab = null;
     busy = true; error = ''; response = null; body = ''; offset = 0; decoder = new TextDecoder();
     stashRequestTab();
     const tab = requestTabs.find(item => item.id === activeRequestTab);
@@ -2002,20 +2012,26 @@
         <div class="request-inputs">
         <div class="request-heading">
           <Breadcrumb.Root class="request-breadcrumb" aria-label="Request path"><Breadcrumb.List class="flex-nowrap">{#if !untitled && collection}<Breadcrumb.Item><span title={collection.name}>{collection.name}</span></Breadcrumb.Item>{#each requestFolderLabels(selected, collection.folderNames) as folder}<Breadcrumb.Separator /><Breadcrumb.Item><span title={folder}>{folder}</span></Breadcrumb.Item>{/each}{:else}<Breadcrumb.Item><span>Draft</span></Breadcrumb.Item>{/if}<Breadcrumb.Separator /><Breadcrumb.Item aria-current="page">{#if requestNameEdit !== null}<Input class="request-name-input" aria-label="Edit request name" value={requestNameEdit} maxlength={128} oninput={(event) => requestNameEdit = event.currentTarget.value} onblur={finishRequestName} onkeydown={requestNameKey} />{:else}<h1 aria-label={requestName || 'Untitled'}><Button variant="ghost" class="request-name-trigger" title={`${requestName || 'Untitled'} · Double-click to rename`} aria-label="Edit request name" disabled={busy || loading || (!untitled && collection?.readOnly)} ondblclick={editRequestName} onkeydown={(event) => { if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); void editRequestName(); } }}>{requestName || 'Untitled'}</Button></h1>{/if}</Breadcrumb.Item></Breadcrumb.List></Breadcrumb.Root>
-          <div class="save-actions">{#if notice && !environmentSaved}<span class="request-save-notice" class:sr-only={iconNotice} role="status" title={notice}>{notice}</span>{/if}{#if !untitled && collection?.readOnly}<span class="request-readonly">Read-only</span>{/if}<Button variant="ghost" size="sm" class="text-[12px] font-normal" title="Save request (⌘ / Ctrl + S)" disabled={busy || loading || !!urlEditIssue || !!activeExternalChange || !draft || (!untitled && ((!isEdited && !requestNameChanged) || collection?.readOnly))} onclick={saveRequest}>{#if requestSaved}<Check class="action-confirmation" aria-hidden="true" />{:else}<Save aria-hidden="true" />{/if}Save</Button>{#if isEdited || requestNameChanged || requestReloaded}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label="Discard changes" title="Discard changes" disabled={busy || loading || requestReloaded} onclick={discard}>{#if requestReloaded}<Check class="action-confirmation" aria-hidden="true" />{:else}<RotateCcw aria-hidden="true" />{/if}</Button>{/if}</div>
+          <div class="save-actions">{#if notice && !environmentSaved}<span class="request-save-notice" class:sr-only={iconNotice} role="status" title={notice}>{notice}</span>{/if}{#if !untitled && collection?.readOnly}<span class="request-readonly">Read-only</span>{/if}<Button variant="ghost" size="sm" class="text-[12px] font-normal" title="Save request (⌘ / Ctrl + S)" disabled={busy || loading || !!urlEditIssue || !!requestOptionsIssue || !!activeExternalChange || !draft || (!untitled && ((!isEdited && !requestNameChanged) || collection?.readOnly))} onclick={saveRequest}>{#if requestSaved}<Check class="action-confirmation" aria-hidden="true" />{:else}<Save aria-hidden="true" />{/if}Save</Button>{#if isEdited || requestNameChanged || requestReloaded}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label="Discard changes" title="Discard changes" disabled={busy || loading || requestReloaded} onclick={discard}>{#if requestReloaded}<Check class="action-confirmation" aria-hidden="true" />{:else}<RotateCcw aria-hidden="true" />{/if}</Button>{/if}</div>
         </div>
         {#if activeExternalChange}<div class="error external-change" role="alert"><span>{activeExternalChange}</span><div class="save-actions"><Button variant="outline" size="sm" onclick={discard} disabled={busy || loading}>Reload from disk</Button><Button variant="outline" size="sm" onclick={saveExternalCopy} disabled={busy || loading || !!urlEditIssue}>Save copy</Button></div></div>{/if}
         <form class="request-bar" oninvalidcapture={(event) => reportInvalidField(event, (message) => error = message)} onsubmit={(e) => { e.preventDefault(); void send(); }}>
           <div class="request-target">
           <Select.Root type="single" value={method} items={methodOptions} allowDeselect={false} disabled={busy || loading} onValueChange={(value) => change(['http', 'method'], value)}><Select.Trigger class="request-method-select" aria-label="HTTP method" data-method={method.toUpperCase()}><Select.Value class="http-method" data-method={method.toUpperCase()} /></Select.Trigger><Select.Content align="start">{#each methodOptions as option}<Select.Item value={option.value} label={option.label}><span class="http-method" data-method={option.value.toUpperCase()}>{option.label}</span></Select.Item>{/each}</Select.Content></Select.Root>
           <UrlInput value={displayedUrl} {variables} onvariableedit={editVariable} disabled={busy || loading} onchange={changeRequestUrl} onblur={() => { if (!urlEditIssue) urlTyping = null; }} />
+          {#if hasSensitiveParams}
+            <Button type="button" variant="ghost" size="icon-sm" class="mr-1 size-7 shrink-0 text-muted-foreground"
+              aria-label="View sensitive parameters" title="Sensitive parameters · View in Params" onclick={() => requestSection = 'Params'}>
+              <LockKeyhole aria-hidden="true" />
+            </Button>
+          {/if}
           </div>
           {#if busy}
             <Button type="button" variant="secondary" size="lg" onclick={cancel}><LoaderCircle class="animate-spin" aria-hidden="true" />Cancel</Button>
           {:else}
             <div class="request-send-actions">
               <Button type="submit" size="lg" class={updatingWorkspace && !chunkLoading && !activeExternalChange ? 'request-send-updating' : undefined}
-                disabled={loading || chunkLoading || !!urlEditIssue || !!activeExternalChange}><Send aria-hidden="true" />Send</Button>
+                disabled={loading || chunkLoading || !!urlEditIssue || !!requestOptionsIssue || !!activeExternalChange}><Send aria-hidden="true" />Send</Button>
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger type="button" bind:ref={sendMenuTrigger} class={buttonVariants({ size: 'lg', class: 'request-send-menu' })}
                   aria-label="Send options" title="Send options" disabled={!draft || workspaceBusy || !!urlEditIssue || !!activeExternalChange}>
@@ -2023,10 +2039,6 @@
                 </DropdownMenu.Trigger>
                 <DropdownMenu.Content class="tree-menu request-send-options motion-reduce:animate-none" align="end" sideOffset={6}>
                   <DropdownMenu.Item class="tree-menu-item" onSelect={() => resolutionOpen = !resolutionOpen}>{requestPreviewTitle}</DropdownMenu.Item>
-                  {#if canRunScripts}
-                    <DropdownMenu.CheckboxItem class="tree-menu-item" closeOnSelect checked={scriptsForTab === activeRequestTab}
-                      onCheckedChange={(enabled) => scriptsForTab = enabled ? activeRequestTab : null}>Run scripts on next send</DropdownMenu.CheckboxItem>
-                  {/if}
                 </DropdownMenu.Content>
               </DropdownMenu.Root>
             </div>
@@ -2035,11 +2047,19 @@
         {#if urlEditIssue}<div class="error external-change" role="alert"><span>{urlEditIssue}</span><Button variant="outline" size="sm" onclick={restoreUrlInput}>Restore URL</Button></div>{/if}
         {#if error}<div class="error" role="alert">{error}</div>{/if}
         {#if draft?.diagnostics.length}<div class="error">{draft.diagnostics.join('\n')} · Incompatible fields are retained; execution may be blocked.</div>{/if}
-        {#if draft}<RequestEditor value={draft.value} requestId={activeRequestTab} {bodyEditorReset} disabled={workspaceBusy && !updatingWorkspace} inert={updatingWorkspace} onedit={change}
+        {#if requestOptionsIssue && error !== requestOptionsIssue}<p class="error" role="alert">{requestOptionsIssue}</p>{/if}
+        {#if draft}<RequestEditor value={draft.value} requestId={activeRequestTab} bind:tab={requestSection} {bodyEditorReset} disabled={workspaceBusy && !updatingWorkspace} inert={updatingWorkspace} onedit={change}
           {variables} {variableIssue} variablesLoading={!variableIssue && loadedContext !== variableContextKey} providedSecrets={providedRequestSecrets}
+          sourceRoot={collection?.root ?? null} requestPath={selected}
+          sourceVersion={variableContextVersion} visible={!activeToolId} invalidOptions={invalidRequestOptions}
           onvariableedit={editVariable} />{/if}
         {#if response?.historyWarning}<div class="error">HTTP completed; history could not be saved: {response.historyWarning}</div>{/if}
         </div>
+        {#snippet responseHistory()}
+          <Button variant="ghost" size="xs" class="text-muted-foreground" disabled={workspaceBusy || chunkLoading} onclick={openHistory}>
+            <History aria-hidden="true" />History
+          </Button>
+        {/snippet}
         {#if response && !(import.meta.env.VITE_NATIVE_VALIDATION === '1' && validationHideResponseView)}
           <div id="response-pane" class="response-pane" style:height={`${visibleResponseHeight}px`}>
             <Separator class="response-resizer" decorative={false} orientation="horizontal" tabindex={0} aria-label="Resize response panel" aria-orientation="horizontal" aria-controls="response-pane" aria-valuemin={responseMinHeight(responseAreaHeight)} aria-valuemax={responseMaxHeight(responseAreaHeight)} aria-valuenow={visibleResponseHeight} aria-valuetext={`${visibleResponseHeight} pixels`} title="Drag to resize · Double-click to reset" onpointerdown={startResponseResize} onpointermove={resizeResponse} onpointerup={finishResponseResize} onpointercancel={finishResponseResize} onlostpointercapture={finishResponseResize} onkeydown={responseResizeKey} ondblclick={resetResponseHeight} />
@@ -2047,10 +2067,10 @@
               {#await import('$lib/features/responses/ResponsePanel.svelte')}
                 <p class="response-body-note" role="status">Loading response view…</p>
               {:then panel}
-                <panel.default {response} {body} {offset} {chunkLoading} onloadMore={loadMore} />
+                <panel.default {response} {body} {offset} {chunkLoading} onloadMore={loadMore} headingAction={responseHistory} showTests={requestSection === 'Tests'} />
               {:catch}
                 <section class="response-panel" aria-label="Response">
-                  <div class="response-heading"><h2>Response</h2><div class="response-stats"><span class="status" class:bad={response.status >= 400}>{response.status}</span><span>{response.elapsedMs} ms</span><span>{size(response.bodyBytes)}</span></div></div>
+                  <div class="response-heading"><div class="response-heading-actions"><h2>Response</h2>{@render responseHistory()}</div><div class="response-stats"><span class="status" class:bad={response.status >= 400}>{response.status}</span><span>{response.elapsedMs} ms</span><span>{size(response.bodyBytes)}</span></div></div>
                   <div class="response-content response-body-content response-fallback">
                     <p class="response-body-note" role="alert">The response view could not be loaded. Showing the original body and headers.</p>
                     <ResponseText text={body || (response.bodyBytes === 0 ? '(empty body)' : 'Loading body…')} />
@@ -2061,6 +2081,10 @@
               {/await}
             {/key}
           </div>
+        {:else if draft && !response}
+          <section class="response-empty" aria-label="Response">
+            <div class="response-heading"><div class="response-heading-actions"><h2>Response</h2>{@render responseHistory()}</div></div>
+          </section>
         {/if}
         </div>
         {#if resolutionOpen && draft}
@@ -2133,7 +2157,6 @@
               id={tab.id} {collection} folder={tab.folder} disabled={busy || loading || gitOperating || chunkLoading}
               onenvironments={() => { void manageEnvironment(); }}
               onsaved={async () => {
-                scriptsForTab = null;
                 await refreshDescendantDefaults(tab.folder, defaultsTabs);
                 variableContextVersion++;
               }} />

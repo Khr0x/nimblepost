@@ -68,8 +68,8 @@ read-only. Request URLs may contain variables such as `{{baseUrl}}/users`.
 
 Use **Open collection** to select the folder containing `opencollection.yml`.
 With `bundled: true`, the tree follows the YAML item order. Edits to existing
-requests and environments are saved in that file. Open a request, enable
-**Run scripts on next send** from the **Send** menu if it uses inline hooks, then click **Send**. Inspect **Body**,
+requests and environments are saved in that file. Open a request and click
+**Send** to run it with its JavaScript hooks and tests. Inspect **Body**,
 **Headers** and, when checks ran, **Tests**.
 
 Use the **Workspace** menu in the navigation bar to switch between local
@@ -413,9 +413,9 @@ description and documentation, plus the collection version and access to
 and redirect policy for requests in that scope. Leave numeric fields blank or
 choose **Inherit** to use the parent setting. **Sources** identifies the file
 you are editing and its inherited sources.
-**Scripts** adds shared hooks before the request or after the response. Enable
-**Run scripts on next send** in Send options, or use CLI `--allow-scripts`.
-Hooks in each phase run from collection to folder to request. **Tests** adds
+**Scripts** adds shared hooks before the request or after the response. On
+**Send**, hooks in each phase run from collection to folder to request. The
+CLI uses `--allow-scripts`. **Tests** adds
 declarative assertions to the same scopes. Use expressions such as
 `response.status` and `response.headers.content-type`. Shared assertions
 appear alongside the request's own results.

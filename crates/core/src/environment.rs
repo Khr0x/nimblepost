@@ -18,7 +18,7 @@ pub struct VariableOrigin {
     pub secret: bool,
 }
 
-/// Editor metadata. Secret values never leave the execution context.
+/// Editor metadata. Private values never leave the execution context in previews.
 #[derive(serde::Serialize)]
 pub struct VariablePreview {
     pub name: String,
@@ -26,6 +26,7 @@ pub struct VariablePreview {
     pub scope: &'static str,
     pub path: PathBuf,
     pub secret: bool,
+    pub sensitive: bool,
 }
 
 pub fn inherited_variables(loaded: &LoadedRequest) -> Result<Vec<VariablePreview>> {
@@ -34,10 +35,15 @@ pub fn inherited_variables(loaded: &LoadedRequest) -> Result<Vec<VariablePreview
         .into_iter()
         .map(|(name, variable)| VariablePreview {
             name,
-            value: variable.value,
+            value: if variable.redacted() {
+                None
+            } else {
+                variable.value
+            },
             scope: variable.origin.scope,
             path: variable.origin.path,
             secret: variable.origin.secret,
+            sensitive: variable.sensitive,
         })
         .collect())
 }
@@ -45,6 +51,13 @@ pub fn inherited_variables(loaded: &LoadedRequest) -> Result<Vec<VariablePreview
 struct Variable {
     value: Option<String>,
     origin: VariableOrigin,
+    sensitive: bool,
+}
+
+impl Variable {
+    fn redacted(&self) -> bool {
+        self.origin.secret || self.sensitive
+    }
 }
 
 pub(crate) struct Variables {
@@ -52,16 +65,16 @@ pub(crate) struct Variables {
 }
 
 impl Variables {
-    pub(crate) fn has_secret_values(&self) -> bool {
+    pub(crate) fn has_private_values(&self) -> bool {
         self.values
             .values()
-            .any(|variable| variable.origin.secret && variable.value.is_some())
+            .any(|variable| variable.redacted() && variable.value.is_some())
     }
 
     pub(crate) fn public_values(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values
             .iter()
-            .filter(|(_, variable)| !variable.origin.secret)
+            .filter(|(_, variable)| !variable.redacted())
             .filter_map(|(name, variable)| Some((name.as_str(), variable.value.as_deref()?)))
     }
 
@@ -73,12 +86,12 @@ impl Variables {
     ) -> Result<()> {
         for (name, value) in writes {
             if validate_name(&name).is_err()
-                || self.values.get(&name).is_some_and(|v| v.origin.secret)
+                || self.values.get(&name).is_some_and(Variable::redacted)
             {
                 return Err(Error::config(
                     path,
                     "runtime.scripts",
-                    "Script cannot set an invalid variable name or a secret",
+                    "Script cannot set an invalid variable name or a private variable",
                 ));
             }
             if persist {
@@ -86,6 +99,7 @@ impl Variables {
                     name,
                     Variable {
                         value: Some(value),
+                        sensitive: false,
                         origin: VariableOrigin {
                             scope: "script",
                             path: path.into(),
@@ -109,12 +123,15 @@ impl Variables {
         for (name, value) in &context.overrides {
             validate_name(name)
                 .map_err(|_| loaded.request.error("overrides", "Invalid variable name"))?;
-            let secret = resolver.values.get(name).is_some_and(|v| v.origin.secret)
-                || context.secrets.contains_key(name);
+            let previous = resolver.values.get(name);
+            let secret =
+                previous.is_some_and(|v| v.origin.secret) || context.secrets.contains_key(name);
+            let sensitive = previous.is_some_and(|v| v.sensitive);
             resolver.values.insert(
                 name.clone(),
                 Variable {
                     value: Some(value.clone()),
+                    sensitive,
                     origin: VariableOrigin {
                         scope: "runtime",
                         path: loaded.request.path.clone(),
@@ -124,6 +141,34 @@ impl Variables {
             );
         }
         Ok(resolver)
+    }
+
+    pub(crate) fn validate_request(&self, loaded: &LoadedRequest) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        let scopes = std::iter::once((&loaded.request, "runtime"))
+            .chain(loaded.defaults.iter().rev().map(|doc| (doc, "request")));
+        for (doc, scope) in scopes {
+            let rows = doc.value[scope]["variables"].as_array();
+            for item in rows.into_iter().flatten() {
+                let Some(name) = item["name"].as_str() else {
+                    continue;
+                };
+                if item["disabled"] == true || !seen.insert(name) {
+                    continue;
+                }
+                let value = self.values.get(name).and_then(|item| item.value.as_deref());
+                let Some(value) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+                    if item["required"] == true {
+                        return Err(missing(name, &format!("{scope}.variables")));
+                    }
+                    continue;
+                };
+                if let Some(message) = variable_type_error(item["value"]["type"].as_str(), value) {
+                    return Err(doc.error(&format!("{scope}.variables.{name}"), message));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn inherited(loaded: &LoadedRequest, context: &ExecutionContext) -> Result<Self> {
@@ -167,6 +212,7 @@ impl Variables {
         context: &ExecutionContext,
     ) -> Result<()> {
         let mut seen = BTreeSet::new();
+        let from_environment = matches!(scope, "environment" | "dotenv");
         for item in variables.as_array().into_iter().flatten() {
             if item["disabled"] == true {
                 continue;
@@ -188,9 +234,17 @@ impl Variables {
                     return Err(doc.error("variables.type", "Only string secrets are supported"));
                 }
                 context.secrets.get(name).cloned()
+            } else if !from_environment && item.get("value").is_none() {
+                None
             } else if let Some(value) = item["value"].as_str() {
                 Some(value.to_owned())
-            } else if item["value"]["type"] == "string" {
+            } else if item["value"]["type"] == "string"
+                || (!from_environment
+                    && matches!(
+                        item["value"]["type"].as_str(),
+                        Some("number" | "boolean" | "object" | "null")
+                    ))
+            {
                 Some(
                     item["value"]["data"]
                         .as_str()
@@ -198,15 +252,15 @@ impl Variables {
                         .to_owned(),
                 )
             } else {
-                return Err(doc.error(
-                    "variables.value",
-                    "Only string values without variants are supported",
-                ));
+                return Err(doc.error("variables.value", "Unsupported variable value"));
             };
+            let sensitive = item["sensitive"] == true
+                || (from_environment && self.values.get(name).is_some_and(|value| value.sensitive));
             self.values.insert(
                 name.to_owned(),
                 Variable {
                     value,
+                    sensitive,
                     origin: VariableOrigin {
                         scope,
                         path: doc.path.clone(),
@@ -234,7 +288,7 @@ impl Variables {
             output.push_str(prefix);
             let Some(name) = name else { continue };
             let variable = self.values.get(name).ok_or_else(|| missing(name, field))?;
-            let value = if variable.origin.secret && mask.is_some() {
+            let value = if variable.redacted() && mask.is_some() {
                 mask
             } else {
                 variable.value.as_deref()
@@ -257,11 +311,20 @@ impl Variables {
         let secret = variable.is_some_and(|v| v.origin.secret);
         crate::http::ResolvedVariable {
             name,
-            value: variable.filter(|_| !secret).and_then(|v| v.value.clone()),
+            value: variable
+                .filter(|v| !v.redacted())
+                .and_then(|v| v.value.clone()),
             scope: variable.map(|v| v.origin.scope),
             path: variable.map(|v| v.origin.path.clone()),
             secret,
+            sensitive: variable.is_some_and(|v| v.sensitive),
             missing: variable.is_none_or(|v| v.value.is_none()),
+        }
+    }
+
+    pub(crate) fn mask_for_preview(&mut self, name: &str) {
+        if let Some(variable) = self.values.get_mut(name) {
+            variable.sensitive = true;
         }
     }
 
@@ -271,6 +334,21 @@ impl Variables {
             .map(|(name, v)| (name.clone(), v.origin.clone()))
             .collect()
     }
+}
+
+fn variable_type_error(kind: Option<&str>, value: &str) -> Option<&'static str> {
+    Some(match kind {
+        Some("number") if !value.parse::<f64>().is_ok_and(f64::is_finite) => "Enter a number",
+        Some("boolean") if !matches!(value, "true" | "false") => "Enter true or false",
+        Some("object")
+            if !serde_json::from_str::<Value>(value)
+                .is_ok_and(|value| value.is_object() || value.is_array()) =>
+        {
+            "Enter a JSON object or array"
+        }
+        Some("null") if value != "null" => "Enter null",
+        _ => return None,
+    })
 }
 
 fn missing(name: &str, field: &str) -> Error {

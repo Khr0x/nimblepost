@@ -229,6 +229,144 @@ fn missing_malformed_recursive_and_duplicate_variables_fail_before_network() {
 }
 
 #[test]
+fn request_variable_options_validate_and_restrict_preview_values() {
+    let yaml = basic_yaml(
+        "runtime:\n  variables:\n    - name: size\n      value: {type: 'number', data: '42'}\n      required: true\n      sensitive: true\n",
+    )
+    .replace("/users", "/users/{{size}}");
+    let context = context("http://localhost");
+    let loaded = request(&yaml);
+    assert!(prepare(&loaded, &context).is_ok());
+    let preview = nimblepost_core::resolve_request(&loaded, &context).unwrap();
+    assert_eq!(preview.origin.as_deref(), Some("http://localhost"));
+    let size = preview
+        .variables
+        .iter()
+        .find(|row| row.name == "size")
+        .unwrap();
+    assert!(size.sensitive && !size.secret && !size.missing && size.value.is_none());
+
+    for (kind, invalid, expected) in [
+        ("number", "not-for-output", "Enter a number"),
+        ("boolean", "yes", "Enter true or false"),
+        ("object", "42", "Enter a JSON object or array"),
+        ("null", "0", "Enter null"),
+    ] {
+        let invalid_yaml = yaml.replace("number", kind).replace("42", invalid);
+        let error = prepare(&request(&invalid_yaml), &context).err().unwrap();
+        assert!(error.to_string().contains(expected));
+        assert!(!error.to_string().contains("not-for-output"));
+    }
+    let empty = yaml.replace("42", "   ");
+    assert!(
+        matches!(prepare(&request(&empty), &context), Err(Error::MissingVariable { name, .. }) if name == "size")
+    );
+    let disabled = empty.replace("required: true", "required: true\n      disabled: true");
+    assert!(prepare(&request(&disabled.replace("/{{size}}", "")), &context).is_ok());
+}
+
+#[tokio::test]
+async fn request_header_options_validate_resolved_text_and_mask_its_preview() {
+    let mut peer = server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", Stall::None).await;
+    let yaml = basic_yaml("").replace(
+        "/users'\n",
+        "/users'\n  headers:\n    - {name: X-Trace-Label, value: '{{label}}', required: true, sensitive: true, description: Trace}\n",
+    );
+    let mut context = context(&peer.url);
+    let loaded = request(&yaml);
+    assert!(
+        matches!(prepare(&loaded, &context), Err(Error::MissingVariable { name, field })
+        if name == "label" && field.contains("X-Trace-Label"))
+    );
+    context.overrides.insert("label".into(), "  ".into());
+    assert!(
+        matches!(prepare(&loaded, &context), Err(Error::Config { field, message, .. })
+        if field.contains("X-Trace-Label") && message == "A value is required")
+    );
+    let disabled = request(&yaml.replace("required: true", "required: true, disabled: true"));
+    assert!(prepare(&disabled, &context).is_ok());
+
+    context
+        .overrides
+        .insert("label".into(), "fixture-only".into());
+    let preview = nimblepost_core::resolve_request(&loaded, &context).unwrap();
+    let label = preview
+        .variables
+        .iter()
+        .find(|row| row.name == "label")
+        .unwrap();
+    assert!(label.sensitive && !label.missing && label.value.is_none());
+    let response = execute(
+        prepare(&loaded, &context).unwrap(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status, 200);
+    let sent = (&mut peer.received).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&sent)
+            .to_lowercase()
+            .contains("x-trace-label: fixture-only")
+    );
+}
+
+#[test]
+fn required_query_param_names_errors_without_resolved_values() {
+    let yaml = basic_yaml("").replace(
+        "/users'\n",
+        "/users'\n  params:\n    - {name: trace, type: query, value: '{{label}}', required: true, sensitive: true}\n",
+    );
+    let mut context = context("http://localhost");
+    let loaded = request(&yaml);
+    assert!(
+        matches!(prepare(&loaded, &context), Err(Error::MissingVariable { name, field })
+        if name == "label" && field == "http.params.trace.value")
+    );
+    context.overrides.insert("label".into(), "  ".into());
+    assert!(
+        matches!(prepare(&loaded, &context), Err(Error::Config { field, message, .. })
+        if field == "http.params.trace.value" && message == "A value is required")
+    );
+    let disabled = request(&yaml.replace("required: true", "required: true, disabled: true"));
+    assert!(prepare(&disabled, &context).is_ok());
+}
+
+#[tokio::test]
+async fn sensitive_query_value_is_sent_but_masked_in_preview_and_test_scripts() {
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    let mut peer = server(reply, Stall::None).await;
+    let yaml = basic_yaml(
+        "runtime:\n  scripts:\n    - type: tests\n      code: 'return response.status === 200 && response.headers === undefined && response.json === undefined;'\n",
+    ).replace(
+        "/users'\n",
+        "/users'\n  params:\n    - {name: trace, type: query, value: '{{label}}', sensitive: true}\n    - {name: trace, type: query, value: 'public'}\n",
+    );
+    let mut context = context(&peer.url);
+    context
+        .overrides
+        .insert("label".into(), "private & value".into());
+    let loaded = request(&yaml);
+    let preview = nimblepost_core::resolve_request(&loaded, &context).unwrap();
+    let label = preview
+        .variables
+        .iter()
+        .find(|row| row.name == "label")
+        .unwrap();
+    assert!(label.sensitive && !label.missing && label.value.is_none());
+    let response = nimblepost_core::run_request(&loaded, &context, true, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.assertions[0].status, "passed");
+    let sent = (&mut peer.received).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&sent)
+            .starts_with("GET /users?trace=private+%26+value&trace=public HTTP/")
+    );
+}
+
+#[test]
 fn unsupported_active_configuration_is_not_silently_ignored() {
     for extra in [
         "runtime:\n  scripts: [{type: before-request, code: 'throw 1'}]",
@@ -237,7 +375,7 @@ fn unsupported_active_configuration_is_not_silently_ignored() {
         "settings: {timeout: 1.5}",
         "settings: {maxRedirects: 21}",
         "settings: {encodeUrl: false}",
-        "runtime:\n  variables: [{name: x, value: {type: number, data: '1'}}]",
+        "runtime:\n  variables: [{name: x, value: [{title: A, value: 'variant'}]}]",
     ] {
         assert!(
             prepare(&request(&basic_yaml(extra)), &context("http://localhost")).is_err(),
@@ -359,6 +497,70 @@ async fn collection_environment_folder_request_and_override_precedence() {
         prepare(&loaded, &override_ctx).unwrap().variable_origins()["baseUrl"].scope,
         "runtime"
     );
+}
+
+#[tokio::test]
+async fn inherited_row_options_validate_effective_headers_and_environment_values() {
+    let mut mock = server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", Stall::None).await;
+    let temp = TempCollection::new();
+    temp.write("opencollection.yml", "opencollection: '1.0.0'\ninfo: {name: Test}\nrequest:\n  variables:\n    - {name: quantity, value: {type: boolean, data: 'ignored'}, required: true}\n    - {name: shared, value: 'safe-fixture', sensitive: true}\n  headers:\n    - {name: X-Shadowed, value: '{{missing}}', required: true, sensitive: true}\n    - {name: X-Collection, value: '{{shared}}', required: true, sensitive: true}\n    - {name: X-Suppressed, value: '', required: true}\n");
+    temp.write("items/folder.yml", "info: {name: Items, type: folder}\nrequest:\n  variables: [{name: quantity, value: {type: number, data: '42'}, required: true, sensitive: true}]\n  headers:\n    - {name: X-Shadowed, value: nearest, required: true}\n    - {name: X-Suppressed, value: '', disabled: true}\n    - {name: X-Folder, value: '{{quantity}}', required: true, sensitive: true}\n");
+    temp.write(
+        "environments/dev.yml",
+        "name: dev\nvariables: [{name: quantity, value: '17'}]\n",
+    );
+    temp.write(
+        "environments/bad.yml",
+        "name: bad\nvariables: [{name: quantity, value: 'invalid'}]\n",
+    );
+    temp.write("items/list.yml", &basic_yaml(""));
+    let context = context(&mock.url);
+
+    let bad = load_request(&temp.0, "items/list.yml", Some("bad"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(prepare(&bad, &context), Err(Error::Config { path, field, message })
+        if path.ends_with("items/folder.yml") && field == "request.variables.quantity" && message == "Enter a number")
+    );
+    let good = load_request(&temp.0, "items/list.yml", Some("dev"))
+        .await
+        .unwrap();
+    let inherited = nimblepost_core::inherited_variables(&good).unwrap();
+    let quantity = inherited.iter().find(|row| row.name == "quantity").unwrap();
+    assert!(quantity.sensitive && quantity.value.is_none() && quantity.scope == "environment");
+    let preview = nimblepost_core::resolve_request(&good, &context).unwrap();
+    assert!(!preview.variables.iter().any(|row| row.name == "missing"));
+    for name in ["quantity", "shared"] {
+        let row = preview
+            .variables
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap();
+        assert!(row.sensitive && row.value.is_none());
+    }
+    let prepared = prepare(&good, &context).unwrap();
+    assert_eq!(
+        execute(prepared, &CancellationToken::new())
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let sent = String::from_utf8((&mut mock.received).await.unwrap()).unwrap();
+    assert!(sent.contains("x-collection: safe-fixture\r\n"));
+    assert!(sent.contains("x-folder: 17\r\n"));
+    assert!(sent.contains("x-shadowed: nearest\r\n"));
+    assert!(!sent.contains("x-suppressed:"));
+
+    temp.write(
+        "items/list.yml",
+        &basic_yaml("runtime:\n  variables: [{name: quantity, value: 'local override'}]\n"),
+    );
+    let overridden = load_request(&temp.0, "items/list.yml", Some("bad"))
+        .await
+        .unwrap();
+    assert!(prepare(&overridden, &context).is_ok());
 }
 
 #[tokio::test]

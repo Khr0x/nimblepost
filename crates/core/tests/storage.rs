@@ -16,6 +16,66 @@ fn edit(path: &[&str], value: Option<serde_json::Value>) -> FieldEdit {
 const SOURCE: &str = "# comentario ajeno\ninfo: {name: Test, type: http}\nhttp:\n  method: GET # conservar inline\n  url: '{{baseUrl}}/users'\n  headers:\n    - name: X-Demo # conservar fila\n      value: 'yes'\n      description: untouched\nforeign: {note: 'keep unknown'}\ndocs: |\n  multilínea ñ\n";
 
 #[tokio::test]
+async fn request_configuration_edits_preserve_yaml_and_validate_settings_and_hooks() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("request.yml");
+    fs::write(&path, SOURCE).unwrap();
+    let document = Document::read(&path).await.unwrap();
+
+    for invalid in [
+        edit(&["settings", "timeout"], Some(json!(0))),
+        edit(&["settings", "followRedirects"], Some(json!("false"))),
+        edit(&["settings", "maxRedirects"], Some(json!(21))),
+        edit(
+            &["runtime", "scripts", "0"],
+            Some(json!({"type": "unknown", "code": "true"})),
+        ),
+        edit(&["runtime", "scripts", "0", "type"], Some(json!("tests"))),
+    ] {
+        assert!(
+            document
+                .edited(DocumentKind::HttpRequest, &[invalid])
+                .is_err()
+        );
+    }
+
+    let edited = document
+        .edited(
+            DocumentKind::HttpRequest,
+            &[
+                edit(&["settings", "timeout"], Some(json!(1250))),
+                edit(&["settings", "followRedirects"], Some(json!(false))),
+                edit(&["settings", "maxRedirects"], Some(json!("inherit"))),
+                edit(
+                    &["runtime", "scripts", "0"],
+                    Some(json!({"type": "tests", "code": ""})),
+                ),
+                edit(&["runtime", "scripts", "0", "code"], Some(json!("true"))),
+                edit(
+                    &["runtime", "assertions", "0"],
+                    Some(
+                        json!({"expression": "response.status", "operator": "eq", "value": "200"}),
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+    let saved = save_document(document, edited).await.unwrap();
+    assert_eq!(
+        saved.value()["settings"],
+        json!({
+            "timeout": 1250, "followRedirects": false, "maxRedirects": "inherit"
+        })
+    );
+    assert_eq!(
+        saved.value()["runtime"]["scripts"][0],
+        json!({"type": "tests", "code": "true"})
+    );
+    assert_eq!(saved.value()["runtime"]["assertions"][0]["value"], "200");
+    assert!(fs::read_to_string(path).unwrap().starts_with(SOURCE));
+}
+
+#[tokio::test]
 async fn saving_and_removing_the_only_query_parameter_restores_the_original_yaml() {
     let temporary = tempfile::tempdir().unwrap();
     let path = temporary.path().canonicalize().unwrap().join("request.yml");
@@ -720,6 +780,162 @@ async fn no_op_preserves_bytes_mtime_and_permissions_and_scalar_edit_preserves_e
             0o640
         );
     }
+}
+
+#[test]
+fn defaults_row_options_round_trip_for_collections_and_folders() {
+    for (kind, prefix) in [
+        (
+            DocumentKind::Collection,
+            "opencollection: '1.0.0'\ninfo: {name: Test}\n",
+        ),
+        (DocumentKind::Folder, "info: {name: Test, type: folder}\n"),
+    ] {
+        let doc = Document::from_yaml("scope.yml", format!("{prefix}request:\n  headers:\n    - {{name: X-Trace, value: '{{{{limit}}}}'}} # keep comment\n  variables:\n    - {{name: limit, value: '7'}}\n")).unwrap();
+        let changed = doc
+            .edited(
+                kind,
+                &[
+                    edit(&["request", "headers", "0", "required"], Some(json!(true))),
+                    edit(&["request", "headers", "0", "sensitive"], Some(json!(true))),
+                    edit(
+                        &["request", "headers", "0", "description"],
+                        Some(json!("Trace label")),
+                    ),
+                    edit(
+                        &["request", "variables", "0", "value"],
+                        Some(json!({"type":"number", "data":"7"})),
+                    ),
+                    edit(
+                        &["request", "variables", "0", "required"],
+                        Some(json!(true)),
+                    ),
+                    edit(
+                        &["request", "variables", "0", "sensitive"],
+                        Some(json!(true)),
+                    ),
+                    edit(
+                        &["request", "variables", "0", "description"],
+                        Some(json!("Maximum")),
+                    ),
+                ],
+            )
+            .unwrap();
+        changed.validate(kind).unwrap();
+        assert!(changed.original().contains("# keep comment"));
+        assert_eq!(
+            changed.value()["request"]["headers"][0],
+            json!({"name":"X-Trace", "value":"{{limit}}", "required":true, "sensitive":true, "description":"Trace label"})
+        );
+        assert_eq!(
+            changed.value()["request"]["variables"][0],
+            json!({"name":"limit", "value":{"type":"number", "data":"7"}, "required":true, "sensitive":true, "description":"Maximum"})
+        );
+    }
+}
+
+#[test]
+fn request_query_options_preserve_the_value_and_description_format() {
+    let source = SOURCE.replace("  headers:\n", "  params:\n    - {name: trace, value: '{{label}}', type: query, description: {type: text/plain, content: Old}}\n  headers:\n");
+    let doc = Document::from_yaml("request.yml", source).unwrap();
+    let changed = doc
+        .edited(
+            DocumentKind::HttpRequest,
+            &[
+                edit(&["http", "params", "0", "required"], Some(json!(true))),
+                edit(&["http", "params", "0", "sensitive"], Some(json!(true))),
+                edit(
+                    &["http", "params", "0", "description", "content"],
+                    Some(json!("Trace label")),
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        changed.value()["http"]["params"][0],
+        json!({"name":"trace", "value":"{{label}}", "type":"query", "required":true,
+        "sensitive":true, "description":{"type":"text/plain", "content":"Trace label"}})
+    );
+    assert_eq!(
+        changed.value()["http"]["headers"],
+        doc.value()["http"]["headers"]
+    );
+}
+
+#[test]
+fn request_header_options_round_trip_with_the_original_header_value() {
+    let doc = Document::from_yaml("request.yml", SOURCE).unwrap();
+    let changed = doc
+        .edited(
+            DocumentKind::HttpRequest,
+            &[
+                edit(&["http", "headers", "0", "required"], Some(json!(true))),
+                edit(&["http", "headers", "0", "sensitive"], Some(json!(true))),
+                edit(
+                    &["http", "headers", "0", "description"],
+                    Some(json!("Trace label")),
+                ),
+            ],
+        )
+        .unwrap();
+    let header = &changed.value()["http"]["headers"][0];
+    assert_eq!(header["value"], doc.value()["http"]["headers"][0]["value"]);
+    assert_eq!(header["description"], "Trace label");
+    assert_eq!(header["required"], true);
+    assert_eq!(header["sensitive"], true);
+    assert!(changed.original().contains("# conservar fila"));
+}
+
+#[test]
+fn request_variable_options_round_trip_without_changing_other_rows() {
+    let source = format!(
+        "{SOURCE}\nruntime:\n  variables:\n    - name: units\n      value: '42'\n      description: {{type: text/plain, content: Old}}\n    - {{name: region, value: MX}} # keep\n"
+    );
+    let doc = Document::from_yaml("request.yml", source).unwrap();
+    let changed = doc
+        .edited(
+            DocumentKind::HttpRequest,
+            &[
+                edit(
+                    &["runtime", "variables", "0", "value"],
+                    Some(json!({"type": "number", "data": "42"})),
+                ),
+                edit(
+                    &["runtime", "variables", "0", "required"],
+                    Some(json!(true)),
+                ),
+                edit(
+                    &["runtime", "variables", "0", "sensitive"],
+                    Some(json!(true)),
+                ),
+                edit(
+                    &["runtime", "variables", "0", "description", "content"],
+                    Some(json!("Quantity")),
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        changed.value()["runtime"]["variables"][0],
+        json!({"name": "units", "value": {"type": "number", "data": "42"}, "required": true,
+            "sensitive": true, "description": {"type": "text/plain", "content": "Quantity"}})
+    );
+    assert!(
+        changed
+            .original()
+            .contains("- {name: region, value: MX} # keep")
+    );
+    let unmasked = changed
+        .edited(
+            DocumentKind::HttpRequest,
+            &[edit(&["runtime", "variables", "0", "sensitive"], None)],
+        )
+        .unwrap();
+    assert!(
+        unmasked.value()["runtime"]["variables"][0]
+            .get("sensitive")
+            .is_none()
+    );
 }
 
 #[test]

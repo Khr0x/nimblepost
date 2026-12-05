@@ -52,9 +52,9 @@ test('sources track overridden options and additive hooks and assertions without
     ] } },
   });
   assert.deepEqual(rows.map(({ name, state }) => [name, state]), [
-    ['Timeout', 'inherited'], ['Follow redirects', 'overridden'],
+    ['Timeout', 'inherited'], ['Redirects', 'overridden'],
     ['before-request', 'inherited'], ['response.status', 'inherited'],
-    ['Follow redirects', 'local'], ['before-request', 'local'],
+    ['Redirects', 'local'], ['before-request', 'local'],
     ['response.headers.Content-Type', 'disabled'],
   ]);
   assert.ok(!JSON.stringify(rows).includes('PRIVATE'));

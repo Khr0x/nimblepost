@@ -12,6 +12,7 @@
   import { tags } from '@lezer/highlight';
   import { formatJSON } from '../responses/response-body';
   import { Button } from '$lib/components/ui/button';
+  import { codeLineSeparator, codeTheme } from '$lib/components/code-editor';
   import { Redo2, Search, Undo2 } from '@lucide/svelte';
 
   let { value, bodyType, disabled = false, onchange, variables = [], providedSecrets = [], onvariableedit, onaddvariable,
@@ -30,7 +31,7 @@
   const variableNames = $derived(new Map(variables.map(variable => [variable.name, variable])));
   const variablePattern = () => /\{\{[ \t]*([\w.-]+)[ \t]*\}\}/g;
   const origin = (variable: VariablePreview | undefined) => variable
-    ? `${variable.scope}${variable.path ? ` · ${variable.path.split(/[\\/]/).slice(-2).join('/')}` : ''}${variable.secret ? ' · secret' : ''}` : 'Not defined';
+    ? `${variable.scope}${variable.path ? ` · ${variable.path.split(/[\\/]/).slice(-2).join('/')}` : ''}${variable.secret ? ' · secret' : variable.sensitive ? ' · sensitive' : ''}` : 'Not defined';
   function insertVariable(view: EditorView, completion: { label: string }, start: number, end: number) {
     if (view.state.readOnly) return;
     // Replace an existing suffix/closing pair, including JSON's automatic braces.
@@ -68,6 +69,7 @@
       const name = match[1];
       return { pos: from, end: to, above: true, arrow: true, create() {
         const variable = variableNames.get(name), secret = variable?.secret ?? false;
+        const privateValue = secret || variable?.sensitive;
         const dom = document.createElement('form'); dom.className = 'cm-variable-hover';
         variableForm = dom;
         dom.setAttribute('aria-label', `Variable ${name}`);
@@ -83,11 +85,11 @@
           });
           return { dom, destroy() { if (variableForm === dom) variableForm = null; } };
         }
-        const label = document.createElement('label'); label.textContent = secret ? 'New secret value' : 'Value';
-        const input = !secret && /[\r\n]/.test(variable?.value ?? '') ? document.createElement('textarea') : document.createElement('input');
-        if (input instanceof HTMLInputElement) input.type = secret ? 'password' : 'text';
+        const label = document.createElement('label'); label.textContent = secret ? 'New secret value' : variable?.sensitive ? 'New sensitive value' : 'Value';
+        const input = !privateValue && /[\r\n]/.test(variable?.value ?? '') ? document.createElement('textarea') : document.createElement('input');
+        if (input instanceof HTMLInputElement) input.type = privateValue ? 'password' : 'text';
         input.setAttribute('aria-label', `Value of ${name}`); input.autocomplete = 'off'; input.spellcheck = false;
-        input.value = secret ? '' : variable?.value ?? ''; label.append(input);
+        input.value = privateValue ? '' : variable?.value ?? ''; label.append(input);
         const initialValue = input.value;
         const note = document.createElement('small'); note.setAttribute('role', 'status');
         note.textContent = secret ? `${variable?.scope === 'runtime' || providedSecrets.includes(name) ? 'Secret provided' : 'Secret not provided'} · memory only`
@@ -95,13 +97,14 @@
           : variable?.scope === 'request' ? 'Changes this request. Use Save to persist.'
           : 'Creates a request override. Use Save to persist.';
         const apply = document.createElement('button'); apply.type = 'submit'; apply.textContent = secret ? 'Set secret' : 'Apply';
-        const syncAccess = () => { input.disabled = disabled; apply.disabled = disabled; };
+        const syncAccess = () => { input.disabled = disabled; apply.disabled = disabled || !!(variable?.sensitive && !input.value); };
+        input.addEventListener('input', syncAccess);
         syncAccess(); dom.append(title, source, label, note, apply);
         dom.addEventListener('submit', event => {
           event.preventDefault();
-          if (disabled) return;
-          onvariableedit(name, !secret && input.value === initialValue ? variable?.value ?? '' : input.value);
-          input.value = secret ? '' : input.value;
+          if (apply.disabled) return;
+          onvariableedit(name, !privateValue && input.value === initialValue ? variable?.value ?? '' : input.value);
+          if (privateValue) input.value = '';
           view.dispatch({ effects: closeHoverTooltips }); view.focus();
         });
         dom.addEventListener('keydown', event => {
@@ -138,16 +141,6 @@
     { tag: [tags.comment, tags.meta], color: 'var(--text-muted)', '--cm-selection-text': 'var(--text-muted)' },
   ]);
   const theme = EditorView.theme({
-    '&': { color: 'var(--text)', backgroundColor: 'var(--workbench)', fontSize: '12px' },
-    '&.cm-focused': { outline: 'none' },
-    '.cm-scroller': { fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', lineHeight: '1.6', overflow: 'auto' },
-    '.cm-content': { padding: '8px 0', caretColor: 'var(--text)', '--cm-selection-text': 'var(--text)' },
-    '.cm-line': { padding: '0 12px' },
-    '.cm-gutters': { backgroundColor: 'var(--workbench)', color: 'var(--text-muted)', borderColor: 'var(--border)' },
-    '.cm-cursor': { borderLeftColor: 'var(--text)' },
-    // Match CodeMirror's focused selection specificity, including its layer.
-    '&.cm-editor .cm-selectionLayer .cm-selectionBackground, &.cm-editor.cm-focused > .cm-scroller > .cm-layer.cm-selectionLayer .cm-selectionBackground': { backgroundColor: 'color-mix(in srgb, var(--brand) 25%, var(--workbench))' },
-    '.cm-line::selection, .cm-line ::selection': { color: 'var(--cm-selection-text)' },
     '.cm-body-variable, .cm-body-variable *': { color: 'var(--json-boolean)', '--cm-selection-text': 'var(--json-boolean)', backgroundColor: 'color-mix(in srgb, var(--json-boolean) 12%, transparent)', borderRadius: '3px' },
     '.cm-body-variable-missing, .cm-body-variable-missing *': { color: 'var(--danger)', '--cm-selection-text': 'var(--danger)', textDecoration: 'underline dotted', backgroundColor: 'var(--danger-subtle)' },
     '.cm-tooltip': { backgroundColor: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: '6px', boxShadow: '0 4px 16px #0003' },
@@ -173,7 +166,7 @@
   function createState(text: string) {
     return EditorState.create({ doc: text, extensions: [
       // Preserve CRLF and mixed endings when editing; formatting is explicit.
-      EditorState.lineSeparator.of(text.includes('\r\n') && !/\r(?!\n)|(^|[^\r])\n/.test(text) ? '\r\n' : text.includes('\n') || !text.includes('\r') ? '\n' : '\r'),
+      EditorState.lineSeparator.of(codeLineSeparator(text)),
       EditorView.clipboardInputFilter.of((text, state) => text.replace(/\r\n?|\n/g, state.lineBreak)),
       lineNumbers(), drawSelection(), bracketMatching(), indentOnInput(), indentUnit.of('  '),
       history(), keymap.of([...historyKeymap, ...searchKeymap, ...defaultKeymap]), search({ top: true }),
@@ -184,7 +177,7 @@
         requestAnimationFrame(() => variableForm?.querySelector<HTMLElement>('input, textarea')?.focus());
         return true;
       } }])),
-      syntaxHighlighting(colors), theme, language.of(languageSupport(bodyType)), access.of(editing(disabled)),
+      syntaxHighlighting(colors), codeTheme, theme, language.of(languageSupport(bodyType)), access.of(editing(disabled)),
       EditorView.updateListener.of(update => {
         canUndo = undoDepth(update.state) > 0; canRedo = redoDepth(update.state) > 0;
         if (update.docChanged && !disabled) { formatIssue = ''; onchange(update.state.sliceDoc()); }

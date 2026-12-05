@@ -163,8 +163,72 @@ pub struct DefaultsSource {
     variables: Vec<DefaultsRow>,
     auth: Option<String>,
     options: Vec<&'static str>,
+    #[serde(rename = "httpOptions")]
+    http_options: serde_json::Value,
     scripts: Vec<String>,
     tests: Vec<DefaultsRow>,
+}
+
+impl DefaultsSource {
+    fn from_document(root: &Path, doc: &Document) -> Self {
+        let defaults = &doc.value()["request"];
+        let http = &defaults["settings"]["http"];
+        let rows = |key: &str| {
+            defaults[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| DefaultsRow {
+                    name: row["name"].as_str().unwrap_or_default().into(),
+                    disabled: row["disabled"] == true,
+                })
+                .collect()
+        };
+        Self {
+            path: doc
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(doc.path())
+                .to_string_lossy()
+                .into_owned(),
+            headers: rows("headers"),
+            variables: rows("variables"),
+            auth: defaults["auth"]
+                .as_str()
+                .or(defaults["auth"]["type"].as_str())
+                .map(str::to_owned),
+            options: ["timeout", "followRedirects", "maxRedirects"]
+                .into_iter()
+                .filter(|name| {
+                    let value = &http[*name];
+                    !(value.is_null() || value == "inherit" || (*name == "timeout" && value == 0))
+                })
+                .collect(),
+            http_options: serde_json::json!({
+                "timeout": http["timeout"].as_u64().filter(|value| *value > 0).map(|value| value.to_string()),
+                "followRedirects": http["followRedirects"].as_bool(),
+                "maxRedirects": http["maxRedirects"].as_u64().filter(|value| *value <= 20).map(|value| value.to_string()),
+            }),
+            scripts: defaults["scripts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["type"].as_str().map(str::to_owned))
+                .collect(),
+            tests: doc.value()["extensions"]["nimblepost"]["assertions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| DefaultsRow {
+                    name: row["expression"]
+                        .as_str()
+                        .unwrap_or("[invalid expression]")
+                        .into(),
+                    disabled: row["disabled"] == true,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -194,8 +258,6 @@ pub struct SendInput {
     /// An untitled document, or a serialized Rust source with pending field edits.
     #[serde(default)]
     pub document: Option<serde_json::Value>,
-    #[serde(default)]
-    pub allow_scripts: bool,
     #[serde(default)]
     pub approved_origin: Option<String>,
 }
@@ -1492,16 +1554,7 @@ impl Session {
         if environment.is_some() && dotenv_id.is_some() {
             return Err("Select one environment at a time".into());
         }
-        let mut loaded =
-            if let Some(path) = path {
-                load_request(&root, path, environment).await
-            } else {
-                let document = Document::from_yaml(root.join("Untitled.yml"),
-                r#"{"info":{"name":"Untitled","type":"http"},"http":{"method":"GET","url":""}}"#)
-                .map_err(|e| e.to_string())?;
-                LoadedRequest::in_collection(&root, document, environment).await
-            }
-            .map_err(|e| e.to_string())?;
+        let mut loaded = Self::load_request_context(&root, path, environment).await?;
         if let Some(id) = dotenv_id {
             self.load_dotenv_environment(Some(&root), id, &mut loaded)
                 .await
@@ -1509,6 +1562,40 @@ impl Session {
         }
         inherited_variables(&loaded).map_err(|e| e.to_string())
     }
+    async fn load_request_context(
+        root: &Path,
+        path: Option<&str>,
+        environment: Option<&str>,
+    ) -> Result<LoadedRequest, String> {
+        if let Some(path) = path {
+            load_request(root, path, environment).await
+        } else {
+            let document = Document::from_yaml(
+                root.join("Untitled.yml"),
+                r#"{"info":{"name":"Untitled","type":"http"},"http":{"method":"GET","url":""}}"#,
+            )
+            .map_err(|e| e.to_string())?;
+            LoadedRequest::in_collection(root, document, environment).await
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn read_request_sources(
+        &self,
+        path: Option<&str>,
+    ) -> Result<Vec<DefaultsSource>, String> {
+        let root = self.inner.lock().unwrap().root.clone();
+        let Some(root) = root else {
+            return Ok(Vec::new());
+        };
+        let context = Self::load_request_context(&root, path, None).await?;
+        Ok(context
+            .defaults()
+            .iter()
+            .map(|doc| DefaultsSource::from_document(&root, doc))
+            .collect())
+    }
+
     pub async fn read_defaults(
         &self,
         folder: &Path,
@@ -1522,67 +1609,17 @@ impl Session {
         let scope = load_defaults(&root, folder)
             .await
             .map_err(|e| e.to_string())?;
-        let relative = |doc: &Document| {
-            doc.path()
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        };
-        let path = relative(&scope.document);
+        let path = scope
+            .document
+            .path()
+            .strip_prefix(&root)
+            .unwrap_or(scope.document.path())
+            .to_string_lossy()
+            .into_owned();
         let ancestors = scope
             .ancestors
             .iter()
-            .map(|doc| {
-                let defaults = &doc.value()["request"];
-                let rows = |key: &str| {
-                    defaults[key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|row| DefaultsRow {
-                            name: row["name"].as_str().unwrap_or_default().into(),
-                            disabled: row["disabled"] == true,
-                        })
-                        .collect()
-                };
-                DefaultsSource {
-                    path: relative(doc),
-                    headers: rows("headers"),
-                    variables: rows("variables"),
-                    auth: defaults["auth"]
-                        .as_str()
-                        .or(defaults["auth"]["type"].as_str())
-                        .map(str::to_owned),
-                    options: ["timeout", "followRedirects", "maxRedirects"]
-                        .into_iter()
-                        .filter(|name| {
-                            let value = &defaults["settings"]["http"][*name];
-                            !(value.is_null()
-                                || value == "inherit"
-                                || (*name == "timeout" && value == 0))
-                        })
-                        .collect(),
-                    scripts: defaults["scripts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|row| row["type"].as_str().map(str::to_owned))
-                        .collect(),
-                    tests: doc.value()["extensions"]["nimblepost"]["assertions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|row| DefaultsRow {
-                            name: row["expression"]
-                                .as_str()
-                                .unwrap_or("[invalid expression]")
-                                .into(),
-                            disabled: row["disabled"] == true,
-                        })
-                        .collect(),
-                }
-            })
+            .map(|doc| DefaultsSource::from_document(&root, doc))
             .collect();
         let kind = if folder.as_os_str().is_empty() {
             DocumentKind::Collection
@@ -1939,10 +1976,9 @@ impl Session {
             biased;
             _ = token.cancelled() => Err(nimblepost_core::Error::Cancelled),
             result = async {
-                let allow_scripts = input.allow_scripts;
                 let approved_origin = input.approved_origin.clone();
                 let (loaded, context) = self.load_send_input(root, input).await?;
-                nimblepost_core::run_request_with_reclaimable_body(&loaded, &context, allow_scripts, approved_origin.as_deref(), &token).await
+                nimblepost_core::run_request_with_reclaimable_body(&loaded, &context, true, approved_origin.as_deref(), &token).await
             } => result,
         };
         let outcome = match &result {

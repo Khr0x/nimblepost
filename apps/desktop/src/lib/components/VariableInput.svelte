@@ -19,9 +19,10 @@
   const tooltipId = $props.id();
   let copied = $state(false), copyIssue = $state('');
   const variable = $derived(variables.find(row => row.name === hovered?.name));
+  const privateValue = $derived(variable?.secret || variable?.sensitive);
   const scope = $derived(variable?.scope === 'dotenv' ? '.env file' : variable ? variable.scope.charAt(0).toUpperCase() + variable.scope.slice(1) : 'Not defined');
   let editValue = $state('');
-  $effect(() => { editValue = variable?.secret ? '' : variable?.value ?? ''; });
+  $effect(() => { editValue = privateValue ? '' : variable?.value ?? ''; });
   let closeTimer: ReturnType<typeof setTimeout>;
   const keepOpen = () => clearTimeout(closeTimer);
   function closeSoon() {
@@ -48,7 +49,7 @@
     if (span) showVariable(span); else closeSoon();
   }
   async function copyValue() {
-    if (!variable || variable.secret || variable.value === null) return;
+    if (!variable || privateValue || variable.value === null) return;
     try { await navigator.clipboard.writeText(editValue); copied = true; copyIssue = ''; }
     catch { copyIssue = 'Could not copy value'; }
   }
@@ -115,18 +116,18 @@
       <p class="variable-actions"><small>Edit this value in the .env file.</small></p>
     {:else}<form onsubmit={(event) => {
       event.preventDefault();
-      if (disabled || !onvariableedit || !hovered) return;
+      if (disabled || !onvariableedit || !hovered || (variable?.sensitive && !editValue)) return;
       onvariableedit(hovered.name, editValue);
       hovered = null; ref?.focus();
     }}>
       <div class="variable-value">
-        <Input aria-label={`Value of ${hovered.name}`} bind:value={editValue} type={variable?.secret ? 'password' : 'text'}
+        <Input aria-label={`Value of ${hovered.name}`} bind:value={editValue} type={privateValue ? 'password' : 'text'}
           oninput={() => { copied = false; copyIssue = ''; }}
           disabled={disabled || !onvariableedit} autocomplete="off" spellcheck="false"
-          placeholder={variable?.secret ? 'New secret value' : variable ? 'Value' : 'Variable not defined'} />
-        {#if variable && !variable.secret && variable.value !== null}<button type="button" aria-label={`Copy value of ${hovered.name}`} onclick={copyValue}>{#if copied}<Check size={16} />{:else}<Copy size={16} />{/if}</button>{/if}
+          placeholder={variable?.secret ? 'New secret value' : variable?.sensitive ? 'New sensitive value' : variable ? 'Value' : 'Variable not defined'} />
+        {#if variable && !privateValue && variable.value !== null}<button type="button" aria-label={`Copy value of ${hovered.name}`} onclick={copyValue}>{#if copied}<Check size={16} />{:else}<Copy size={16} />{/if}</button>{/if}
       </div>
-      {#if onvariableedit}<div class="variable-actions"><small>{variable?.secret ? 'Memory only' : variable?.scope === 'runtime' ? 'Runtime override' : variable?.scope === 'request' ? 'Use Save to persist' : 'Applies to this request · Save to persist'}</small><Button type="submit" size="sm" {disabled}>{variable?.secret ? 'Set secret' : 'Apply'}</Button></div>{/if}
+      {#if onvariableedit}<div class="variable-actions"><small>{variable?.secret ? 'Memory only' : variable?.scope === 'runtime' ? 'Runtime override' : variable?.scope === 'request' ? 'Use Save to persist' : 'Applies to this request · Save to persist'}</small><Button type="submit" size="sm" disabled={disabled || !!(variable?.sensitive && !editValue)}>{variable?.secret ? 'Set secret' : 'Apply'}</Button></div>{/if}
     </form>{/if}
     {#if copyIssue}<small role="status">{copyIssue}</small>{/if}
   </div>
