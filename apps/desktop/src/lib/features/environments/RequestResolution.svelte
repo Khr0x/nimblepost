@@ -141,6 +141,7 @@
     if (!row) return comparisonReady ? 'Not referenced' : 'Unavailable';
     if (row.missing) return row.secret ? 'Secret not set' : row.scope ? 'Missing' : 'Not defined';
     if (row.secret) return 'Configured secret';
+    if (row.sensitive) return 'Sensitive value';
     return row.value === '' ? 'Empty' : row.value;
   }
 </script>
@@ -178,7 +179,7 @@
 {#snippet variable(row: ResolvedVariable | undefined, difference: ReturnType<typeof variableDifference> = null)}
   {#if difference?.valueChanged}<span class="sr-only">Changed value.</span>{/if}
   <div class="resolved-value">
-    <span class:status-text={!row || row.missing || row.secret || row.value === ''} class:status-alert={row?.missing}
+    <span class:status-text={!row || row.missing || row.secret || row.sensitive || row.value === ''} class:status-alert={row?.missing}
       data-change={difference?.valueChanged ? 'value' : undefined}>{displayVariableValue(row)}</span>
   </div>
   {#if row?.scope}

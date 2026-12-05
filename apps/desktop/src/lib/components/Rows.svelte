@@ -9,15 +9,17 @@
   import { Checkbox } from '$lib/components/ui/checkbox';
   import { Input } from '$lib/components/ui/input';
   import VariableInput from './VariableInput.svelte';
+  import RowOptions from './RowOptions.svelte';
   import { GripVertical, Trash2 } from '@lucide/svelte';
   import { reorderRows } from './reorder-rows';
-  let { rows = [], path, mode, disabled = false, environment = false, secretValue, rowFilter, variables = [], onvariableedit, onedit }: {
+  let { rows = [], path, mode, disabled = false, environment = false, rowOptions = false, secretValue, rowFilter, variables = [], onvariableedit, onedit }: {
     rows?: Row[]; path: string[]; mode: 'headers' | 'params' | 'variables'; disabled?: boolean;
     secretValue?: Snippet<[name: string, disabled: boolean]>;
     rowFilter?: (row: Row, index: number) => boolean;
-    environment?: boolean; variables?: VariablePreview[]; onvariableedit?: (name: string, value: string) => void; onedit: (path: string[], value: unknown) => void;
+    environment?: boolean; rowOptions?: boolean; variables?: VariablePreview[]; onvariableedit?: (name: string, value: string) => void; onedit: (path: string[], value: unknown) => void;
   } = $props();
   const emptyRow = $derived<Row>(mode === 'params' ? { name: '', value: '', type: 'query' } : { name: '', value: '' });
+  const items = { headers: 'header', params: 'parameter', variables: 'variable' } as const;
   const visibleRows = $derived([...rows, emptyRow].map((row, index) => ({row, index})).filter(({ row, index }) => !rowFilter || rowFilter(row, index)));
   const fieldTooltip = Tooltip.createTether<string>();
   let textMetrics: CanvasRenderingContext2D | null = null;
@@ -79,6 +81,14 @@
     else { set(index, 'secret', null); set(index, 'type', null); set(index, 'value', ''); }
   }
   const text = (row: Row) => typeof row.value === 'string' ? row.value : row.value?.type === 'string' ? row.value.data : JSON.stringify(row.value ?? '');
+  const requestTypes = ['string', 'number', 'boolean', 'object', 'null'];
+  function isTypedRequestValue(row: Row) {
+    return rowOptions && mode === 'variables' && requestTypes.includes(row.value?.type) && typeof row.value?.data === 'string';
+  }
+  function setText(index: number, row: Row, value: string) {
+    if (row.value?.type === 'string' || isTypedRequestValue(row)) onedit([...path, String(index), 'value', 'data'], value);
+    else set(index, 'value', value);
+  }
 
   function isClipped(triggerId: string, value: string) {
     const document = host.ownerDocument;
@@ -109,18 +119,24 @@
   {/if}
 {/snippet}
 
-<div class="rows-editor" bind:this={host}>
+<div class="rows-editor" class:rows-with-settings={rowOptions} bind:this={host}>
   <span class="sr-only" role="status">{reorderNotice}</span>
   <div class="rows-table">
-  <Table.Root><Table.Header><Table.Row><Table.Head><span class="sr-only">Enabled</span></Table.Head><Table.Head>Name</Table.Head><Table.Head>Value</Table.Head>{#if environment}<Table.Head>Description</Table.Head><Table.Head>Secret</Table.Head>{/if}<Table.Head><span class="sr-only">Remove</span></Table.Head></Table.Row></Table.Header>
+  <Table.Root><Table.Header><Table.Row><Table.Head><span class="sr-only">Enabled</span></Table.Head><Table.Head>Name</Table.Head><Table.Head>Value</Table.Head>{#if environment}<Table.Head>Description</Table.Head><Table.Head>Secret</Table.Head>{/if}<Table.Head><span class="sr-only">Row actions</span></Table.Head></Table.Row></Table.Header>
     <Table.Body>{#each visibleRows as {row, index} (index)}
-      {@const value = row.secret ? '' : text(row)}
+      {@const typed = isTypedRequestValue(row)}
+      {@const value = row.secret || (rowOptions && row.value === undefined) ? '' : typed ? row.value.data : text(row)}
       {@const description = typeof row.description === 'string' ? row.description : row.description?.content ?? ''}
+      {@const valueDisabled = disabled || !!row.secret || (typeof row.value !== 'string' && row.value !== undefined && row.value?.type !== 'string' && !typed)}
       {#snippet valueField()}
-        <VariableInput {variables} {onvariableedit} class="h-[28px]" aria-label={`${mode} value ${index + 1}`} {value}
-          disabled={disabled || !!row.secret || (typeof row.value !== 'string' && row.value !== undefined && row.value?.type !== 'string')}
-          placeholder={row.secret ? undefined : 'Value or {{variable}}'}
-          oninput={(e) => row.value?.type === 'string' ? onedit([...path, String(index), 'value', 'data'], e.currentTarget.value) : set(index, 'value', e.currentTarget.value)} />
+        {#if rowOptions && row.sensitive}
+          <Input type="password" class="h-[28px]" aria-label={`${mode} value ${index + 1}`} {value} disabled={valueDisabled}
+            placeholder="Value" autocomplete="off" spellcheck={false} oninput={(e) => setText(index, row, e.currentTarget.value)} />
+        {:else}
+          <VariableInput {variables} {onvariableedit} class="h-[28px]" aria-label={`${mode} value ${index + 1}`} {value}
+            disabled={valueDisabled} placeholder={row.secret ? undefined : 'Value or {{variable}}'}
+            oninput={(e) => setText(index, row, e.currentTarget.value)} />
+        {/if}
       {/snippet}
       {#snippet descriptionField()}
         <Input class="h-[28px]" aria-label={`variables description ${index + 1}`} value={description} {disabled} placeholder="Description"
@@ -146,6 +162,18 @@
         <Table.Cell>{#if index < rows.length}<Checkbox aria-label={`Secret variable ${index + 1}`} checked={!!row.secret} {disabled} onCheckedChange={(checked) => secret(index, checked)} />{/if}</Table.Cell>
       {/if}
       <Table.Cell><div class="row-controls">
+        {#if rowOptions && index < rows.length}
+          <RowOptions item={items[mode]} name={row.name || `#${index + 1}`}
+            type={mode === 'variables' ? (typed ? row.value.type : 'string') : undefined}
+            required={row.required === true} sensitive={row.sensitive === true} {description} {disabled}
+            onchange={(key, next) => {
+              if (key === 'type') {
+                if (!valueDisabled) set(index, 'value', next === 'string' ? value : { type: next, data: value });
+              } else if (key === 'description' && row.description && typeof row.description === 'object') {
+                onedit([...path, String(index), 'description', 'content'], next);
+              } else set(index, key, next || null);
+            }} />
+        {/if}
         {#if index < rows.length}<Button variant="ghost" size="icon-sm" class="size-[28px]" aria-label={`Remove ${mode} row ${index + 1}`} {disabled}
         onclick={() => onedit(mode === 'params' && rows.length === 1 ? path : [...path, String(index)], null)}><Trash2 aria-hidden="true" /></Button>{/if}</div></Table.Cell>
     </Table.Row>{/each}</Table.Body>

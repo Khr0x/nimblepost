@@ -124,6 +124,7 @@ pub(crate) fn prepare_http(
     variables: &Variables,
 ) -> Result<PreparedRequest> {
     let doc = &loaded.request;
+    variables.validate_request(loaded)?;
     let interpolate = |value: &Value, field: &str| -> Result<String> {
         let text = value
             .as_str()
@@ -139,16 +140,10 @@ pub(crate) fn prepare_http(
     let method = Method::from_bytes(method_text.as_bytes())
         .map_err(|_| doc.error("http.method", "Invalid HTTP method"))?;
     let mut url = target_url(doc, variables, None)?;
-    let mut headers = HeaderMap::new();
+    let mut headers = resolve_headers(loaded, variables)?;
     let mut settings = BTreeMap::new();
     let mut auth = None;
     for defaults in &loaded.defaults {
-        merge_headers(
-            defaults,
-            &defaults.value["request"]["headers"],
-            variables,
-            &mut headers,
-        )?;
         merge_settings(
             &defaults.value["request"]["settings"]["http"],
             &mut settings,
@@ -158,7 +153,6 @@ pub(crate) fn prepare_http(
             auth = Some(candidate);
         }
     }
-    merge_headers(doc, &doc.value["http"]["headers"], variables, &mut headers)?;
     merge_settings(&doc.value["settings"], &mut settings);
     let candidate = &doc.value["http"]["auth"];
     if !candidate.is_null() && candidate != "inherit" {
@@ -173,7 +167,16 @@ pub(crate) fn prepare_http(
             return Err(doc.error("http.params.type", "Path parameters are unsupported"));
         }
         let name = interpolate(&param["name"], "http.params.name")?;
-        let value = interpolate(&param["value"], "http.params.value")?;
+        let required = param["required"] == true;
+        let required_field = required.then(|| {
+            let label = param["name"].as_str().unwrap_or_default();
+            format!("http.params.{label}.value")
+        });
+        let field = required_field.as_deref().unwrap_or("http.params.value");
+        let value = interpolate(&param["value"], field)?;
+        if required && value.trim().is_empty() {
+            return Err(doc.error(field, "A value is required"));
+        }
         url.query_pairs_mut().append_pair(&name, &value);
     }
 
@@ -296,6 +299,7 @@ pub struct ResolvedVariable {
     pub scope: Option<&'static str>,
     pub path: Option<std::path::PathBuf>,
     pub secret: bool,
+    pub sensitive: bool,
     pub missing: bool,
 }
 
@@ -311,7 +315,14 @@ pub fn resolve_request(
     loaded: &LoadedRequest,
     context: &ExecutionContext,
 ) -> Result<RequestResolution> {
-    let variables = Variables::new(loaded, context)?;
+    let mut variables = Variables::new(loaded, context)?;
+    for (value, field) in sensitive_fields(loaded) {
+        for (_, name) in placeholders(value, field).map_while(Result::ok) {
+            if let Some(name) = name {
+                variables.mask_for_preview(name);
+            }
+        }
+    }
     let names = referenced_names(
         loaded.request.value(),
         loaded.defaults.iter().map(Document::value),
@@ -328,7 +339,10 @@ pub fn resolve_request(
             if public {
                 (Some(origin.ascii_serialization()), None)
             } else {
-                (None, Some("The destination depends on a secret.".into()))
+                (
+                    None,
+                    Some("The destination depends on a private variable.".into()),
+                )
             }
         }
         Err(error) => (None, Some(error.to_string())),
@@ -341,6 +355,22 @@ pub fn resolve_request(
             .map(|name| variables.preview(name))
             .collect(),
     })
+}
+
+pub(crate) fn sensitive_fields(
+    loaded: &LoadedRequest,
+) -> impl Iterator<Item = (&str, &'static str)> {
+    let headers = request_header_rows(loaded).map(|(_, row)| (row, "headers.value"));
+    let params = loaded.request.value["http"]["params"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["type"] == "query")
+        .map(|row| (row, "http.params.value"));
+    headers
+        .chain(params)
+        .filter(|(row, _)| row["disabled"] != true && row["sensitive"] == true)
+        .filter_map(|(row, field)| row["value"].as_str().map(|value| (value, field)))
 }
 
 pub(crate) fn referenced_names<'a>(
@@ -369,20 +399,18 @@ pub(crate) fn referenced_names<'a>(
         add(&row["name"], "http.params.name");
         add(&row["value"], "http.params.value");
     }
-    let mut auth = &Value::Null;
-    for scope in defaults
+    let scopes: Vec<_> = defaults
         .into_iter()
         .map(|doc| &doc["request"])
         .chain(std::iter::once(http))
-    {
-        for row in scope["headers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| row["disabled"] != true)
-        {
+        .collect();
+    for (_, row) in effective_header_rows(scopes.iter().map(|&scope| ((), scope))) {
+        if row["disabled"] != true {
             add(&row["value"], "headers.value");
         }
+    }
+    let mut auth = &Value::Null;
+    for scope in scopes {
         let candidate = &scope["auth"];
         if !candidate.is_null() && candidate != "inherit" {
             auth = candidate;
@@ -407,37 +435,66 @@ fn with_path(error: Error, doc: &Document) -> Error {
     }
 }
 
-fn merge_headers(
-    doc: &Document,
-    rows: &Value,
-    variables: &Variables,
-    headers: &mut HeaderMap,
-) -> Result<()> {
-    let mut groups: HashMap<HeaderName, Vec<HeaderValue>> = HashMap::new();
-    for row in rows.as_array().into_iter().flatten() {
-        let name = HeaderName::from_bytes(row["name"].as_str().unwrap().as_bytes())
+fn effective_header_rows<'a, Source: Copy>(
+    scopes: impl IntoIterator<Item = (Source, &'a Value)>,
+) -> impl Iterator<Item = (Source, &'a Value)> {
+    let mut groups = HashMap::new();
+    for (source, scope) in scopes {
+        let mut local = HashMap::<_, Vec<_>>::new();
+        for row in scope["headers"].as_array().into_iter().flatten() {
+            let name = row["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            local.entry(name).or_default().push((source, row));
+        }
+        // A scope replaces a whole header group, even if all its rows are disabled.
+        groups.extend(local);
+    }
+    groups.into_values().flatten()
+}
+
+fn request_header_rows(loaded: &LoadedRequest) -> impl Iterator<Item = (&Document, &Value)> {
+    effective_header_rows(
+        loaded
+            .defaults
+            .iter()
+            .map(|doc| (doc, &doc.value["request"]))
+            .chain(std::iter::once((
+                &loaded.request,
+                &loaded.request.value["http"],
+            ))),
+    )
+}
+
+fn resolve_headers(loaded: &LoadedRequest, variables: &Variables) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (doc, row) in request_header_rows(loaded) {
+        let label = row["name"].as_str().unwrap_or_default();
+        let name = HeaderName::from_bytes(label.as_bytes())
             .map_err(|_| doc.error("headers.name", "Invalid header name"))?;
-        let group = groups.entry(name).or_default();
         if row["disabled"] == true {
             continue;
         }
+        let required = row["required"] == true;
+        let required_field = required.then(|| format!("headers.{label}.value"));
+        let field = required_field.as_deref().unwrap_or("headers.value");
         let value = variables
-            .interpolate(row["value"].as_str().unwrap(), "headers.value")
+            .interpolate(row["value"].as_str().unwrap(), field)
             .map_err(|e| with_path(e, doc))?;
-        group.push(HeaderValue::from_str(&value).map_err(|_| {
+        if required && value.trim().is_empty() {
+            return Err(doc.error(field, "A value is required"));
+        }
+        let mut value = HeaderValue::from_str(&value).map_err(|_| {
             doc.error(
-                "headers.value",
+                field,
                 "Invalid header value (contains CR, LF, or other disallowed characters)",
             )
-        })?);
+        })?;
+        value.set_sensitive(row["sensitive"] == true);
+        headers.append(name, value);
     }
-    for (name, values) in groups {
-        headers.remove(&name);
-        for value in values {
-            headers.append(name.clone(), value);
-        }
-    }
-    Ok(())
+    Ok(headers)
 }
 
 fn merge_settings<'a>(source: &'a Value, settings: &mut BTreeMap<&'a str, &'a Value>) {

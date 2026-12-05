@@ -55,6 +55,21 @@ static VALIDATORS: LazyLock<BTreeMap<DocumentKind, jsonschema::Validator>> = Laz
         // Filesystem folders can carry the same NimblePost extension as collections.
         selected["$defs"]["Folder"]["properties"]["extensions"] =
             schema["properties"]["extensions"].clone();
+        for (parent, list, row) in [
+            ("HttpRequestRuntime", "variables", "Variable"),
+            ("HttpRequestDetails", "headers", "HttpRequestHeader"),
+            ("HttpRequestDetails", "params", "HttpRequestParam"),
+            ("RequestDefaults", "headers", "HttpRequestHeader"),
+            ("RequestDefaults", "variables", "Variable"),
+        ] {
+            let mut definition = schema["$defs"][row].clone();
+            definition["properties"]["required"] = serde_json::json!({ "type": "boolean" });
+            definition["properties"]["sensitive"] = serde_json::json!({ "type": "boolean" });
+            let extended = format!("NimblePost{row}");
+            selected["$defs"][extended.as_str()] = definition;
+            selected["$defs"][parent]["properties"][list]["items"]["$ref"] =
+                Value::String(format!("#/$defs/{extended}"));
+        }
         if let Some(name) = definition {
             // Keep $defs for local references; validate the selected file type.
             selected.as_object_mut().unwrap().remove("properties");
@@ -276,6 +291,11 @@ pub struct LoadedRequest {
 }
 
 impl LoadedRequest {
+    /// Defaults in the order applied during execution, from the collection to the nearest folder.
+    pub fn defaults(&self) -> &[Document] {
+        &self.defaults
+    }
+
     /// Execute an unsaved request with the selected collection's defaults and environment.
     pub async fn in_collection(
         root: impl AsRef<Path>,

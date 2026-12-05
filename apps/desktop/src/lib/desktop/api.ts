@@ -43,19 +43,20 @@ export interface DefaultsSource {
   variables: { name: string; disabled: boolean }[];
   auth: string | null;
   options: string[];
+  httpOptions?: { timeout: string | null; followRedirects: boolean | null; maxRedirects: string | null };
   scripts: string[];
   tests: { name: string; disabled: boolean }[];
 }
 export interface DefaultsView { path: string; document: RequestInfo; ancestors: DefaultsSource[]; missing: boolean }
-export interface VariablePreview { name: string; value: string | null; scope: string; path: string; secret: boolean }
+export interface VariablePreview { name: string; value: string | null; scope: string; path: string; secret: boolean; sensitive?: boolean }
 export interface ResponseMeta {
   id: number; status: number; headers: { name: string; value: string }[];
   bodyBytes: number; elapsedMs: number; text: boolean; historyWarning: string | null;
   assertions?: { kind: 'declarative' | 'script'; index: number; status: 'passed' | 'failed' | 'error'; message: string }[];
 }
-export interface ResolvedVariable { name: string; value: string | null; scope: string | null; path: string | null; secret: boolean; missing: boolean }
+export interface ResolvedVariable { name: string; value: string | null; scope: string | null; path: string | null; secret: boolean; sensitive?: boolean; missing: boolean }
 export interface RequestResolution { origin: string | null; destinationIssue: string | null; variables: ResolvedVariable[] }
-export interface SendInput { tabId: number; path: string; environment: string | null; dotenvId?: number | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; allowScripts?: boolean; approvedOrigin?: string }
+export interface SendInput { tabId: number; path: string; environment: string | null; dotenvId?: number | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; approvedOrigin?: string }
 export interface HistoryEntry { timestamp: number; requestPath: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
 export interface HistoryView { entries: HistoryEntry[]; warning: string | null }
 export interface CreateRequestInput { name: string; collectionRoot?: string; fileName?: string; method?: string; url?: string; folder?: string; edits?: FieldEdit[]; document?: Record<string, any> | string }
@@ -136,6 +137,7 @@ export const api = {
   chunk: (id: number, offset: number) => invoke<string>('read_response', { id, offset }),
   releaseResponse: (id: number) => invoke<void>('release_response', { id }),
   save: (revision: number, edits: FieldEdit[]) => invoke<RequestInfo>('save_document', { input: { revision, edits } }),
+  requestSources: (path: string | null) => invoke<DefaultsSource[]>('read_request_sources', { path }),
   defaults: (folder: string, inspectOnly = false) => invoke<DefaultsView>('read_defaults', { folder, inspectOnly }),
   createFolderDefaults: (folder: string, edits: FieldEdit[]) => invoke<RequestInfo>('create_folder_defaults', { folder, edits }),
   environment: (name: string) => invoke<RequestInfo>('read_environment', { name }),

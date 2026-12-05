@@ -173,8 +173,8 @@ declarations. The importer checks composed schemas and blocks sensitive path
 parameters. Local reference files can be read from the source folder.
 
 HTTP requests can include inline `runtime.scripts` with `before-request` and
-`after-response` hooks. Enable **Run scripts** for a send in Desktop or pass
-`--allow-scripts` to `nimblepost run`. Hooks use
+`after-response` hooks. Desktop runs hooks when you click **Send**. Pass
+`--allow-scripts` to `nimblepost run` to run hooks from the CLI. Hooks use
 `api.variables.get(name)` and `api.variables.set(name, value)` for public
 string variables in the current execution. After-response hooks read
 `response.status` and `response.bodyBytes`. The runtime limits time and
@@ -184,7 +184,7 @@ Use `runtime.assertions` to check `response.status`, `response.time` (HTTP
 milliseconds), `response.headers.<name>` or `response.body#<JSON Pointer>`.
 Operators are `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains` and
 `exists`. For example, add `{expression: response.status, operator: eq,
-value: "200"}` under `runtime.assertions`. Opt-in `tests` hooks return a
+value: "200"}` under `runtime.assertions`. JavaScript `tests` hooks return a
 boolean. Desktop presents the results in **Tests**. CLI includes them in the
 response JSON and exits with code 3 if a test fails. Numeric assertions compare
 decimal values exactly. A numeric operand longer than 1,024 characters or an

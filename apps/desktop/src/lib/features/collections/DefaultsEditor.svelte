@@ -10,7 +10,8 @@
   import ScopedTests from './ScopedTests.svelte';
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
-  import * as Select from '$lib/components/ui/select';
+  import HttpOptions from '../requests/HttpOptions.svelte';
+  import { defaultsHttpOptionPath, invalidHttpOptions, optionalMapping } from '../requests/http-options';
   import { Textarea } from '$lib/components/ui/textarea';
   import { Check, Database, Save, Settings2 } from '@lucide/svelte';
   import * as Tabs from '$lib/components/ui/tabs';
@@ -26,7 +27,6 @@
   const variables = $derived(draft?.value.request?.variables);
   const requestSettings = $derived(draft?.value.request?.settings);
   const requestOptions = $derived(requestSettings?.http);
-  const optionalMapping = (value: unknown) => value === undefined || (!!value && typeof value === 'object' && !Array.isArray(value));
   const optionsEditable = $derived(optionalMapping(requestSettings) && optionalMapping(requestOptions));
   const extensions = $derived(draft?.value.extensions);
   const testsEditable = $derived(optionalMapping(extensions) && optionalMapping(extensions?.nimblepost));
@@ -41,25 +41,7 @@
   function editText(path: string[], original: unknown, next: string) {
     edit(typeof original === 'object' && original !== null ? [...path, 'content'] : path, next);
   }
-  const numericOptions = [
-    { name: 'timeout', minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
-      error: 'Timeout must be a positive integer in milliseconds.' },
-    { name: 'maxRedirects', minimum: 0, maximum: 20,
-      error: 'Maximum redirects must be an integer from 0 to 20.' },
-  ] as const;
-  const invalidOptions = $derived(numericOptions.filter(option => {
-    const value = requestOptions?.[option.name];
-    return draft?.edits.some(edit => edit.path[3] === option.name)
-      && value !== 'inherit'
-      && (!Number.isSafeInteger(value) || value < option.minimum || value > option.maximum);
-  }));
-  const redirectPolicies = [
-    { value: 'inherit', label: 'Inherit' },
-    { value: 'follow', label: 'Follow' },
-    { value: 'stop', label: 'Do not follow' },
-  ];
-  const redirectPolicy = $derived(requestOptions?.followRedirects === true ? 'follow'
-    : requestOptions?.followRedirects === false ? 'stop' : 'inherit');
+  const invalidOptions = $derived(invalidHttpOptions(requestOptions, draft?.edits ?? [], defaultsHttpOptionPath));
   const rowsEditable = (rows: unknown) => rows === undefined || (Array.isArray(rows) && rows.every(row => row && !Array.isArray(row) && typeof row === 'object' && (row.name === undefined || typeof row.name === 'string') && (row.value === undefined || typeof row.value === 'string')));
   const variablesEditable = (rows: unknown) => rows === undefined || (Array.isArray(rows) && rows.every(row => row && typeof row === 'object' && !Array.isArray(row) && (row.name === undefined || typeof row.name === 'string') && (row.value?.type !== 'string' || typeof row.value.data === 'string')));
   const provenance = $derived(view && draft ? defaultsProvenance(view.ancestors, view.path, draft.value) : []);
@@ -109,20 +91,6 @@
       dirty = true;
       notice = '';
     }
-  }
-  function setOption(name: 'timeout' | 'maxRedirects' | 'followRedirects', value: number | boolean | string) {
-    const previous = requestOptions?.[name];
-    if (!optionsEditable || previous === value || (previous === undefined && value === 'inherit')) return;
-    edit(['request', 'settings', 'http', name], value);
-  }
-  function setNumericOption(name: 'timeout' | 'maxRedirects', text: string) {
-    const value = text.trim();
-    const number = Number(value);
-    setOption(name, value === '' ? 'inherit' : /^\d+$/.test(value) && Number.isSafeInteger(number) ? number : value);
-  }
-  function numericOptionValue(name: 'timeout' | 'maxRedirects', value: unknown) {
-    if (value === undefined || value === 'inherit' || (name === 'timeout' && value === 0)) return '';
-    return typeof value === 'number' || typeof value === 'string' ? String(value) : '';
   }
   export async function save(): Promise<boolean> {
     if (!view || !draft || readOnly || !dirty || invalidOptions.length) return false;
@@ -188,40 +156,25 @@
             oninput={(event) => editText(['docs'], documentation, event.currentTarget.value)} />
         </div>
       </Tabs.Content>
-      <Tabs.Content value="Headers">{#if rowsEditable(headers)}<Rows rows={headers ?? []} path={['request', 'headers']} mode="headers" disabled={readOnly} onedit={edit} />{:else}<p>These headers are retained but cannot be edited here. Correct their structure in YAML and reload.</p>{/if}</Tabs.Content>
+      <Tabs.Content value="Headers">{#if rowsEditable(headers)}<Rows rows={headers ?? []} path={['request', 'headers']} mode="headers" rowOptions disabled={readOnly} onedit={edit} />{:else}<p>These headers are retained but cannot be edited here. Correct their structure in YAML and reload.</p>{/if}</Tabs.Content>
       <Tabs.Content value="Auth"><AuthFields auth={draft.value.request?.auth} path={['request', 'auth']} idPrefix={id + '-auth'} disabled={readOnly} onedit={edit} /></Tabs.Content>
-      <Tabs.Content value="Variables">{#if variablesEditable(variables)}<Rows rows={variables ?? []} path={['request', 'variables']} mode="variables" disabled={readOnly} onedit={edit} />{:else}<p>These variables are retained but cannot be edited here. Correct their structure in YAML and reload.</p>{/if}</Tabs.Content>
+      <Tabs.Content value="Variables">{#if variablesEditable(variables)}<Rows rows={variables ?? []} path={['request', 'variables']} mode="variables" rowOptions disabled={readOnly} onedit={edit} />{:else}<p>These variables are retained but cannot be edited here. Correct their structure in YAML and reload.</p>{/if}</Tabs.Content>
       <Tabs.Content value="Request options">
         {#if optionsEditable}
-          <div class="request-options">
-            <label for={id + '-timeout'}>Timeout (ms)</label>
-            <Input id={id + '-timeout'} inputmode="numeric" placeholder="Inherit" disabled={readOnly}
-              aria-invalid={invalidOptions.some(option => option.name === 'timeout')}
-              value={numericOptionValue('timeout', requestOptions?.timeout)} oninput={(event) => setNumericOption('timeout', event.currentTarget.value)} />
-            <label for={id + '-redirect-policy'}>Follow redirects</label>
-            <Select.Root type="single" value={redirectPolicy} items={redirectPolicies} allowDeselect={false} disabled={readOnly}
-              onValueChange={(value) => setOption('followRedirects', value === 'inherit' ? 'inherit' : value === 'follow')}>
-              <Select.Trigger id={id + '-redirect-policy'} class="w-full"><Select.Value /></Select.Trigger>
-              <Select.Content>
-                {#each redirectPolicies as option}<Select.Item value={option.value} label={option.label}>{option.label}</Select.Item>{/each}
-              </Select.Content>
-            </Select.Root>
-            <label for={id + '-max-redirects'}>Maximum redirects</label>
-            <Input id={id + '-max-redirects'} inputmode="numeric" placeholder="Inherit" disabled={readOnly}
-              aria-invalid={invalidOptions.some(option => option.name === 'maxRedirects')}
-              value={numericOptionValue('maxRedirects', requestOptions?.maxRedirects)} oninput={(event) => setNumericOption('maxRedirects', event.currentTarget.value)} />
-          </div>
-          <p>Redirects stay on the original origin.</p>
+          <HttpOptions {id} settings={requestOptions} path={defaultsHttpOptionPath} disabled={readOnly}
+            invalid={invalidOptions} sources={view.ancestors} onedit={edit} />
         {:else}
           <p role="alert">These request options are retained but cannot be edited here. Correct their structure in YAML and reload.</p>
         {/if}
       </Tabs.Content>
       <Tabs.Content value="Scripts">
-        <ScopedScripts {id} scripts={draft.value.request?.scripts} disabled={readOnly} onedit={edit} />
+        <ScopedScripts {id} scripts={draft.value.request?.scripts} sources={view.ancestors} disabled={readOnly} onedit={edit} />
       </Tabs.Content>
       <Tabs.Content value="Tests">
         {#if testsEditable}
-          <ScopedTests assertions={extensions?.nimblepost?.assertions} disabled={readOnly} onedit={edit} />
+          <ScopedTests assertions={extensions?.nimblepost?.assertions}
+            inheritedCount={view.ancestors.reduce((count, source) => count + source.tests.length, 0)}
+            disabled={readOnly} onedit={edit} />
         {:else}
           <p role="alert">This assertion structure must be edited in YAML.</p>
         {/if}
@@ -255,6 +208,4 @@
   .overview-fields { display: grid; gap: 8px; max-width: 720px; padding-block: 14px; }
   .overview-collection { display: grid; grid-template-columns: auto minmax(0, 160px) max-content; align-items: center; gap: 10px; padding-bottom: 6px; }
   .overview-fields label { color: var(--text-secondary); font-size: 12px; }
-  .request-options { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 144px); align-items: center; gap: 10px 16px; max-width: 340px; padding-block: 14px 4px; }
-  .request-options label { color: var(--text-secondary); font-size: 12px; }
 </style>

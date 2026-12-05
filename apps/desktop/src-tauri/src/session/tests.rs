@@ -32,7 +32,21 @@ async fn inspecting_descendant_sources_keeps_the_open_defaults_revision() {
     session
         .save(SaveInput {
             revision: parent.document.revision,
-            edits: vec![edit("X-Inherited")],
+            edits: vec![
+                edit("X-Inherited"),
+                FieldEdit {
+                    path: ["request", "settings", "http", "timeout"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    value: Some(serde_json::json!(4500)),
+                },
+                FieldEdit {
+                    path: ["request", "settings", "http", "followRedirects"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    value: Some(serde_json::json!(false)),
+                },
+            ],
         })
         .await
         .unwrap();
@@ -43,6 +57,10 @@ async fn inspecting_descendant_sources_keeps_the_open_defaults_revision() {
         .unwrap();
     assert_eq!(sources.document.revision, 0);
     assert_eq!(sources.ancestors[0].headers[0].name, "X-Inherited");
+    assert_eq!(
+        sources.ancestors[0].http_options,
+        serde_json::json!({"timeout":"4500","followRedirects":false,"maxRedirects":null})
+    );
     let saved = session
         .save(SaveInput {
             revision: child.document.revision,
@@ -1933,7 +1951,6 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
             edits: edits.clone(),
             secrets: BTreeMap::from([("token".into(), "supplied-secret-token".into())]),
             document: None,
-            allow_scripts: false,
             approved_origin: None,
         })
         .await
@@ -2011,7 +2028,7 @@ async fn included_examples_are_read_only() {
 }
 
 #[tokio::test]
-async fn desktop_executes_inline_hooks_only_for_an_enabled_send() {
+async fn desktop_send_runs_inline_hooks_and_tests_with_protected_origin_checks() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/{{{{path}}}}", listener.local_addr().unwrap());
     let document = serde_json::json!({
@@ -2019,25 +2036,31 @@ async fn desktop_executes_inline_hooks_only_for_an_enabled_send() {
         "http": {"method":"GET","url":url},
         "runtime":{"assertions":[{"expression":"response.status","operator":"eq","value":"418"}],"scripts":[
             {"type":"before-request","code":"api.variables.set('path','desktop');"},
-            {"type":"after-response","code":"if (response.status !== 200) throw new Error();"}
+            {"type":"after-response","code":"api.variables.set('phase', 'after');"},
+            {"type":"tests","code":"return response.status === 200 && api.variables.get('phase') === 'after';"}
         ]}
     });
     let session = Session::default();
-    let make_send = |allow_scripts| SendInput {
+    let make_send = || SendInput {
         path: "Untitled".into(),
         method: "GET".into(),
         url: url.clone(),
         document: Some(document.clone()),
-        allow_scripts,
         ..Default::default()
     };
+    let preview = session.resolve_request(make_send()).await.unwrap();
+    assert!(preview.origin.is_none());
+    assert!(preview.destination_issue.unwrap().contains("path"));
+
+    let mut protected = make_send();
+    protected.approved_origin = Some("http://127.0.0.1:1".into());
     assert!(
         session
-            .send(make_send(false))
+            .send(protected)
             .await
             .err()
             .unwrap()
-            .contains("Enable request scripts")
+            .contains("protected destination changed before sending")
     );
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -2054,9 +2077,11 @@ async fn desktop_executes_inline_hooks_only_for_an_enabled_send() {
             .await
             .unwrap();
     });
-    let response = session.send(make_send(true)).await.unwrap();
+    let response = session.send(make_send()).await.unwrap();
     assert_eq!(response.status, 200);
+    assert_eq!(response.assertions.len(), 2);
     assert_eq!(response.assertions[0].status, "failed");
+    assert_eq!(response.assertions[1].status, "passed");
     server.await.unwrap();
 }
 

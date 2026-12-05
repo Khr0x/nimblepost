@@ -20,6 +20,18 @@ test('query variable names and typed string values remain editable placeholders'
   assert.equal(requestUrlWithParams('/users', [{type:'query', name:'{{ key }}', value:{type:'string', data:'prefix {{value}} /'}}]), '/users?{{ key }}=prefix+{{value}}+%2F');
 });
 
+test('editing the URL preserves hidden sensitive rows with duplicate names and metadata', () => {
+  const sensitive = {type: 'query', name: 'tag', value: 'private&value', required: true, sensitive: true, description: 'Edit in Params'};
+  const visible = {type: 'query', name: 'tag', value: 'public'};
+  const draft = draftFrom({revision: 1, diagnostics: [], document: {http: {url: '/items?flag', params: [sensitive, visible]}}});
+  assert.equal(requestUrlWithParams(draft.value.http.url, draft.value.http.params), '/items?flag&tag=public');
+  assert.equal(editRequestUrl(draft, '/new?flag&tag=edited&page=2'), undefined);
+  assert.equal(draft.value.http.url, '/new?flag');
+  assert.deepEqual(draft.value.http.params, [sensitive, {...visible, value: 'edited'}, {type: 'query', name: 'page', value: '2'}]);
+  assert.equal(editRequestUrl(draft, '/new?flag'), undefined);
+  assert.deepEqual(draft.value.http.params, [sensitive]);
+});
+
 test('editing the displayed URL updates params once and preserves disabled rows and metadata', () => {
   const draft = draftFrom({revision:1, diagnostics:[], document:{http:{url:'/users?existing=1#results', params:[
     {type:'query', name:'tag', value:'one', description:'Keep me'},

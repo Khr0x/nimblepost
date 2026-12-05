@@ -9,7 +9,7 @@ export function editableDefaults(value: Config) {
 export function defaultsProvenance(ancestors: DefaultsSource[], path: string, value: Config) {
   const defaults = value.request;
   const optionNames: Record<string, string> = {
-    timeout: 'Timeout', followRedirects: 'Follow redirects', maxRedirects: 'Maximum redirects',
+    timeout: 'Timeout', followRedirects: 'Redirects', maxRedirects: 'Redirect limit',
   };
   const http = defaults?.settings?.http;
   const scripts = defaults?.scripts;

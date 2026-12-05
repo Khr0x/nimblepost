@@ -5,14 +5,16 @@ export function variableDifference(left: ResolvedVariable | undefined, right: Re
 
   const availabilityChanged = left.missing !== right.missing;
   const setupChanged = left.secret !== right.secret;
-  const publicValueChanged = !left.secret && !right.secret && !left.missing && !right.missing && left.value !== right.value;
-  const valueChanged = availabilityChanged || setupChanged || publicValueChanged;
+  const visibilityChanged = !!left.sensitive !== !!right.sensitive;
+  const publicValueChanged = !left.secret && !right.secret && !left.sensitive && !right.sensitive && !left.missing && !right.missing && left.value !== right.value;
+  const valueChanged = availabilityChanged || setupChanged || visibilityChanged || publicValueChanged;
   const sourceChanged = left.scope !== right.scope || (left.scope !== 'environment' && left.path !== right.path);
   if (!valueChanged && !sourceChanged) return null;
 
   let label = 'Source differs';
   if (availabilityChanged) label = 'Missing value';
   else if (setupChanged) label = 'Secret setup differs';
+  else if (visibilityChanged) label = 'Visibility differs';
   else if (publicValueChanged) label = 'Value differs';
   return { label, valueChanged, sourceChanged };
 }

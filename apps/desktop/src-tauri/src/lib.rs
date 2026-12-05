@@ -91,6 +91,7 @@ pub fn run() {
             commands::release_response,
             commands::save_document,
             commands::read_defaults,
+            commands::read_request_sources,
             commands::create_folder_defaults,
             commands::read_environment,
             commands::release_editor_revision,
