@@ -51,3 +51,102 @@ cargo run -p nimblepost-cli -- run users/create.yml --collection examples/basic-
 
 Desktop provides the editor, saving, and history, and shares the same engine
 and storage library. Collection-wide execution is planned.
+
+## Connect an MCP client
+
+The desktop installer includes the local MCP server. Install NimblePost in its final location, open **Workspace → Connect agent** and choose a client.
+
+For **Codex**, choose an access level and select **Connect** or **Copy command**. Run a copied command in your terminal (PowerShell on Windows). For a first connection, the command uses `codex mcp add nimblepost` with the installed executable and the selected permissions. Reopen an existing connection to choose **Update access** or copy the NimblePost `connect-codex --access` command. Both update paths preserve other settings on the registered server.
+
+| Codex access | Capabilities |
+| --- | --- |
+| Browse and prepare drafts (initial setting) | Browse workspaces and edit in-memory drafts. |
+| Run requests and read responses | Also send saved requests and drafts to any HTTP(S) API and read their responses. |
+| Full access | Also save or delete items where writes are allowed, and opt in to scripts per run with `allow_scripts: true`. |
+
+For **Claude Code** or **OpenCode**, choose the project where you use the agent. NimblePost adds its absolute executable path and the `mcp` argument to `.mcp.json` for Claude Code or `opencode.json[c]` for OpenCode. This project setup grants browsing and in-memory drafts. HTTP execution, response bodies, persistent edits, and scripts require the corresponding launch options below. The recorded executable path is specific to your machine. Review project configuration before sharing it. Repeating registration at the same path preserves the entry. A conflicting entry is reported with its file location.
+
+To verify permissions, start a new client session in the chosen project and call `get_context`. Claude Code may ask you to approve the project server. The registered executable works with Desktop closed. To remove the integration before uninstalling or after moving the app, remove just the `nimblepost` entry from the indicated client configuration. After moving, register again from the new location.
+
+### Optional standalone CLI
+
+Developers can also install the standalone executable and register it manually:
+
+```sh
+cargo install --locked --path bins/cli
+codex mcp add nimblepost -- nimblepost mcp
+claude mcp add nimblepost -- nimblepost mcp
+opencode mcp add nimblepost -- nimblepost mcp
+```
+
+Each client launches its own stdio process. The default profile is Desktop's
+application data directory. A connection can inspect the workspaces and
+collections registered in that profile and prepare in-memory drafts. Its active
+workspace, collection, environment, drafts and run IDs are local to that
+connection. Desktop can be closed. Use an isolated profile for a smaller
+catalog or a test project.
+
+The options below work with either executable. For the installed app, append options after `mcp` in the registered argument list.
+
+| Launch option | Capability |
+| --- | --- |
+| `--profile DIR` | Use the workspace registry, history and Desktop inbox under DIR. An empty profile starts with My Workspace. |
+| `--write` | Save or delete documents and references, or send a proposal to Desktop. Collection read-only flags apply. |
+| `--root DIR` | Permit attaching or creating collections under this directory. Repeat for additional directories. Already registered collections are accessible through the profile. |
+| `--allow-origin URL` | Permit execution at this exact HTTP(S) origin. Repeat for each approved destination. The motor checks the final origin after scripts and limits redirects to the initial origin. |
+| `--allow-any-origin` | Permit any resolved HTTP(S) destination for this connection. Each run stays bound to its initial origin. For an explicit list instead, use `--allow-origin`. |
+| `--allow-scripts` | Permit JavaScript when a particular run also supplies `allow_scripts: true`. |
+| `--share-responses` | Permit body reads for this connection. A read returns a JSON Pointer or up to 16 KiB of bytes. |
+| `--secret-env NAME=ENV_VAR` | Supply a declared secret at execution from a named process environment variable. |
+
+For example, to edit a test collection and send requests to the demo API from Codex:
+
+```sh
+codex mcp add nimblepost-dev -- nimblepost mcp --write --allow-origin http://127.0.0.1:3000 --share-responses
+```
+
+### Work with a collection
+
+1. Use `list_workspaces`, `select_workspace`, `list_collections` and `select_collection`. Collection IDs are the registered paths returned by the server. Folder and request IDs are relative to the collection. Filesystem and bundled requests use the same tools. Creation, folder management and file renames require filesystem collections.
+2. Use `list_items` or `search_requests`, then `get_request`. Inspect inherited configuration with `get_defaults`. Choose an environment with `select_environment` or pass it to a preview. `compare_environments` returns both origins and the variable differences.
+3. Use `edit_request` or `create_request` to obtain a draft ID. Apply an ordered batch with `update_request`, then review with `get_request_diff`. Saving checks the source revision. A conflict leaves the draft available for review or discard.
+4. Call `preview_request`, then `run_request` with the draft or saved request ID. Omit `environment` to use the active environment on this connection. Supply a name to override it or `""` to run without an environment. Pass the returned `run_id` to `get_run` to check completion or to `cancel_run` to cancel a pending request. Up to four runs are retained per connection. Starting another run evicts the oldest completed one. Metadata survives in `list_history`.
+5. After completion, read `get_test_results`, `get_response_headers` or `get_response_body` with the run ID. The execution and response tools advertise `outputSchema` for their `structuredContent`. Use `pointer: ""` to read the full parsed JSON value (up to 16 KiB), or a JSON Pointer to read a field. For text, binary, or larger bodies, omit `pointer` and read by byte `offset`. Each page includes `encoding` (`utf8` or `base64`). Use `next_offset` to continue until it equals `total_bytes`.
+6. Use `save_request` to persist a draft, or `open_in_desktop` to queue it for review. When proposals are waiting, choose **Workspace → Review agent drafts**, open the proposal in the editor and use **Save** when ready. Queued proposals survive client exit. Opening an existing request checks the original revision and protects unsaved Desktop edits.
+
+Execution history keeps the latest 200 records by default. The limit in Desktop
+**Settings → History** also applies to MCP sessions using the same profile.
+Desktop displays captured request URLs. The MCP `list_history` result contains
+execution metadata and request paths.
+
+### Edit a request
+
+The following `update_request` arguments change one header by row, add a query
+parameter at the first position of an empty parameter list and add a status test.
+
+```json
+{
+  "draft_id": 1,
+  "edits": [
+    {"path": ["http", "headers", "0", "value"], "value": "es-MX"},
+    {"path": ["http", "params", "0"], "value": {"name": "status", "value": "pending", "type": "query"}},
+    {"path": ["runtime", "assertions", "0"], "value": {"expression": "response.status", "operator": "eq", "value": "200"}}
+  ]
+}
+```
+
+Indices are zero-based strings. Use the next index to append, `null` to remove,
+and `disabled`, `required`, `sensitive` or `description` to edit row options.
+Use `{"path":["http","headers"],"order":[1,0]}` to reorder two rows, including
+rows with masked values. Read the request first so the indices refer to the
+intended rows. The batch is atomic. The same field edit format addresses
+`http.method`, `http.url`, `http.auth`, `http.body`, `runtime.variables`,
+`runtime.scripts`, `runtime.assertions` and `settings`. Use `get_environment`
+or `get_defaults` to obtain the revision before editing those documents.
+
+The client receives public collection data, including editable request templates,
+script source and configured assertions. Put credentials in declared secret
+variables. Authentication values, recognized credential fields and rows marked
+sensitive are masked in document views. The response body is data from the
+destination service and may contain private application data. Keep body
+sharing scoped to the clients and origins that need it.

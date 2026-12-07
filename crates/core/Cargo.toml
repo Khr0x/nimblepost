@@ -6,6 +6,7 @@ license.workspace = true
 description = "Local-first OpenCollection HTTP execution engine"
 
 [dependencies]
+dirs = "7"
 base64.workspace = true
 jsonschema = { workspace = true, features = ["arbitrary-precision"] }
 bigdecimal = "=0.4.11"
@@ -20,6 +21,7 @@ yaml-rust2.workspace = true
 yaml-edit.workspace = true
 tempfile.workspace = true
 serde.workspace = true
+sha2 = "=0.10.9"
 rquickjs = "=0.15.0"
 
 [dev-dependencies]

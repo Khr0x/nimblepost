@@ -40,6 +40,70 @@ impl PreparedRequest {
     pub fn variable_origins(&self) -> &BTreeMap<String, VariableOrigin> {
         &self.origins
     }
+
+    pub(crate) fn history_url(
+        &self,
+        loaded: &LoadedRequest,
+        variables: &Variables,
+        context: &ExecutionContext,
+    ) -> Option<String> {
+        let mut url = self.url.clone();
+        url.set_query(None);
+        if url.as_str().len() > 1024 {
+            return None;
+        }
+
+        let source = loaded.request.value["http"]["url"]
+            .as_str()?
+            .split('?')
+            .next()?;
+        let sensitive_names: BTreeSet<_> = sensitive_fields(loaded)
+            .flat_map(|(value, field)| placeholders(value, field).map_while(Result::ok))
+            .filter_map(|(_, name)| name)
+            .collect();
+        if placeholders(source, "http.url")
+            .map_while(Result::ok)
+            .filter_map(|(_, name)| name)
+            .any(|name| variables.private_for_history(name) || sensitive_names.contains(name))
+        {
+            return None;
+        }
+
+        // Check the original spelling as well as the decoded destination for reused secrets.
+        let expanded = variables.interpolate(source, "http.url").ok()?;
+        let original = expanded.split('?').next()?;
+        let decoded = percent_encoding::percent_decode_str(url.as_str()).decode_utf8_lossy();
+        let contains_private = |value: &str| {
+            !value.is_empty()
+                && (original.contains(value)
+                    || url.as_str().contains(value)
+                    || decoded.contains(value))
+        };
+        if variables
+            .private_history_values()
+            .chain(context.secrets.values().map(String::as_str))
+            .any(contains_private)
+            || sensitive_fields(loaded)
+                .filter_map(|(value, field)| variables.interpolate(value, field).ok())
+                .any(|value| contains_private(&value))
+            || self.headers.iter().any(|(name, value)| {
+                (value.is_sensitive() || crate::credentials::credential_key(name.as_str()))
+                    && value.to_str().is_ok_and(|text| {
+                        contains_private(text)
+                            || (name == AUTHORIZATION
+                                && text
+                                    .split_once(' ')
+                                    .is_some_and(|(_, token)| contains_private(token)))
+                    })
+            })
+            || self.url.query_pairs().any(|(name, value)| {
+                crate::credentials::credential_key(&name) && contains_private(&value)
+            })
+        {
+            return None;
+        }
+        Some(url.into())
+    }
 }
 
 pub struct ResponseHeader {
@@ -709,4 +773,58 @@ fn network_error(error: reqwest::Error) -> Error {
     } else {
         NetworkError::Transport
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn history_urls_omit_queries_and_destinations_with_private_values() {
+        let context = ExecutionContext {
+            overrides: BTreeMap::from([
+                ("baseUrl".into(), "https://example.test".into()),
+                ("apiKey".into(), "fixture-api-key".into()),
+                ("route".into(), "sensitive-route".into()),
+            ]),
+            secrets: BTreeMap::from([("unused".into(), "private path".into())]),
+        };
+        for (path, expected) in [
+            (
+                "/ability?key={{apiKey}}",
+                Some("https://example.test/ability"),
+            ),
+            ("/{{apiKey}}", None),
+            ("/{{route}}", None),
+            ("/private%20path", None),
+            ("/literal-auth-token", None),
+            ("/literal-query-token?token=literal-query-token", None),
+        ] {
+            let document = json!({
+                "info": {"type":"http", "name":"History fixture"},
+                "http": {
+                    "method":"GET",
+                    "url": format!("{{{{baseUrl}}}}{path}"),
+                    "headers":[
+                        {"name":"X-Private","value":"{{route}}","sensitive":true},
+                        {"name":"Authorization","value":"Bearer literal-auth-token"}
+                    ]
+                }
+            });
+            let loaded = LoadedRequest::standalone(
+                Document::from_yaml("request.yml", document.to_string()).unwrap(),
+            )
+            .unwrap();
+            let variables = Variables::new(&loaded, &context).unwrap();
+            let prepared = prepare_http(&loaded, &variables).unwrap();
+            assert_eq!(
+                prepared
+                    .history_url(&loaded, &variables, &context)
+                    .as_deref(),
+                expected,
+                "{path}"
+            );
+        }
+    }
 }

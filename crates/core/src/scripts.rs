@@ -63,13 +63,14 @@ pub async fn run_request_with_origin(
     approved_origin: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse> {
-    run_request_buffered(
+    run_request_with_history(
         loaded,
         context,
         allow_scripts,
         approved_origin,
         cancel,
         false,
+        None,
     )
     .await
     .map(HttpResponse::into_heap)
@@ -84,24 +85,27 @@ pub async fn run_request_with_reclaimable_body(
     approved_origin: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<HttpResponse<ResponseBody>> {
-    run_request_buffered(
+    run_request_with_history(
         loaded,
         context,
         allow_scripts,
         approved_origin,
         cancel,
         true,
+        None,
     )
     .await
 }
 
-async fn run_request_buffered(
+/// Capture the initial display URL after preparing the same request that will be sent.
+pub async fn run_request_with_history(
     loaded: &LoadedRequest,
     context: &ExecutionContext,
     allow_scripts: bool,
     approved_origin: Option<&str>,
     cancel: &CancellationToken,
     reclaimable: bool,
+    history_url: Option<&mut Option<String>>,
 ) -> Result<HttpResponse<ResponseBody>> {
     validate_http(loaded, allow_scripts, true)?;
     let path = loaded.request.path();
@@ -166,6 +170,9 @@ async fn run_request_buffered(
             "http.url",
             "The protected destination changed before sending. Check the URL or request script.",
         ));
+    }
+    if let Some(history_url) = history_url {
+        *history_url = prepared.history_url(loaded, &variables, context);
     }
     let started = Instant::now();
     let mut response = execute_with_buffer(prepared, cancel, reclaimable).await?;

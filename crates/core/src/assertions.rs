@@ -14,6 +14,9 @@ pub struct AssertionResult {
     pub index: usize,
     pub status: &'static str,
     pub message: &'static str,
+    /// Public numeric evidence for status/time checks, available to interactive callers.
+    #[serde(skip)]
+    pub numeric_comparison: Option<(Value, u64)>,
 }
 
 impl AssertionResult {
@@ -32,6 +35,7 @@ impl AssertionResult {
             index,
             status,
             message,
+            numeric_comparison: None,
         }
     }
 }
@@ -173,7 +177,16 @@ pub(crate) fn evaluate(
                     None => unreachable!("JSON assertion requires parsed body"),
                 },
             };
-            AssertionResult::new("declarative", check.index, result)
+            let mut output = AssertionResult::new("declarative", check.index, result);
+            if check.expected.is_number() {
+                let actual = match check.selector {
+                    Selector::Status => Some(u64::from(response.status)),
+                    Selector::Time => Some(elapsed_ms),
+                    _ => None,
+                };
+                output.numeric_comparison = actual.map(|v| (check.expected.clone(), v));
+            }
+            output
         })
         .collect()
 }

@@ -6,7 +6,7 @@ use std::{
 
 use nimblepost_core::{
     CancellationToken, Document, DocumentKind, Error, ExecutionContext, LoadedRequest,
-    NetworkError, execute, load_request, prepare,
+    NetworkError, execute, load_request, prepare, run_request_with_history,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -643,9 +643,22 @@ async fn connection_failure_is_readable_and_does_not_leak_url_values() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let yaml = basic_yaml("").replace("/users", "/users?token=TOP_SECRET");
-    let error = run(&yaml, &url).await.err().unwrap();
+    let mut history_url = None;
+    let error = run_request_with_history(
+        &request(&yaml),
+        &context(&url),
+        false,
+        None,
+        &CancellationToken::new(),
+        false,
+        Some(&mut history_url),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(matches!(error, Error::Network(NetworkError::Connect)));
     assert!(!format!("{error:?} {error}").contains("TOP_SECRET"));
+    assert_eq!(history_url, Some(format!("{url}/users")));
 }
 
 #[tokio::test]

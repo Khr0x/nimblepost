@@ -12,6 +12,7 @@
 		heading,
 		onclose,
 		closeDisabled = false,
+		leading,
 		actions,
 		children,
 		...restProps
@@ -19,6 +20,7 @@
 		heading: string;
 		onclose: () => void;
 		closeDisabled?: boolean;
+		leading?: Snippet;
 		actions?: Snippet;
 	} = $props();
 </script>
@@ -30,6 +32,7 @@
 	{...restProps}
 >
 	<div class="flex min-h-[28px] items-center gap-2">
+		{@render leading?.()}
 		<DialogTitle class="min-w-0 flex-1 break-words">{heading}</DialogTitle>
 		{@render actions?.()}
 		<Button variant="ghost" size="icon-sm" class="size-[28px] text-muted-foreground"

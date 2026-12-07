@@ -219,6 +219,14 @@ impl Store {
             registry,
         })
     }
+    /// Reload references after another Desktop or MCP process has edited the registry.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        if let Some(path) = &self.path {
+            *self = Self::open(path.clone())?;
+        }
+        Ok(())
+    }
+
     fn check_revision(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -247,9 +255,17 @@ impl Store {
         edit(&mut registry)?;
         registry.validate()?;
         if let Some(path) = &self.path {
-            self.check_revision()?;
             let parent = path.parent().ok_or("Invalid workspace storage location")?;
             fs::create_dir_all(parent).map_err(|error| error.kind().to_string())?;
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path.with_extension("lock"))
+                .map_err(|error| error.kind().to_string())?;
+            lock.lock().map_err(|error| error.kind().to_string())?;
+            self.check_revision()?;
             let bytes = serde_json::to_vec_pretty(&registry).map_err(|error| error.to_string())?;
             if bytes.len() > 1024 * 1024 {
                 return Err("Workspace references exceed 1 MiB".into());
@@ -261,7 +277,6 @@ impl Store {
                 .and_then(|_| temporary.as_file().sync_all())
                 .map_err(|error| error.kind().to_string())?;
             self.check_revision()?;
-            // ponytail: one app writer and path-based conflict checks, like history; use OS locking if multiple instances must edit concurrently.
             temporary
                 .persist(path)
                 .map_err(|error| error.error.kind().to_string())?;

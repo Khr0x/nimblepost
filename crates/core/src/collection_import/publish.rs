@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     CancellationToken,
-    storage::{WRITER, validate_new_name},
+    storage::{validate_new_name, writer_lock},
 };
 
 use super::{CollectionImportPlan, ImportError, ImportResult, check_cancel, openapi};
@@ -48,7 +48,7 @@ impl CollectionImportPlan {
         let environment =
             openapi::prepare_environment(chosen.iter().map(|id| &self.preview.items[*id]), 0)?;
         validate_new_name(parent, &self.preview.name, folder).map_err(|_| ImportError::new("invalid-path", "Destination", "Use a folder name with 1–64 ASCII letters, digits, hyphens or underscores, excluding reserved names."))?;
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(destination_io)?;
         let parent = fs::canonicalize(parent).map_err(destination_io)?;
         for ancestor in parent.ancestors() {
             match ancestor.join("opencollection.yml").symlink_metadata() {

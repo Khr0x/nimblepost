@@ -27,6 +27,7 @@ test('Debian lifecycle rejects installation, launch, uninstall and data-preserva
         fi
       fi
     }
+    node() { [ "$1" = scripts/verify-installed-mcp.mjs ] && [ "$2" = /usr/bin/NimblePost ] && [ "$MODE" != mcp ]; }
     dbus-run-session() { [ "$MODE" != launch ]; }
     test() {
       if [ "$*" = '! -e /usr/bin/NimblePost' ]; then [ "$MODE" != binary ]; else builtin test "$@"; fi
@@ -43,7 +44,7 @@ for (const path of process.argv.slice(2)) console.log(createHash('sha256').updat
 `, { mode: 0o755 });
     // Extensionless Node entry points use the nearest package type.
     writeFileSync(join(directory, 'package.json'), '{"type":"module"}');
-    for (const mode of ['ok', 'architecture', 'packages', 'install', 'launch', 'uninstall', 'binary', 'data']) {
+    for (const mode of ['ok', 'architecture', 'packages', 'install', 'mcp', 'launch', 'uninstall', 'binary', 'data']) {
       const cwd = join(directory, mode);
       const runner = join(cwd, 'runner temp');
       mkdirSync(join(cwd, 'examples/basic-http'), { recursive: true });

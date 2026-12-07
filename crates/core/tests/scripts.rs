@@ -1,5 +1,6 @@
 use nimblepost_core::{
     CancellationToken, Document, Error, ExecutionContext, LoadedRequest, run_request,
+    run_request_with_history,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,7 +43,9 @@ async fn request(url: &str, scripts: &[(&str, &str)]) -> LoadedRequest {
 #[tokio::test]
 async fn scripts_run_only_when_enabled_and_do_not_persist_writes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/{{{{input}}}}", listener.local_addr().unwrap());
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{origin}/{{{{input}}}}?token={{{{secret_token}}}}");
+    let expected_history_url = format!("{origin}/changed");
     let loaded = request(
         &url,
         &[
@@ -93,7 +96,10 @@ async fn scripts_run_only_when_enabled_and_do_not_persist_writes() {
                 assert!(count > 0);
                 received.extend_from_slice(&buffer[..count]);
             }
-            assert!(received.starts_with(b"GET /changed HTTP/1.1\r\n"));
+            assert!(
+                received
+                    .starts_with(b"GET /changed?token=sample-secret-not-for-script HTTP/1.1\r\n")
+            );
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await
@@ -101,13 +107,23 @@ async fn scripts_run_only_when_enabled_and_do_not_persist_writes() {
         }
     });
     for _ in 0..2 {
+        let mut history_url = None;
         assert_eq!(
-            run_request(&loaded, &context, true, &cancel)
-                .await
-                .unwrap()
-                .status,
+            run_request_with_history(
+                &loaded,
+                &context,
+                true,
+                None,
+                &cancel,
+                false,
+                Some(&mut history_url)
+            )
+            .await
+            .unwrap()
+            .status,
             200
         );
+        assert_eq!(history_url.as_deref(), Some(expected_history_url.as_str()));
     }
     server.await.unwrap();
     assert_eq!(

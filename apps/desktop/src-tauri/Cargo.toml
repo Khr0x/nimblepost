@@ -20,6 +20,11 @@ native-inspector = ["native-validation", "tauri/devtools"]
 
 [dependencies]
 base64.workspace = true
+clap.workspace = true
+dirs = "7"
+jsonc-parser = { version = "0.32", features = ["cst", "serde"] }
+toml_edit = "0.25"
+nimblepost-cli = { path = "../../../bins/cli" }
 nimblepost-core = { path = "../../../crates/core" }
 notify = "=8.2.0"
 serde.workspace = true

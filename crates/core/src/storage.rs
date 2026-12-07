@@ -10,13 +10,25 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     str::FromStr,
-    sync::Mutex,
 };
 use yaml_edit::AsYaml;
 use yaml_edit::path::YamlPath;
 
-// ponytail: one writer lock for the initial single-request app; per-file locks if contention matters.
-pub(crate) static WRITER: Mutex<()> = Mutex::new(());
+/// Serialize revision checks and file replacement across Desktop and MCP processes.
+pub(crate) fn writer_lock() -> std::io::Result<fs::File> {
+    let cache =
+        dirs::cache_dir().ok_or_else(|| std::io::Error::other("No user cache directory"))?;
+    let directory = cache.join("dev.nimblepost.desktop");
+    fs::create_dir_all(&directory)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("storage.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
 const MAX_EDITS: usize = 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -725,7 +737,7 @@ fn check_revision(original: &Document) -> Result<fs::Metadata> {
 /// Atomically replace one opened document, preserving permissions and checking its original bytes twice.
 pub async fn save_document(original: Document, edited: Document) -> Result<Document> {
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         if original.path() != edited.path() {
             return Err(original.error("path", "The document destination changed"));
         }
@@ -877,7 +889,7 @@ async fn write_environment_value(
     }
     let collection = crate::collection::optional_collection(&root).await?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         let bundled = collection
             .as_ref()
             .filter(|doc| doc.value()["bundled"] == true);
@@ -1021,7 +1033,7 @@ pub async fn delete_environment_with_revision(
         .map_err(|e| Error::io(&root, e))?;
     let collection = crate::collection::optional_collection(&root).await?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         if let Some(collection) = collection.filter(|doc| doc.value()["bundled"] == true) {
             return crate::bundled::delete_environment(&collection, original).map(Some);
         }
@@ -1050,7 +1062,7 @@ pub async fn create_folder_defaults(
     let document = scope.document.edited(DocumentKind::Folder, &edits)?;
     document.validate(DocumentKind::Folder)?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         write_new_document(&document)?;
         Ok(document)
     })
@@ -1122,7 +1134,7 @@ pub(crate) fn validate_new_name(root: &Path, name: &str, file_name: &str) -> Res
 /// Create a filesystem collection in a new folder; never reuse an existing destination.
 pub async fn create_collection(parent: PathBuf, name: String, folder: String) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         validate_new_name(&parent, &name, &folder)?;
         let parent = fs::canonicalize(&parent).map_err(|e| Error::io(&parent, e))?;
         let root = parent.join(folder);
@@ -1227,7 +1239,7 @@ pub async fn rename_folder(root: PathBuf, folder: String, name: String) -> Resul
         .map_err(|e| Error::io(&root, e))?;
     crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         validate_folder_name(&root, &name, &name)?;
         let source = directory_within(&root, &folder)?;
         if source == root {
@@ -1267,7 +1279,7 @@ pub async fn create_folder(
         .map_err(|e| Error::io(&root, e))?;
     crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         validate_folder_name(&root, &name, &folder)?;
         if Path::new(&parent).components().count() >= 64 {
             return Err(Error::config(
@@ -1294,6 +1306,23 @@ pub async fn create_folder(
     })
     .await
     .map_err(|_| Error::config("", "folder", "Could not create the folder"))?
+}
+
+pub fn suggested_request_filename(root: &Path, name: &str) -> String {
+    let stem = name
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let stem = stem.chars().take(56).collect::<String>();
+    if stem.is_empty() {
+        "request".into()
+    } else if request_name(root, name, &stem).is_err() {
+        format!("request-{stem}")
+    } else {
+        stem
+    }
 }
 
 /// Create a request in an existing collection folder with an exclusive, validated YAML write.
@@ -1389,22 +1418,9 @@ async fn create_request_from_source(
         .map_err(|e| Error::io(&root, e))?;
     crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         let file_name = if file_name.is_empty() {
-            let stem = name
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("-")
-                .to_ascii_lowercase();
-            let stem = stem.chars().take(56).collect::<String>();
-            if stem.is_empty() {
-                "request".into()
-            } else if request_name(&root, &name, &stem).is_err() {
-                format!("request-{stem}")
-            } else {
-                stem
-            }
+            suggested_request_filename(&root, &name)
         } else {
             file_name
         };
@@ -1496,7 +1512,7 @@ pub async fn delete_request(root: PathBuf, original: Document) -> Result<()> {
         .map_err(|e| Error::io(&root, e))?;
     crate::collection::require_filesystem(&root).await?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         request_parent(&root, &original)?;
         check_revision(&original)?;
         // ponytail: the final unlink can race external writers; use handle-relative OS APIs if stronger protection is required.
@@ -1535,7 +1551,7 @@ async fn copy_request(
     }
     let copy = Document::from_yaml(destination, edited.original())?;
     tokio::task::spawn_blocking(move || {
-        let _writer = WRITER.lock().unwrap();
+        let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         let metadata = check_revision(&original)?;
         write_new_with_permissions(&copy, Some(metadata.permissions()))?;
         if rename {

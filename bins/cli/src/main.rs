@@ -1,5 +1,6 @@
 use base64::Engine;
 use clap::{Parser, Subcommand};
+use nimblepost_cli::{mcp, parse_variable};
 use nimblepost_core::{
     CancellationToken, Document, Error, ExecutionContext, LoadedRequest, load_request, run_request,
 };
@@ -18,6 +19,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve NimblePost tools to a local MCP client over standard input/output.
+    Mcp(mcp::Options),
     /// Execute one YAML request using the shared Rust core.
     Run {
         request: PathBuf,
@@ -36,17 +39,19 @@ enum Command {
     },
 }
 
-fn parse_variable(text: &str) -> std::result::Result<(String, String), String> {
-    let (name, value) = text.split_once('=').ok_or("Use NAME=VALUE")?;
-    if name.is_empty() {
-        return Err("Variable name cannot be empty".into());
-    }
-    Ok((name.into(), value.into()))
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Args::parse()).await {
+    let command = Args::parse().command;
+    if let Command::Mcp(options) = command {
+        return match mcp::serve(options).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match run(command).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(3),
         Err(error @ Error::Cancelled) => {
@@ -60,7 +65,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> nimblepost_core::Result<bool> {
+async fn run(command: Command) -> nimblepost_core::Result<bool> {
     let Command::Run {
         request,
         collection,
@@ -68,7 +73,10 @@ async fn run(args: Args) -> nimblepost_core::Result<bool> {
         variables,
         secret_environment,
         allow_scripts,
-    } = args.command;
+    } = command
+    else {
+        unreachable!()
+    };
     let mut overrides = BTreeMap::new();
     for (name, value) in variables {
         if overrides.insert(name, value).is_some() {

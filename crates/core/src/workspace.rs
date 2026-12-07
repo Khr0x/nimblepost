@@ -180,7 +180,7 @@ fn relative_path(root: &Path, path: &Path) -> Result<String> {
         .replace('\\', "/"))
 }
 
-pub(crate) fn skip_folder_entry(name: &str) -> bool {
+pub fn skip_folder_entry(name: &str) -> bool {
     name.starts_with('.') || ["node_modules", "scripts", "fixtures", "auth"].contains(&name)
 }
 

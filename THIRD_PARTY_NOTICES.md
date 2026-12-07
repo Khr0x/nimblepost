@@ -63,6 +63,14 @@ The [SIL Open Font License 1.1](https://github.com/Khr0x/nimblepost/blob/main/ap
 is retained alongside the font and included in the desktop bundle as
 `licenses/Inter-OFL.txt`.
 
+## Agent logos
+
+The Codex, Claude Code and OpenCode SVGs in `apps/desktop/src/assets/agents/`
+come from [Lobe Icons](https://github.com/lobehub/lobe-icons/tree/979a584b5e04a0354532c3ec296092ce57d9a9c9/packages/static-svg/icons),
+package `@lobehub/icons-static-svg` 1.107.0. Copyright (c) 2023 LobeHub.
+The [MIT license](https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/LICENSE)
+uses the permission terms reproduced above. The product marks belong to their respective owners.
+
 ## Package dependencies
 
 JavaScript and Rust dependency versions are recorded in `package-lock.json`

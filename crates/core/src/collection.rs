@@ -137,6 +137,17 @@ impl Document {
             }
     }
 
+    /// Complete physical source at the time this document was opened.
+    pub fn revision_source(&self) -> &str {
+        self.backing
+            .as_ref()
+            .map_or(self.source.as_str(), |b| b.source())
+    }
+
+    pub fn is_bundled(&self) -> bool {
+        self.backing.is_some()
+    }
+
     pub fn original(&self) -> &str {
         &self.source
     }
@@ -318,6 +329,24 @@ impl LoadedRequest {
             environment,
             dotenv: false,
         })
+    }
+
+    /// Resolve an unsaved request with the defaults of its intended filesystem folder.
+    pub async fn in_folder(
+        root: &Path,
+        folder: &Path,
+        request: Document,
+        environment: Option<&str>,
+    ) -> Result<Self> {
+        let mut loaded = Self::in_collection(root, request, environment).await?;
+        if !folder.as_os_str().is_empty() {
+            let scope = load_defaults(root, folder).await?;
+            loaded.defaults = scope.ancestors;
+            if !scope.missing {
+                loaded.defaults.push(scope.document);
+            }
+        }
+        Ok(loaded)
     }
 
     /// A standalone request has no collection defaults or implicit environment.

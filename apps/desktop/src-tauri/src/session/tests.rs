@@ -1511,6 +1511,7 @@ async fn sends_untitled_in_memory_with_or_without_a_collection() {
             .unwrap();
         assert!(!history.contains("in-memory-secret"));
         assert!(!history.contains("dashboard"));
+        assert!(session.history().entries[0].collection_key.is_none());
     }
 }
 
@@ -1892,11 +1893,12 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
     }
     let session = Session::default();
     session.init_history(directory.join("history.json"));
-    session.open(directory.clone()).await.unwrap();
+    let collection = session.open(directory.clone()).await.unwrap();
     let view = session.read_request("users/create.yml").await.unwrap();
     let saved_source = std::fs::read_to_string(directory.join("users/create.yml")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
+    let expected_history_url = format!("{address}/users");
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut bytes = vec![];
@@ -1961,6 +1963,16 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
         saved_source
     );
     let history = std::fs::read_to_string(directory.join("history.json")).unwrap();
+    let entry = &session.history().entries[0];
+    assert_eq!(entry.request_path, "users/create.yml");
+    assert_eq!(
+        entry.request_url.as_deref(),
+        Some(expected_history_url.as_str())
+    );
+    assert_eq!(
+        entry.collection_key.as_deref(),
+        Some(collection.history_key.as_str())
+    );
     for forbidden in [
         "supplied-secret-token",
         "secret body value",
@@ -1968,7 +1980,7 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
         "secret query",
         "secret header value",
         "baseUrl",
-        "127.0.0.1",
+        "?query",
     ] {
         assert!(!history.contains(forbidden));
     }
@@ -2003,6 +2015,39 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
     assert!(session.history().entries.is_empty());
     server.await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn saves_history_settings_and_returns_the_trimmed_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("history.json");
+    let session = Session::default();
+    session.init_history(path.clone());
+    assert_eq!(session.history().retention.unwrap().limit, 200);
+    for request in ["old.yml", "new.yml"] {
+        assert!(
+            session
+                .record_history(HistoryEntry::new(
+                    request,
+                    "GET",
+                    Some(200),
+                    "response",
+                    1,
+                    0
+                ))
+                .await
+                .is_none()
+        );
+    }
+    let view = session.set_history_limit(1).await.unwrap();
+    assert_eq!(view.retention.unwrap().limit, 1);
+    assert_eq!(view.entries.len(), 1);
+    assert_eq!(view.entries[0].request_path, "new.yml");
+    assert!(session.set_history_limit(0).await.is_err());
+    session.clear_history().await.unwrap();
+    let reopened = History::open(path).unwrap();
+    assert_eq!(reopened.limit(), 1);
+    assert!(reopened.entries().is_empty());
 }
 
 #[tokio::test]

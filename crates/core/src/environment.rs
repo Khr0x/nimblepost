@@ -65,6 +65,18 @@ pub(crate) struct Variables {
 }
 
 impl Variables {
+    pub(crate) fn private_for_history(&self, name: &str) -> bool {
+        crate::credentials::credential_key(name)
+            || self.values.get(name).is_some_and(Variable::redacted)
+    }
+
+    pub(crate) fn private_history_values(&self) -> impl Iterator<Item = &str> {
+        self.values
+            .iter()
+            .filter(|(name, _)| self.private_for_history(name))
+            .filter_map(|(_, variable)| variable.value.as_deref())
+    }
+
     pub(crate) fn has_private_values(&self) -> bool {
         self.values
             .values()
