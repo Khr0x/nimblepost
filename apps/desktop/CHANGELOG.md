@@ -1,5 +1,21 @@
 # @nimblepost/desktop
 
+## 0.2.0-alpha.9
+
+### Minor Changes
+
+- eb75364: Connect the built-in MCP server with Codex, Claude Code or OpenCode from Desktop. Agents can browse workspaces, prepare and review request drafts, and send requests with explicit permissions.
+  
+  The Codex setup dialog supports choosing access, connecting directly, or copying a terminal command. HTTP execution can be enabled for new APIs at connection time.
+  
+  Execution and response tools advertise structured result schemas. Requests use the connection's selected environment by default, and the setup dialog explains the access granted to each client.
+
+### Patch Changes
+
+- eb75364: Choose how many executions to keep under Settings → History. The default is 200 per profile.
+- eb75364: Show the resolved request URL in History and open the saved request from its URL.
+- eb75364: Identify requests by collection and path in History and open the request editor directly from an execution.
+
 ## 0.2.0-alpha.8
 
 ### Patch Changes

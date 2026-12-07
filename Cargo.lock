@@ -2414,7 +2414,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nimblepost-cli"
-version = "0.2.0-alpha.8"
+version = "0.2.0-alpha.9"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "nimblepost-core"
-version = "0.2.0-alpha.8"
+version = "0.2.0-alpha.9"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "nimblepost-desktop"
-version = "0.2.0-alpha.8"
+version = "0.2.0-alpha.9"
 dependencies = [
  "base64 0.22.1",
  "clap",
