@@ -105,11 +105,15 @@ export function nextGitOperationId() { return ++gitOperationId; }
 export interface AgentProposal { id: string; name: string; workspace: number; root: string; request: string | null; folder: string }
 export type AgentClient = 'Codex' | 'Claude Code' | 'OpenCode';
 export type CodexAccess = 'browse' | 'requests' | 'full';
+export type ClaudeScope = 'user' | 'project';
 export interface CodexSetup { access: CodexAccess | null; commands: Record<CodexAccess, string> }
+export interface AgentCommands { claudeUser: string; claudeProject: string; opencode: string }
 export interface AgentRegistration { configFile: string; alreadyRegistered: boolean }
 export const api = {
   codexConnectionSetup: () => invoke<CodexSetup>('codex_connection_setup'),
-  registerAgent: (client: AgentClient, access?: CodexAccess) => invoke<AgentRegistration | null>('register_agent', { client, access }),
+  agentConnectionCommands: () => invoke<AgentCommands>('agent_connection_commands'),
+  registerAgent: (client: AgentClient, access?: CodexAccess, claudeScope?: ClaudeScope) =>
+    invoke<AgentRegistration | null>('register_agent', { client, access, claudeScope }),
   agentDrafts: () => invoke<AgentProposal[]>('list_agent_drafts'),
   openAgentDraft: (id: string) => invoke<{ original: RequestInfo; edits: FieldEdit[] }>('open_agent_draft', { id }),
   dismissAgentDraft: (id: string) => invoke<void>('dismiss_agent_draft', { id }),

@@ -64,9 +64,13 @@ For **Codex**, choose an access level and select **Connect** or **Copy command**
 | Run requests and read responses | Also send saved requests and drafts to any HTTP(S) API and read their responses. |
 | Full access | Also save or delete items where writes are allowed, and opt in to scripts per run with `allow_scripts: true`. |
 
-For **Claude Code** or **OpenCode**, choose the project where you use the agent. NimblePost adds its absolute executable path and the `mcp` argument to `.mcp.json` for Claude Code or `opencode.json[c]` for OpenCode. This project setup grants browsing and in-memory drafts. HTTP execution, response bodies, persistent edits, and scripts require the corresponding launch options below. The recorded executable path is specific to your machine. Review project configuration before sharing it. Repeating registration at the same path preserves the entry. A conflicting entry is reported with its file location.
+For **Claude Code**, choose **All projects** and **Connect** to register in your local Claude Code profile (`~/.claude.json` by default). The connection is available in local Claude Code sessions, including the **Code** tab in Claude Desktop. Choose **One project** to write `.mcp.json` in the folder you open in Claude Code. **Copy command** uses `claude mcp add` with the selected scope. Run the project-scoped command from your project folder. Claude Code may ask you to approve the project server. An existing project entry takes precedence over the profile entry. From a terminal, `claude mcp get nimblepost` shows the connection status.
 
-To verify permissions, start a new client session in the chosen project and call `get_context`. Claude Code may ask you to approve the project server. The registered executable works with Desktop closed. To remove the integration before uninstalling or after moving the app, remove just the `nimblepost` entry from the indicated client configuration. After moving, register again from the new location.
+For **OpenCode**, choose the project where you use the agent. NimblePost registers its absolute executable path and the `mcp` argument in `opencode.json[c]`. For OpenCode 2, you can also use **Copy command** and run `opencode mcp add` from your project folder.
+
+These connections grant browsing and in-memory drafts. HTTP execution, response bodies, persistent edits, and scripts require the corresponding launch options below. The recorded executable path is specific to your machine. Review project configuration before sharing it. Repeating registration at the same path preserves the entry. A conflicting entry is reported with its file location.
+
+To verify permissions, start a new client session and call `get_context`. The registered executable works with Desktop closed. To remove the integration before uninstalling or after moving the app, remove just the `nimblepost` entry from the indicated client configuration. After moving, register again from the new location.
 
 ### Optional standalone CLI
 
@@ -75,7 +79,7 @@ Developers can also install the standalone executable and register it manually:
 ```sh
 cargo install --locked --path bins/cli
 codex mcp add nimblepost -- nimblepost mcp
-claude mcp add nimblepost -- nimblepost mcp
+claude mcp add --scope user nimblepost -- nimblepost mcp
 opencode mcp add nimblepost -- nimblepost mcp
 ```
 
