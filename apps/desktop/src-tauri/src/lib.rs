@@ -58,6 +58,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             agent_registration::codex_connection_setup,
+            agent_registration::agent_connection_commands,
             agent_registration::register_agent,
             agent_drafts::list_agent_drafts,
             agent_drafts::open_agent_draft,

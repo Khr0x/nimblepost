@@ -21,6 +21,13 @@ pub enum Client {
     OpenCode,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeScope {
+    User,
+    Project,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Registration {
@@ -40,6 +47,18 @@ fn codex_config() -> Result<PathBuf, String> {
         return Err("CODEX_HOME must be an absolute path.".into());
     }
     Ok(home.join("config.toml"))
+}
+
+fn claude_user_config(config_dir: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    let dir = config_dir
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .ok_or("Cannot locate the Claude Code configuration directory.")?;
+    if !dir.is_absolute() {
+        return Err("CLAUDE_CONFIG_DIR must be an absolute path.".into());
+    }
+    Ok(dir.join(".claude.json"))
 }
 
 fn project_config(client: Client, project: &Path) -> Result<PathBuf, String> {
@@ -151,10 +170,24 @@ fn edit_json(client: Client, original: &str, executable: &str) -> Result<Option<
         .object_value()
         .ok_or("Expected a configuration object.")?;
     let key = if opencode { "mcp" } else { "mcpServers" };
-    let servers = object
+    let root_servers = object
         .object_value_or_create(key)
         .ok_or("Expected a server configuration object.")?;
-    if let Some(existing) = servers.get("nimblepost") {
+    // A legacy server named "servers" has a type or enabled value of its own.
+    let v2_servers = opencode
+        .then(|| root_servers.object_value("servers"))
+        .flatten()
+        .filter(|servers| {
+            let legacy_type = servers.get("type").and_then(|prop| prop.value());
+            let legacy_enabled = servers.get("enabled").and_then(|prop| prop.value());
+            legacy_type.is_none_or(|value| value.as_string_lit().is_none())
+                && legacy_enabled.is_none_or(|value| value.as_boolean_lit().is_none())
+        });
+    let servers = v2_servers.as_ref().unwrap_or(&root_servers);
+    if let Some(existing) = servers
+        .get("nimblepost")
+        .or_else(|| root_servers.get("nimblepost"))
+    {
         let text = existing.value().ok_or(CONFLICT)?.to_string();
         let obj: Value =
             jsonc_parser::parse_to_serde_value(&text, &options).map_err(|_| CONFLICT)?;
@@ -162,6 +195,7 @@ fn edit_json(client: Client, original: &str, executable: &str) -> Result<Option<
             obj["type"] == "local"
                 && obj["command"] == serde_json::json!([executable, "mcp"])
                 && obj["enabled"] != false
+                && obj["disabled"] != true
         } else {
             obj["command"] == executable
                 && obj["args"] == serde_json::json!(["mcp"])
@@ -169,7 +203,9 @@ fn edit_json(client: Client, original: &str, executable: &str) -> Result<Option<
         };
         return if same { Ok(None) } else { Err(CONFLICT.into()) };
     }
-    let entry = if opencode {
+    let entry = if v2_servers.is_some() {
+        json!({type: "local", command: [executable, "mcp"]})
+    } else if opencode {
         json!({type: "local", command: [executable, "mcp"], enabled: true})
     } else {
         json!({type: "stdio", command: executable, args: ["mcp"]})
@@ -269,7 +305,7 @@ pub struct CodexSetup {
     commands: std::collections::BTreeMap<CodexAccess, String>,
 }
 
-fn connection_command(executable: &str, access: CodexAccess, registered: bool) -> String {
+fn quote_terminal_path(executable: &str) -> String {
     #[cfg(not(windows))]
     let quoted = executable.replace('\'', "'\\''");
     #[cfg(windows)]
@@ -280,15 +316,46 @@ fn connection_command(executable: &str, access: CodexAccess, registered: bool) -
         result.push(c);
         result
     });
+    format!("'{quoted}'")
+}
+
+fn connection_command(executable: &str, access: CodexAccess, registered: bool) -> String {
+    let quoted = quote_terminal_path(executable);
     if !registered {
         let args = access.args().join(" ");
-        return format!("codex mcp add nimblepost -- '{quoted}' {args}");
+        return format!("codex mcp add nimblepost -- {quoted} {args}");
     }
     let launcher = if cfg!(windows) { "& " } else { "" };
     format!(
-        "{launcher}'{quoted}' connect-codex --access {}",
+        "{launcher}{quoted} connect-codex --access {}",
         access.to_possible_value().unwrap().get_name()
     )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCommands {
+    claude_user: String,
+    claude_project: String,
+    opencode: String,
+}
+
+fn agent_commands(executable: &str) -> AgentCommands {
+    let quoted = quote_terminal_path(executable);
+    AgentCommands {
+        claude_user: format!("claude mcp add --scope user nimblepost -- {quoted} mcp"),
+        claude_project: format!("claude mcp add --scope project nimblepost -- {quoted} mcp"),
+        opencode: format!("opencode mcp add nimblepost -- {quoted} mcp"),
+    }
+}
+
+#[tauri::command]
+pub fn agent_connection_commands() -> Result<AgentCommands, String> {
+    let exe = installed_executable()?;
+    let executable = exe
+        .to_str()
+        .ok_or("Application path is not valid Unicode.")?;
+    Ok(agent_commands(executable))
 }
 
 /// Configure the same connection as the Desktop dialog without opening a window.
@@ -353,30 +420,35 @@ pub async fn register_agent(
     app: AppHandle,
     client: Client,
     access: Option<CodexAccess>,
+    claude_scope: Option<ClaudeScope>,
 ) -> Result<Option<Registration>, String> {
     let executable = installed_executable()?;
-    let path = if client == Client::Codex {
-        codex_config()?
-    } else {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.dialog()
-            .file()
-            .set_title("Choose the project for this agent")
-            .pick_folder(move |folder| {
-                let _ = tx.send(folder);
-            });
-        let Some(folder) = rx
-            .await
-            .map_err(|_| "Project picker closed unexpectedly.")?
-        else {
-            return Ok(None);
-        };
-        project_config(
-            client,
-            &folder
-                .into_path()
-                .map_err(|_| "Invalid project directory.")?,
-        )?
+    let path = match (client, claude_scope) {
+        (Client::Codex, _) => codex_config()?,
+        (Client::ClaudeCode, Some(ClaudeScope::User)) => {
+            claude_user_config(std::env::var_os("CLAUDE_CONFIG_DIR"))?
+        }
+        _ => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.dialog()
+                .file()
+                .set_title("Choose the project for this agent")
+                .pick_folder(move |folder| {
+                    let _ = tx.send(folder);
+                });
+            let Some(folder) = rx
+                .await
+                .map_err(|_| "Project picker closed unexpectedly.")?
+            else {
+                return Ok(None);
+            };
+            project_config(
+                client,
+                &folder
+                    .into_path()
+                    .map_err(|_| "Invalid project directory.")?,
+            )?
+        }
     };
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
@@ -407,6 +479,11 @@ mod tests {
                 r#"{"mcpServers":{"other":{"command":"example"}}}"#,
             ),
             (
+                Client::ClaudeCode,
+                ".claude.json",
+                r#"{"mcpServers":{"other":{"command":"example"}},"projects":{"/project":{"hasTrustDialogAccepted":true}}}"#,
+            ),
+            (
                 Client::OpenCode,
                 "opencode.jsonc",
                 "{\n// keep\n\"mcp\": {\"other\": {\"type\": \"local\", \"command\":[\"example\"]},},\n}",
@@ -419,6 +496,17 @@ mod tests {
             assert!(!apply(exe).unwrap().already_registered);
             let saved = fs::read_to_string(&path).unwrap();
             assert!(saved.contains("example"));
+            if file == ".claude.json" {
+                let config: Value = serde_json::from_str(&saved).unwrap();
+                assert_eq!(
+                    config["projects"]["/project"]["hasTrustDialogAccepted"],
+                    true
+                );
+                assert_eq!(
+                    config["mcpServers"]["nimblepost"]["args"],
+                    serde_json::json!(["mcp"])
+                );
+            }
             if previous.contains("keep") {
                 assert!(saved.contains("keep"));
             }
@@ -431,20 +519,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn claude_user_config_follows_the_client_profile() {
+        let profile = tempfile::tempdir().unwrap();
+        assert_eq!(
+            claude_user_config(Some(profile.path().as_os_str().to_owned())).unwrap(),
+            profile.path().join(".claude.json"),
+        );
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(claude_user_config(None).unwrap(), home.join(".claude.json"));
+        }
+        assert!(claude_user_config(Some("relative/profile".into())).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn copied_command_passes_the_executable_path_as_one_literal_argument() {
         let path = "/Apps/Team's $test/Nimble Post";
-        for (registered, expected) in [
+        let commands = agent_commands(path);
+        for (cmd, expected) in [
             (
-                false,
+                connection_command(path, CodexAccess::Requests, false),
                 format!(
                     "codex\nmcp\nadd\nnimblepost\n--\n{path}\nmcp\n--allow-any-origin\n--share-responses\n"
                 ),
             ),
-            (true, format!("{path}\nconnect-codex\n--access\nrequests\n")),
+            (
+                connection_command(path, CodexAccess::Requests, true),
+                format!("{path}\nconnect-codex\n--access\nrequests\n"),
+            ),
+            (
+                commands.claude_user,
+                format!("claude\nmcp\nadd\n--scope\nuser\nnimblepost\n--\n{path}\nmcp\n"),
+            ),
+            (
+                commands.claude_project,
+                format!("claude\nmcp\nadd\n--scope\nproject\nnimblepost\n--\n{path}\nmcp\n"),
+            ),
+            (
+                commands.opencode,
+                format!("opencode\nmcp\nadd\nnimblepost\n--\n{path}\nmcp\n"),
+            ),
         ] {
-            let cmd = connection_command(path, CodexAccess::Requests, registered);
             let parsed = std::process::Command::new("sh")
                 .args(["-c", &format!("set -- {cmd}; printf '%s\\n' \"$@\"")])
                 .output()
@@ -452,6 +568,33 @@ mod tests {
             assert!(parsed.status.success());
             assert_eq!(String::from_utf8(parsed.stdout).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn opencode_preserves_legacy_servers_and_native_v2_layout() {
+        let exe = "/Applications/Nimble Post";
+        let older = r#"{"mcp":{"servers":{"type":"local","command":["legacy"]}}}"#;
+        let config = edit_json(Client::OpenCode, older, exe).unwrap().unwrap();
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["mcp"]["servers"]["command"][0], "legacy");
+        assert_eq!(config["mcp"]["nimblepost"]["command"][0], exe);
+
+        let v2 = "{\n// keep\n\"mcp\": {\"servers\": {\"other\": {\"type\": \"local\", \"command\": [\"example\"]}}}\n}";
+        let updated = edit_json(Client::OpenCode, v2, exe).unwrap().unwrap();
+        assert!(updated.contains("// keep"));
+        let config: Value = serde_json::from_str(&updated.replace("// keep", "")).unwrap();
+        assert_eq!(config["mcp"]["servers"]["other"]["command"][0], "example");
+        assert_eq!(
+            config["mcp"]["servers"]["nimblepost"],
+            serde_json::json!({"type": "local", "command": [exe, "mcp"]})
+        );
+        assert!(config["mcp"].get("nimblepost").is_none());
+        assert!(
+            edit_json(Client::OpenCode, &updated, exe)
+                .unwrap()
+                .is_none()
+        );
+        assert!(edit_json(Client::OpenCode, &updated, "/different/path").is_err());
     }
 
     #[test]
