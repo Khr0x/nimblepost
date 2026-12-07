@@ -8,7 +8,7 @@
   import { applyAppearance, resolveScheme, saveAppearance, type Appearance } from '$lib/layout/theme';
   import { SIDEBAR_MIN_WIDTH, sidebarMaxWidth, clampSidebarWidth, readSidebarWidth, saveSidebarWidth } from '$lib/layout/sidebar';
   import { RESPONSE_DEFAULT_HEIGHT, responseMinHeight, responseMaxHeight, clampResponseHeight, readResponseHeight, saveResponseHeight } from '$lib/features/responses/response-layout';
-  import { api, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type SendInput, type VariablePreview } from '$lib/desktop/api';
+  import { api, type AgentProposal, type Collection, type CollectionChange, type CurlImport, type WorkspaceView, type ResponseMeta, type HistoryView, type RequestInfo, type RequestSummary, type SendInput, type VariablePreview } from '$lib/desktop/api';
   import { fileTree, folderLabel, requestFolderLabels, type TreeNode, type TreeKind } from '$lib/features/collections/tree';
   import { environmentColor } from '$lib/features/environments/appearance';
   import { readPreviewPreferences, savePreviewPreferences } from '$lib/features/environments/preview-preferences';
@@ -29,6 +29,11 @@
   import RequestTabs from '$lib/features/requests/RequestTabs.svelte';
   let validationHideResponseView = $state(false);
   import ResponseText from '$lib/features/responses/ResponseText.svelte';
+  import AgentSetup from '$lib/features/workspaces/AgentSetup.svelte';
+  import Settings from '$lib/features/settings/Settings.svelte';
+  import codexLogo from './assets/agents/codex.svg';
+  import claudeCodeLogo from './assets/agents/claude-code.svg';
+  import openCodeLogo from './assets/agents/opencode.svg';
   import brandLight from './assets/nimblepost-glyph-light.svg';
   import brandDark from './assets/nimblepost-glyph-dark.svg';
   import { Button, buttonVariants } from '$lib/components/ui/button';
@@ -39,7 +44,7 @@
   import * as Select from '$lib/components/ui/select';
   import * as ContextMenu from '$lib/components/ui/context-menu';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, LoaderCircle, LockKeyhole, Monitor, Moon, Palette, Pencil, Plus, RotateCcw, Save, Send, Settings2, Shield, Sun, Trash2, X } from '@lucide/svelte';
+  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, Inbox, LoaderCircle, LockKeyhole, Monitor, Moon, Palette, Pencil, Plug, Plus, RotateCcw, Save, Send, Settings2, Shield, Sun, Trash2, X } from '@lucide/svelte';
 
   let { initialAppearance, systemTheme }: { initialAppearance: Appearance; systemTheme: MediaQueryList } = $props();
   let appearance = $state(untrack(() => initialAppearance));
@@ -416,13 +421,15 @@
     ...Object.keys(secrets),
     ...(loadedContext === variableContextKey ? inherited.filter(row => row.scope === 'dotenv').map(row => row.name) : []),
   ]);
-  let history = $state<HistoryView>({ entries: [], warning: null });
+  let history = $state<HistoryView>({ entries: [], warning: null, retention: null });
+  const historyCollections = $derived(new Map(workspace?.collections.map(owner => [owner.historyKey, owner])));
   const historyDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'medium' });
   function formatHistoryDate(timestamp: number) {
     const date = new Date(timestamp * 1000);
     return Number.isNaN(date.getTime()) ? 'Unknown date' : historyDate.format(date);
   }
   let historyOpen = $state(false);
+  let settingsOpen = $state(false);
   let clearingHistory = $state(false);
   const toolTabs = $derived([
     ...gitTabs.map(tab => ({ id: tab.id, kind: 'git' as const,
@@ -864,7 +871,8 @@
     stashRequestTab(); creationReturnFocus = rememberTreeFocus(document.activeElement instanceof HTMLElement ? document.activeElement : null);
     creationName = requestName === 'Untitled' ? '' : requestName; creationError = '';
     saveRoot = saveCollections.find(item => item.root === collection?.root)?.root ?? saveCollections[0]?.root ?? '';
-    creationFolder = ''; creation = 'save-request';
+    const suggested = requestTabs.find(tab => tab.id === activeRequestTab && tab.root === saveRoot)?.suggestedFolder;
+    creationFolder = suggested && collection?.folders.includes(suggested) ? suggested : ''; creation = 'save-request';
   }
   async function saveRequest() {
     if (!draft || busy || loading || urlEditIssue) return false;
@@ -1175,6 +1183,15 @@
     historyOpen = true;
     await activateToolTab('history');
     await refreshHistory();
+  }
+  async function openHistoryRequest(root: string, path: string) {
+    if (workspaceBusy || chunkLoading) return;
+    const opened = await chooseCollection(root, path);
+    if (!opened || !draft || selected !== path || collection?.root !== root) {
+      activeToolId = 'history';
+      error ||= 'This request could not be opened.';
+    }
+    await focusWorkspaceTab();
   }
   async function clearHistory() {
     if (workspaceBusy) return;
@@ -1531,6 +1548,15 @@
   async function openWorkspaceManager() {
     if (workspaceBusy) return;
     error = '';
+    if (!unsavedTabs && !isEdited && !collectionEditorsDirty) {
+      loading = true;
+      try {
+        const fresh = await api.workspace();
+        if (fresh.activeWorkspaceId !== workspace?.activeWorkspaceId || fresh.activeCollection !== (collection?.root ?? null)) await applyWorkspace(fresh);
+        else workspace = fresh;
+      } catch (issue) { error = String(issue); return; }
+      finally { loading = false; }
+    }
     if (!WorkspaceManager) {
       loading = true;
       try { WorkspaceManager = (await import('$lib/features/workspaces/WorkspaceManager.svelte')).default; }
@@ -1854,9 +1880,69 @@
   }
 
   async function cancel() { try { await api.cancel(); } catch (e) { error = String(e); } }
+  let reviewDraftsOpen = $state(false);
+  let inboxError = $state('');
+  let proposals = $state<AgentProposal[]>([]);
+  let agentError = $state('');
+  let reviewingAgent = $state(false);
+  const agentClients = [
+    { name: 'Codex', logo: codexLogo },
+    { name: 'Claude Code', logo: claudeCodeLogo },
+    { name: 'OpenCode', logo: openCodeLogo },
+  ] as const;
+  let setup = $state<(typeof agentClients)[number] | null>(null);
+  async function refreshAgentDrafts() {
+    try { proposals = await api.agentDrafts(); inboxError = ''; }
+    catch (e) { inboxError = String(e); }
+  }
+  function showAgentDrafts() {
+    agentError = '';
+    reviewDraftsOpen = true;
+    void refreshAgentDrafts();
+  }
+  async function reviewAgentDraft(item: AgentProposal) {
+    if (workspaceBusy || chunkLoading || reviewingAgent) return;
+    reviewingAgent = true;
+    agentError = '';
+    try {
+      if (!workspace?.workspaces.some(w => w.id === item.workspace)
+        || (item.workspace === workspace.activeWorkspaceId && !workspace.collections.some(c => c.root === item.root))) {
+        if (!canLeave()) throw new Error(error);
+        await applyWorkspace(await api.workspace());
+      }
+      if (item.workspace !== workspace?.activeWorkspaceId) await changeWorkspace(item.workspace);
+      if (item.workspace !== workspace?.activeWorkspaceId) throw new Error(error || 'Select the proposal workspace first.');
+      if (collection?.root !== item.root && !await chooseCollection(item.root)) throw new Error(error || 'Select the proposal collection first.');
+      const existing = item.request ? requestTabs.find(tab => tab.root === item.root && tab.path === item.request) : undefined;
+      if (existing?.draft.edits.length || existing?.externalChange) throw new Error('Save or discard the open request edits before reviewing this proposal.');
+      if (existing) await activateRequestTab(existing.id);
+      if (existing && activeRequestTab !== existing.id) throw new Error(error || 'Could not activate request.');
+      const { original, edits } = await api.openAgentDraft(item.id);
+      if (!item.request) {
+        await newUntitled();
+      } else {
+        stashRequestTab();
+        activeRequestTab = existing?.id ?? 0;
+      }
+      if (!item.request && selected) throw new Error('Could not open the draft.');
+      activeToolId = null; home = false; manageWorkspacesOpen = false;
+      selected = item.request ?? '';
+      accept(original);
+      for (const edit of edits) change(edit.path, edit.value);
+      if (!item.request && !edits.length) change(['info', 'name'], original.name);
+      response = null; body = ''; offset = 0;
+      stashRequestTab();
+      const tab = requestTabs.find(tab => tab.id === activeRequestTab);
+      if (tab && !item.request) tab.suggestedFolder = item.folder;
+      reviewDraftsOpen = false;
+      await api.dismissAgentDraft(item.id);
+    } catch (e) { agentError = String(e); if (!reviewDraftsOpen) error = agentError; }
+    finally { reviewingAgent = false; }
+  }
+
   function shortcut(e: KeyboardEvent) {
-    if (gitOperating || creation || collectionImportFormat || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
-      || closingRequestTab !== null || deletingEnvironment || protectedSend || closingTool || clearingHistory) return;
+    if (setup || reviewDraftsOpen || gitOperating || creation || collectionImportFormat || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
+      || closingRequestTab !== null || deletingEnvironment || protectedSend || closingTool || clearingHistory || settingsOpen) return;
     if (!(e.metaKey || e.ctrlKey)) return;
     if (e.key === 'Enter' && !activeToolId) { e.preventDefault(); void send(); }
     if (e.key === 's') {
@@ -1870,22 +1956,37 @@
 
 <svelte:window onkeydown={shortcut} bind:innerWidth={viewportWidth} />
 
-<div class="app-shell" class:has-recovery-warning={!!recoveryWarning || !!watchWarning} class:workspace-updating={updatingWorkspace || (gitOperating && !busy && !loading)}>
+<div class="app-shell" class:has-banner={!!recoveryWarning || !!watchWarning} class:workspace-updating={updatingWorkspace || (gitOperating && !busy && !loading)}>
   <header class="topbar" data-tauri-drag-region>
-    <div class="workspace-picker"><Button variant="ghost" size="icon-sm" aria-label="Home" aria-current={home ? 'page' : undefined} title="Home" onclick={goHome} disabled={workspaceBusy}><House aria-hidden="true" /></Button><DropdownMenu.Root>
+    <div class="workspace-picker"><Button variant="ghost" size="icon-sm" aria-label="Home" aria-current={home ? 'page' : undefined} title="Home" onclick={goHome} disabled={workspaceBusy}><House aria-hidden="true" /></Button><DropdownMenu.Root onOpenChange={(open) => { if (open) void refreshAgentDrafts(); }}>
         <DropdownMenu.Trigger bind:ref={workspaceMenuTrigger} class="workspace-select" aria-label="Workspace" title="Switch workspace" disabled={workspaceBusy}><span class="workspace-name">{workspaceOptions.find(item => item.value === String(workspace?.activeWorkspaceId ?? 1))?.label ?? 'My Workspace'}</span><ChevronDown size={12} aria-hidden="true" /></DropdownMenu.Trigger>
-        <DropdownMenu.Content class="tree-menu workspace-selector-menu motion-reduce:animate-none" align="start" sideOffset={6} onCloseAutoFocus={(event) => { if (creation || manageWorkspacesOpen) event.preventDefault(); }}>
+        <DropdownMenu.Content class="tree-menu workspace-selector-menu motion-reduce:animate-none" align="start" sideOffset={6} onCloseAutoFocus={(event) => { if (creation || manageWorkspacesOpen || reviewDraftsOpen || setup) event.preventDefault(); }}>
           <div class="workspace-options"><DropdownMenu.RadioGroup bind:value={workspaceValue} onValueChange={async (value) => { await changeWorkspace(Number(value)); workspaceValue = String(workspace?.activeWorkspaceId ?? 1); }}>
             {#each workspaceOptions as item (item.value)}<DropdownMenu.RadioItem class="workspace-option" value={item.value} closeOnSelect={true} title={item.label}>{#snippet children()}<span class="workspace-option-name">{item.label}</span>{/snippet}</DropdownMenu.RadioItem>{/each}
           </DropdownMenu.RadioGroup></div>
           <DropdownMenu.Label class="workspace-menu-label">Workspaces</DropdownMenu.Label>
           <DropdownMenu.Item class="tree-menu-item" onSelect={() => beginCreate('workspace')}><Plus size={14} aria-hidden="true" />Create workspace</DropdownMenu.Item>
           <DropdownMenu.Item class="tree-menu-item" onSelect={openWorkspaceManager}><Settings2 size={14} aria-hidden="true" />Manage workspaces</DropdownMenu.Item>
+          <DropdownMenu.Sub>
+            <DropdownMenu.SubTrigger class="tree-menu-item"><Plug size={14} aria-hidden="true" />Connect agent</DropdownMenu.SubTrigger>
+            <DropdownMenu.SubContent class="tree-menu motion-reduce:animate-none" sideOffset={6}>
+              {#each agentClients as client (client.name)}
+                <DropdownMenu.Item class="tree-menu-item" onSelect={() => { setup = client; }}>
+                  <img src={client.logo} alt="" width="16" height="16" class={['size-[16px] shrink-0', client.logo === openCodeLogo && 'dark:invert']} />
+                  {client.name}
+                </DropdownMenu.Item>
+              {/each}
+            </DropdownMenu.SubContent>
+          </DropdownMenu.Sub>
+          {#if proposals.length || inboxError}
+            <DropdownMenu.Item class="tree-menu-item" onSelect={showAgentDrafts}><Inbox size={14} aria-hidden="true" />Review agent drafts{proposals.length ? ' (' + proposals.length + ')' : ''}</DropdownMenu.Item>
+          {/if}
         </DropdownMenu.Content>
       </DropdownMenu.Root></div>
     <div class="brand"><img class="brand-mark" src={scheme === 'dark' ? brandDark : brandLight} width="18" height="18" alt="" /><span class="brand-wordmark">Nimble<span class="brand-post">Post</span></span><span class="alpha">ALPHA</span></div>
   </header>
-  {#if recoveryWarning || watchWarning}<div>{#if recoveryWarning}<div class="error recovery-warning" role="alert">{recoveryWarning}</div>{/if}{#if watchWarning}<div class="error recovery-warning" role="alert">{watchWarning}</div>{/if}</div>{/if}
+  {#if recoveryWarning || watchWarning}<div>
+    {#if recoveryWarning}<div class="error recovery-warning" role="alert">{recoveryWarning}</div>{/if}{#if watchWarning}<div class="error recovery-warning" role="alert">{watchWarning}</div>{/if}</div>{/if}
   <div class="workspace" class:resizing-sidebar={resizingSidebar} style:--sidebar-width={`${visibleSidebarWidth}px`}>
     <aside id="collection-sidebar">
       <div class="aside-heading">
@@ -2167,13 +2268,41 @@
         <section id="history" class="workspace-tool-panel" aria-labelledby="history-tab" hidden={activeToolId !== 'history'}>
           <header class="workspace-tool-heading">
             <h2 tabindex="-1"><History size={14} aria-hidden="true" />History</h2>
-            <span>Last 200 executions</span>
+            {#if history.retention}<span>Up to {history.retention.limit.toLocaleString('en')} executions</span>{/if}
             <Button variant="outline" size="sm" onclick={() => clearingHistory = true} disabled={workspaceBusy || !history.entries.length}>Clear history</Button>
           </header>
           <div class="workspace-tool-content">
             {#if history.warning}<div class="error" role="alert">{history.warning}</div>{/if}
             {#if history.entries.length}
-              <table aria-label="Execution history"><thead><tr><th>Time and request</th><th>Method</th><th>Result</th><th>Duration</th><th>Size</th></tr></thead><tbody>{#each history.entries as entry}<tr><td>{formatHistoryDate(entry.timestamp)}<br />{entry.requestPath}</td><td><span class="http-method" data-method={entry.method.toUpperCase()}>{entry.method}</span></td><td>{entry.status ?? entry.outcome}</td><td>{entry.elapsedMs} ms</td><td>{size(entry.bodyBytes)}</td></tr>{/each}</tbody></table>
+              <table class="history-table" aria-label="Execution history">
+                <thead><tr><th>Request</th><th>Method</th><th>Result</th><th>Duration</th><th>Size</th></tr></thead>
+                <tbody>
+                  {#each history.entries as entry}
+                    {@const owner = entry.collectionKey ? historyCollections.get(entry.collectionKey) : undefined}
+                    {@const requestFile = owner ? `${owner.name} / ${entry.requestPath}` : entry.requestPath}
+                    {@const label = entry.requestUrl ?? requestFile}
+                    {@const available = owner?.requests.includes(entry.requestPath)}
+                    <tr>
+                      <td>
+                        {#if owner && available}
+                          <Button variant="link" class="history-request focus-visible:ring-2 focus-visible:ring-ring" disabled={workspaceBusy || chunkLoading}
+                            title={`Open ${requestFile} in the editor`}
+                            onclick={() => openHistoryRequest(owner.root, entry.requestPath)}>{label}</Button>
+                        {:else}
+                          <span class="history-request">{label}</span>
+                        {/if}
+                        <div class="history-entry-date">
+                          {formatHistoryDate(entry.timestamp)}{#if entry.collectionKey && !available} · Request unavailable{/if}
+                        </div>
+                      </td>
+                      <td><span class="http-method" data-method={entry.method.toUpperCase()}>{entry.method}</span></td>
+                      <td>{entry.status ?? entry.outcome}</td>
+                      <td>{entry.elapsedMs} ms</td>
+                      <td>{size(entry.bodyBytes)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
             {:else}<p>No executions recorded yet.</p>{/if}
           </div>
         </section>
@@ -2217,6 +2346,7 @@
         </DropdownMenu.Content>
       </DropdownMenu.Root>
       <Button variant="ghost" size="xs" class="text-[10px] text-muted-foreground" disabled={workspaceBusy || chunkLoading} onclick={openHistory}><History aria-hidden="true" />History</Button>
+      <Settings bind:open={settingsOpen} disabled={workspaceBusy || chunkLoading} onhistory={(view) => history = view} />
       <span aria-label="App version">v{appVersion}</span>
     </div>
   </footer>
@@ -2392,3 +2522,23 @@
 {/if}
 
 {#if collectionImportFormat}<CollectionImport format={collectionImportFormat} onclose={closeCollectionImport} onimport={useCollectionImport} />{/if}
+
+{#if setup}<AgentSetup client={setup} trigger={workspaceMenuTrigger} onclose={() => { setup = null; }} />{/if}
+
+{#if reviewDraftsOpen}
+  <Dialog.Root open={true} onOpenChange={(open) => { if (!open && !reviewingAgent) reviewDraftsOpen = false; }}>
+    <Dialog.Content class="modal creation-modal shadcn-modal" showCloseButton={false} onCloseAutoFocus={(e) => { e.preventDefault(); workspaceMenuTrigger?.focus(); }}>
+      <Dialog.Header closeDisabled={reviewingAgent} heading="Review agent drafts" onclose={() => { reviewDraftsOpen = false; }} />
+      <Dialog.Description>Open a proposed request in the editor to review its changes before saving.</Dialog.Description>
+      {#each proposals as item (item.id)}
+        <div><Button variant="outline" disabled={reviewingAgent} onclick={() => reviewAgentDraft(item)}>{item.name}</Button>
+          <Button variant="ghost" disabled={reviewingAgent} aria-label={'Dismiss ' + item.name} onclick={async () => { try { await api.dismissAgentDraft(item.id); agentError = ''; await refreshAgentDrafts(); } catch (e) { agentError = String(e); } }}>Dismiss</Button>
+        </div>
+      {:else}
+        {#if !inboxError}<p>No pending drafts.</p>{/if}
+      {/each}
+      {#if inboxError}<p role="alert">Could not load agent drafts. {inboxError}</p>{/if}
+      {#if agentError}<p role="alert">{agentError}</p>{/if}
+    </Dialog.Content>
+  </Dialog.Root>
+{/if}

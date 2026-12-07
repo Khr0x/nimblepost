@@ -94,6 +94,7 @@ The **Sources** tab shows which YAML file defines each inherited or local value.
 - Use **Appearance** to set Light, Dark, or System mode and choose the Nimble,
   Ocean, or Violet palette. Resize the sidebar and response panel.
 - Execute a saved request from the CLI using the same Rust engine.
+- Connect Codex, Claude Code or OpenCode from **Workspace → Connect agent**. The desktop installer includes the local MCP server. Choose Codex permissions when connecting, including running requests against current and future APIs. Connect directly or copy the setup command. [MCP setup and tools](bins/cli/README.md#connect-an-mcp-client).
 
 ## Your data stays local
 

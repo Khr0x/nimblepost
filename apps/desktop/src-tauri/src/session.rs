@@ -4,10 +4,10 @@ use crate::workspaces::{CollectionRef, Registry, Store};
 use crate::{dotenv, git};
 use base64::Engine;
 use nimblepost_core::{
-    BundledEnvironmentRevision, CancellationToken, CollectionIndex, Document, DocumentKind,
-    ExecutionContext, FieldEdit, History, HistoryEntry, LoadedRequest, VariablePreview,
-    collection_index, create_collection, create_folder, create_folder_defaults,
-    create_request_from_draft_with_edits, create_request_with_edits,
+    BundledEnvironmentRevision, CancellationToken, CollectionIndex, DEFAULT_HISTORY_LIMIT,
+    Document, DocumentKind, ExecutionContext, FieldEdit, History, HistoryEntry, LoadedRequest,
+    MAX_HISTORY_LIMIT, VariablePreview, collection_index, create_collection, create_folder,
+    create_folder_defaults, create_request_from_draft_with_edits, create_request_with_edits,
     delete_environment_with_revision, delete_request, duplicate_request, inherited_variables,
     load_defaults, load_environment, load_request, read_collection_request, rename_folder,
     rename_request, save_document, visit_collection_requests, write_environment,
@@ -81,6 +81,7 @@ struct ResponseBody {
 pub struct CollectionView {
     name: String,
     root: String,
+    history_key: String,
     requests: Vec<String>,
     folders: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -316,6 +317,7 @@ impl CollectionView {
         Self {
             name: index.name,
             root: index.root.to_string_lossy().into(),
+            history_key: HistoryEntry::collection_key(&index.root),
             requests: index.requests,
             folders: index.folders,
             folder_names: index.folder_names,
@@ -333,6 +335,31 @@ impl CollectionView {
 pub struct HistoryView {
     entries: Vec<HistoryEntry>,
     warning: Option<String>,
+    retention: Option<HistoryRetention>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRetention {
+    limit: usize,
+    default_limit: usize,
+    max_limit: usize,
+}
+
+impl HistoryView {
+    fn from_history(history: Option<&History>, warning: Option<String>) -> Self {
+        Self {
+            entries: history
+                .map(|history| history.entries().to_vec())
+                .unwrap_or_default(),
+            warning,
+            retention: history.map(|history| HistoryRetention {
+                limit: history.limit(),
+                default_limit: DEFAULT_HISTORY_LIMIT,
+                max_limit: MAX_HISTORY_LIMIT,
+            }),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -512,6 +539,7 @@ impl Session {
                 Err((missing, warning)) => CollectionView {
                     name: reference.name.clone(),
                     root: reference.root.to_string_lossy().into(),
+                    history_key: HistoryEntry::collection_key(&reference.root),
                     read_only: reference.read_only,
                     requests: vec![],
                     folders: vec![],
@@ -716,7 +744,11 @@ impl Session {
             .try_lock()
             .map_err(|_| "Another operation is running")?;
         self.ensure_idle()?;
-        let registry = self.workspaces.lock().unwrap().registry.clone();
+        let registry = {
+            let mut store = self.workspaces.lock().unwrap();
+            store.refresh()?;
+            store.registry.clone()
+        };
         Ok(self.workspace_view(registry, true).await)
     }
     pub async fn create_workspace(&self, name: String) -> Result<WorkspaceView, String> {
@@ -1378,6 +1410,24 @@ impl Session {
         Ok(self.snapshot(DocumentKind::HttpRequest, document))
     }
 
+    pub(crate) fn check_agent_location(&self, workspace: u32, root: &Path) -> Result<(), String> {
+        let store = self.workspaces.lock().unwrap();
+        if store.registry.active_workspace != workspace
+            || !store
+                .registry
+                .active()
+                .collections
+                .iter()
+                .any(|c| c.root == root)
+            || self.root()? != root
+        {
+            return Err("Open the proposal's workspace and collection first.".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn agent_snapshot(&self, document: Document) -> RequestView {
+        self.snapshot(DocumentKind::HttpRequest, document)
+    }
     fn snapshot(&self, kind: DocumentKind, document: Document) -> RequestView {
         let mut inner = self.inner.lock().unwrap();
         inner.next_id += 1;
@@ -1805,16 +1855,29 @@ impl Session {
         }
     }
     pub fn history(&self) -> HistoryView {
-        HistoryView {
-            entries: self
-                .history
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|history| history.entries().to_vec())
-                .unwrap_or_default(),
-            warning: self.history_warning.lock().unwrap().clone(),
+        let mut store = self.history.lock().unwrap();
+        let mut warning = self.history_warning.lock().unwrap().clone();
+        if let Some(history) = store.as_mut()
+            && let Err(error) = history.refresh()
+        {
+            warning = Some(error.to_string());
         }
+        HistoryView::from_history(store.as_ref(), warning)
+    }
+    pub async fn set_history_limit(&self, limit: usize) -> Result<HistoryView, String> {
+        let history = self.history.clone();
+        let view = tokio::task::spawn_blocking(move || {
+            let mut store = history.lock().unwrap();
+            let history = store.as_mut().ok_or("Execution history is unavailable")?;
+            history
+                .set_limit(limit)
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(HistoryView::from_history(Some(history), None))
+        })
+        .await
+        .map_err(|_| "Could not save history settings")??;
+        *self.history_warning.lock().unwrap() = None;
+        Ok(view)
     }
     pub async fn clear_history(&self) -> Result<(), String> {
         let history = self.history.clone();
@@ -1972,13 +2035,18 @@ impl Session {
         let tab_id = input.tab_id;
         let history_path = input.path.clone();
         let history_method = input.method.clone();
+        let collection_key = root
+            .as_deref()
+            .filter(|_| input.document.is_none())
+            .map(HistoryEntry::collection_key);
+        let mut request_url = None;
         let result = tokio::select! {
             biased;
             _ = token.cancelled() => Err(nimblepost_core::Error::Cancelled),
             result = async {
                 let approved_origin = input.approved_origin.clone();
                 let (loaded, context) = self.load_send_input(root, input).await?;
-                nimblepost_core::run_request_with_reclaimable_body(&loaded, &context, true, approved_origin.as_deref(), &token).await
+                nimblepost_core::run_request_with_history(&loaded, &context, true, approved_origin.as_deref(), &token, true, Some(&mut request_url)).await
             } => result,
         };
         let outcome = match &result {
@@ -1991,20 +2059,21 @@ impl Session {
             Err(_) => "configuration",
         };
         let elapsed_ms = started.elapsed().as_millis();
-        let history_warning = self
-            .record_history(HistoryEntry::new(
-                &history_path,
-                &history_method,
-                result.as_ref().ok().map(|r| r.status),
-                outcome,
-                elapsed_ms as u64,
-                result
-                    .as_ref()
-                    .ok()
-                    .map(|r| r.body.len())
-                    .unwrap_or_default(),
-            ))
-            .await;
+        let mut entry = HistoryEntry::new(
+            &history_path,
+            &history_method,
+            result.as_ref().ok().map(|r| r.status),
+            outcome,
+            elapsed_ms as u64,
+            result
+                .as_ref()
+                .ok()
+                .map(|r| r.body.len())
+                .unwrap_or_default(),
+        );
+        entry.collection_key = collection_key;
+        entry.request_url = request_url;
+        let history_warning = self.record_history(entry).await;
         let response = result.map_err(|e| e.to_string())?;
         let meta = ResponseMeta {
             id,

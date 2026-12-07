@@ -1,6 +1,8 @@
 //! Shared, headless OpenCollection execution engine.
 #![doc = include_str!("../README.md")]
 
+mod agent_edits;
+pub use agent_edits::{AgentEdit, apply_agent_edits};
 mod assertions;
 mod bundled;
 mod collection;
@@ -16,6 +18,8 @@ mod response_body;
 mod scripts;
 mod storage;
 mod workspace;
+pub mod workspaces;
+pub use credentials::credential_key;
 
 pub use assertions::AssertionResult;
 pub use bundled::BundledEnvironmentRevision;
@@ -35,20 +39,24 @@ pub use collection_import::{
 pub use curl_import::{CurlImport, CurlImportError, preview_curl_import};
 pub use environment::{ExecutionContext, VariableOrigin, VariablePreview, inherited_variables};
 pub use error::{Error, NetworkError, Result};
-pub use history::{History, HistoryEntry};
+pub use history::{DEFAULT_HISTORY_LIMIT, History, HistoryEntry, MAX_HISTORY_LIMIT};
 pub use http::{
     HttpResponse, PreparedRequest, RequestResolution, ResponseHeader, execute, prepare,
     resolve_request,
 };
 pub use response_body::ResponseBody;
-pub use scripts::{run_request, run_request_with_origin, run_request_with_reclaimable_body};
+pub use scripts::{
+    run_request, run_request_with_history, run_request_with_origin,
+    run_request_with_reclaimable_body,
+};
 pub use storage::{
     FieldEdit, create_collection, create_environment, create_environment_from_keys, create_folder,
     create_folder_defaults, create_request, create_request_from_draft,
     create_request_from_draft_with_edits, create_request_with_edits, delete_environment,
     delete_environment_with_revision, delete_request, duplicate_environment, duplicate_request,
     export_environment, import_environment, rename_folder, rename_request, save_document,
-    write_environment,
+    suggested_request_filename, write_environment,
 };
 pub use tokio_util::sync::CancellationToken;
+pub use workspace::skip_folder_entry as is_hidden_collection_entry;
 pub use workspace::{CollectionIndex, RequestInfo, collection_index};

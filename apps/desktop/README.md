@@ -331,20 +331,30 @@ with `--secret-env`. **Save**
 writes templates and edited configuration values, including the configured
 body. Use `{{token}}` or `{{password}}` to keep credentials out of files.
 
-The **History** button in the footer opens the execution history tab. It records
-UTC timestamps, relative request paths, methods,
-status or result categories, durations, and received byte counts. It excludes
-URLs, resolved queries, environment values, credentials, headers, error
-messages, and request and response bodies. Method names are standardized or
-stored as CUSTOM. The relative path identifies the file without revealing
-the collection root.
+The **History** button in the footer opens the execution history tab. The first
+column shows the initial request URL after resolving variables and running
+before-request scripts. Select the URL to open the editor when the saved
+request is available in the active workspace. Entries without a recorded URL
+show their request file or draft label.
 
-The app keeps the last 200 executions in `history.json` under the Tauri
-data directory (`dev.nimblepost.desktop`), with atomic replacement and
-mode 0600 on Unix. **Clear history** asks you to confirm before clearing the entries. An incompatible
-or corrupt file is retained and reported. History write failures preserve
-the HTTP result. One app instance writes the history file. Storing
-bodies, headers, or credentials would require a separate decision with explicit
+History records UTC timestamps, relative request paths, collection fingerprints,
+the URL's scheme, host, port and path when available, methods, results, durations,
+and received byte counts. History omits query strings, fragments, and URLs with
+known private values. Headers, error messages, request and response bodies, and
+absolute collection paths stay out of the file. Method names are standardized or
+stored as CUSTOM.
+
+The default is 200 executions per profile, newest recorded first. Open
+**Settings → History** from the footer to choose a limit from 1 to 1,000.
+Saving a lower limit removes the oldest entries beyond that limit immediately.
+Desktop and MCP use the same limit when they share a profile.
+
+The limit and entries are stored in `history.json` under the Tauri data directory
+(`dev.nimblepost.desktop`), with atomic replacement and mode 0600 on Unix.
+**Clear history** asks for confirmation and keeps the chosen limit.
+An incompatible or corrupt file is retained and reported. History write
+failures preserve the HTTP result. Storing bodies,
+headers, or credentials would require a separate decision with explicit
 consent and rules for redaction, retention, and deletion. A persistent
 secret store and keychain integration are outside the current scope.
 

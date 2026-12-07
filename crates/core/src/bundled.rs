@@ -51,6 +51,10 @@ pub(crate) struct Backing {
 }
 
 impl Backing {
+    pub(crate) fn source(&self) -> &str {
+        &self.source
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

@@ -233,7 +233,7 @@ input::placeholder {
   display:grid;
   grid-template-rows:auto 1fr 29px;
 }
-.app-shell.has-recovery-warning { grid-template-rows:auto auto 1fr 29px; }
+.app-shell.has-banner { grid-template-rows:auto auto 1fr 29px; }
 .app-shell .recovery-warning { margin:0; border-radius:0; }
 .external-change { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
 .external-change > span { flex:1; min-width:min(240px, 100%); }
@@ -955,6 +955,10 @@ input[type=checkbox] { accent-color:var(--brand); }
 .workspace-tool-content { padding:12px 16px; }
 .workspace-tool-content p { color:var(--text-secondary); font-size:12px; line-height:1.6; }
 .workspace-tool-content .config-editor { min-height:0; }
+.history-table td:first-child { width:58%; }
+.history-table .history-request { height:auto; max-width:100%; padding:0; width:auto; white-space:normal; overflow-wrap:anywhere; text-align:left; font-size:12px; }
+.history-table button.history-request { color:var(--brand-text); }
+.history-entry-date { margin-top:4px; color:var(--text-muted); font-family:var(--font-sans); }
 .workspace-tool-alert { margin:8px 12px; }
 .defaults-source-files { padding-left:18px; list-style:disc; font-size:12px; }
 .defaults-sources { width:100%; border-collapse:collapse; font-size:12px; }

@@ -1128,6 +1128,20 @@ fn history_is_bounded_private_metadata_only_and_corruption_is_not_overwritten() 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.json");
     let mut history = History::open(path.clone()).unwrap();
+    history
+        .record(HistoryEntry::new(
+            "legacy.yml",
+            "GET",
+            None,
+            "timeout",
+            0,
+            0,
+        ))
+        .unwrap();
+    let legacy = History::open(path.clone()).unwrap();
+    assert_eq!(legacy.entries()[0].request_path, "legacy.yml");
+    assert!(legacy.entries()[0].collection_key.is_none());
+    assert_eq!(legacy.limit(), 200);
     for invalid in [
         "",
         "/private/collection/request.yml",
@@ -1139,23 +1153,31 @@ fn history_is_bounded_private_metadata_only_and_corruption_is_not_overwritten() 
             "[invalid path]"
         );
     }
-    for _ in 0..205 {
-        history
-            .record(HistoryEntry::new(
-                "users/list.yml",
-                "GET",
-                Some(200),
-                "response",
-                5,
-                117,
-            ))
-            .unwrap();
+    let root = dir.path().join("private-collection");
+    let key = HistoryEntry::collection_key(&root);
+    assert_ne!(key, HistoryEntry::collection_key(&dir.path().join("other")));
+    for index in 0..205 {
+        let mut entry =
+            HistoryEntry::new("users/list.yml", "GET", Some(200), "response", index, 117);
+        entry.collection_key = Some(key.clone());
+        history.record(entry).unwrap();
     }
     assert_eq!(history.entries().len(), 200);
-    assert_eq!(History::open(path.clone()).unwrap().entries().len(), 200);
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let reopened = History::open(path.clone()).unwrap();
+    assert_eq!(
+        reopened
+            .entries()
+            .iter()
+            .map(|entry| entry.elapsed_ms)
+            .collect::<Vec<_>>(),
+        (5..205).rev().collect::<Vec<_>>()
+    );
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("private-collection"));
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let entry = value["entries"][0].as_object().unwrap();
-    assert_eq!(entry.len(), 7);
+    assert_eq!(entry.len(), 8);
+    assert_eq!(entry["collectionKey"], key);
     for name in [
         "url",
         "headers",
@@ -1179,6 +1201,57 @@ fn history_is_bounded_private_metadata_only_and_corruption_is_not_overwritten() 
     assert!(History::open(path.clone()).unwrap().entries().is_empty());
     fs::write(&path, b"corrupt").unwrap();
     assert!(History::open(path.clone()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"corrupt");
+}
+
+#[test]
+fn history_retention_persists_across_writers_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut writer = History::open(path.clone()).unwrap();
+    let mut settings = History::open(path.clone()).unwrap();
+    assert_eq!(settings.limit(), 200);
+
+    settings.set_limit(225).unwrap();
+    for index in 0..230 {
+        writer
+            .record(HistoryEntry::new(
+                "request.yml",
+                "GET",
+                Some(200),
+                "response",
+                index,
+                0,
+            ))
+            .unwrap();
+    }
+    assert_eq!(writer.limit(), 225);
+    assert_eq!(writer.entries().len(), 225);
+
+    settings.set_limit(3).unwrap();
+    let reopened = History::open(path.clone()).unwrap();
+    assert_eq!(reopened.limit(), 3);
+    assert_eq!(
+        reopened
+            .entries()
+            .iter()
+            .map(|entry| entry.elapsed_ms)
+            .collect::<Vec<_>>(),
+        [229, 228, 227]
+    );
+
+    let saved = fs::read(&path).unwrap();
+    for invalid in [0, nimblepost_core::MAX_HISTORY_LIMIT + 1] {
+        assert!(settings.set_limit(invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+    writer.clear().unwrap();
+    let reopened = History::open(path.clone()).unwrap();
+    assert_eq!(reopened.limit(), 3);
+    assert!(reopened.entries().is_empty());
+
+    fs::write(&path, b"corrupt").unwrap();
+    assert!(settings.set_limit(200).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"corrupt");
 }
 

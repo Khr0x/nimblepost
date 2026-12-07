@@ -1,3 +1,6 @@
+mod agent_drafts;
+mod agent_registration;
+pub use agent_registration::connect_codex_cli;
 mod collection_import;
 mod commands;
 mod dotenv;
@@ -7,7 +10,7 @@ mod session;
 #[cfg(feature = "native-validation")]
 mod validation;
 mod watcher;
-mod workspaces;
+use nimblepost_core::workspaces;
 
 use session::Session;
 use tauri::{Emitter, Manager};
@@ -46,6 +49,7 @@ pub fn run() {
                 .init_workspaces(data.join("workspaces.json"));
             app.state::<Session>()
                 .init_recovery(data.join("recovery.json"));
+            app.manage(agent_drafts::Inbox(data.join("agent-drafts")));
             let handle = app.handle().clone();
             app.state::<Session>().init_watcher(move |change| {
                 let _ = handle.emit("collection-changed", change);
@@ -53,6 +57,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            agent_registration::codex_connection_setup,
+            agent_registration::register_agent,
+            agent_drafts::list_agent_drafts,
+            agent_drafts::open_agent_draft,
+            agent_drafts::dismiss_agent_draft,
             commands::preview_curl_import,
             collection_import::preview_postman,
             collection_import::choose_openapi,
@@ -104,6 +113,7 @@ pub fn run() {
             commands::import_environment_keys,
             dotenv::choose_dotenv,
             commands::read_history,
+            commands::set_history_limit,
             commands::clear_history
         ])
         .run(context)

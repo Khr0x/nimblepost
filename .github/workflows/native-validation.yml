@@ -88,6 +88,8 @@ jobs:
                 throw "Installed license file is missing: $name"
               }
             }
+            node scripts/verify-installed-mcp.mjs "$binary"
+            if ($LASTEXITCODE -ne 0) { throw "Installed MCP failed" }
             $app = Start-Process $binary -PassThru
             try {
               Start-Sleep -Seconds 5
@@ -132,6 +134,7 @@ jobs:
           cp -R examples/basic-http "$RUNNER_TEMP/nimblepost-external-collection"
           (cd "$RUNNER_TEMP/nimblepost-external-collection" && find . -type f -exec sha256sum {} + | sort) > "$RUNNER_TEMP/native-validation/collection-before.sha256"
           sudo apt-get install -y "./${packages[0]}"
+          node scripts/verify-installed-mcp.mjs /usr/bin/NimblePost
           dbus-run-session -- xvfb-run -a bash -c '
             /usr/bin/NimblePost > "$RUNNER_TEMP/installed-app.log" 2>&1 &
             app_pid=$!

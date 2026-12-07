@@ -5,6 +5,7 @@ export interface RequestTab {
   id: number;
   root: string | null;
   path: string;
+  suggestedFolder?: string;
   source: RequestInfo | null;
   draft: Draft;
   environment: string;

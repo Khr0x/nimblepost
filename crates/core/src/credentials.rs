@@ -1,4 +1,4 @@
-pub(crate) fn credential_key(name: &str) -> bool {
+pub fn credential_key(name: &str) -> bool {
     let normalized: String = name
         .bytes()
         .filter(u8::is_ascii_alphanumeric)

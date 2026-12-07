@@ -466,6 +466,15 @@ pub(crate) async fn delete_environment(
 pub(crate) fn read_history(session: State<'_, Session>) -> HistoryView {
     session.history()
 }
+
+#[tauri::command]
+pub(crate) async fn set_history_limit(
+    limit: usize,
+    session: State<'_, Session>,
+) -> Result<HistoryView, String> {
+    session.set_history_limit(limit).await
+}
+
 #[tauri::command]
 pub(crate) async fn clear_history(session: State<'_, Session>) -> Result<(), String> {
     session.clear_history().await

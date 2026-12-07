@@ -11,7 +11,7 @@ const invoke = import.meta.env.VITE_NATIVE_VALIDATION === '1'
     finally { performance.measure(`native-ipc:${command}`, { start, end: performance.now() }); }
   } : tauriInvoke;
 
-export interface Collection { name: string; root: string; requests: string[]; folders: string[]; folderNames?: Record<string, string>; environments: string[]; environmentColors?: Record<string, string>; bundled?: boolean; readOnly: boolean; warning?: string | null; missing?: boolean }
+export interface Collection { name: string; root: string; historyKey: string; requests: string[]; folders: string[]; folderNames?: Record<string, string>; environments: string[]; environmentColors?: Record<string, string>; bundled?: boolean; readOnly: boolean; warning?: string | null; missing?: boolean }
 export interface WorkspaceView { workspaces: { id: number; name: string }[]; activeWorkspaceId: number; collections: Collection[]; activeCollection: string | null; warning: string | null; watchWarning?: string | null; validationPlan?: { url: string; responses?: boolean; responseDiagnostics?: boolean; fineProfile?: boolean; heapProfile?: boolean; profileReady?: boolean; treeOnly?: boolean; responseOnly?: boolean; heapInspector?: boolean; hideResponseView?: boolean } | null }
 export interface CollectionChange { roots: string[]; warning: string | null }
 export interface RequestInspection { request: RequestInfo; changed: boolean | null; contentChanged: boolean | null }
@@ -57,8 +57,12 @@ export interface ResponseMeta {
 export interface ResolvedVariable { name: string; value: string | null; scope: string | null; path: string | null; secret: boolean; sensitive?: boolean; missing: boolean }
 export interface RequestResolution { origin: string | null; destinationIssue: string | null; variables: ResolvedVariable[] }
 export interface SendInput { tabId: number; path: string; environment: string | null; dotenvId?: number | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; approvedOrigin?: string }
-export interface HistoryEntry { timestamp: number; requestPath: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
-export interface HistoryView { entries: HistoryEntry[]; warning: string | null }
+export interface HistoryEntry { timestamp: number; requestPath: string; collectionKey?: string; requestUrl?: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
+export interface HistoryView {
+  entries: HistoryEntry[];
+  warning: string | null;
+  retention: { limit: number; defaultLimit: number; maxLimit: number } | null;
+}
 export interface CreateRequestInput { name: string; collectionRoot?: string; fileName?: string; method?: string; url?: string; folder?: string; edits?: FieldEdit[]; document?: Record<string, any> | string }
 export interface RenameRequestInput { revision: number; name: string; fileName: string }
 export interface RequestUpdate { collection: Collection; path: string; request: RequestInfo; activationWarning?: string }
@@ -98,7 +102,17 @@ export type GitReply =
 let gitOperationId = 0;
 export function nextGitOperationId() { return ++gitOperationId; }
 
+export interface AgentProposal { id: string; name: string; workspace: number; root: string; request: string | null; folder: string }
+export type AgentClient = 'Codex' | 'Claude Code' | 'OpenCode';
+export type CodexAccess = 'browse' | 'requests' | 'full';
+export interface CodexSetup { access: CodexAccess | null; commands: Record<CodexAccess, string> }
+export interface AgentRegistration { configFile: string; alreadyRegistered: boolean }
 export const api = {
+  codexConnectionSetup: () => invoke<CodexSetup>('codex_connection_setup'),
+  registerAgent: (client: AgentClient, access?: CodexAccess) => invoke<AgentRegistration | null>('register_agent', { client, access }),
+  agentDrafts: () => invoke<AgentProposal[]>('list_agent_drafts'),
+  openAgentDraft: (id: string) => invoke<{ original: RequestInfo; edits: FieldEdit[] }>('open_agent_draft', { id }),
+  dismissAgentDraft: (id: string) => invoke<void>('dismiss_agent_draft', { id }),
   previewPostman: (id: number, collection: string, environment: string | null) => invoke<CollectionImportPreview>('preview_postman', { id, collection, environment }),
   chooseOpenApi: (id: number) => invoke<OpenApiCatalog | null>('choose_openapi', { id }),
   previewOpenApi: (id: number, server: number, origin: string | null) => invoke<CollectionImportPreview>('preview_openapi', { id, server, origin }),
@@ -152,5 +166,6 @@ export const api = {
   importEnvironmentKeys: (name: string, keys: string[]) => invoke<RequestInfo>('import_environment_keys', { name, keys }),
   exportEnvironment: (name: string) => invoke<boolean>('export_environment', { name }),
   history: () => invoke<HistoryView>('read_history'),
+  setHistoryLimit: (limit: number) => invoke<HistoryView>('set_history_limit', { limit }),
   clearHistory: () => invoke<void>('clear_history'),
 };
