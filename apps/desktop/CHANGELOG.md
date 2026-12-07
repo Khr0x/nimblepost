@@ -1,5 +1,13 @@
 # @nimblepost/desktop
 
+## 0.2.0-alpha.10
+
+### Patch Changes
+
+- 145b694: Connect Claude Code across all local projects from the Workspace menu, with project-specific setup still available.
+  
+  Copy the matching terminal registration command from the Claude Code or OpenCode connection dialog.
+
 ## 0.2.0-alpha.9
 
 ### Minor Changes
