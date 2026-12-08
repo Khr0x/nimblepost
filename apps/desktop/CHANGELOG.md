@@ -1,5 +1,16 @@
 # @nimblepost/desktop
 
+## 0.2.0-alpha.11
+
+### Patch Changes
+
+- 1681441: Choose Browse, Requests, or Full access when connecting Claude Code for all local projects or a single project. Update an existing connection while keeping its configured collection folders.
+- 1681441: Choose a base folder for new collections in Settings. Desktop and MCP clients with write access can create collections in that folder.
+- 1681441: Allow MCP to open a selected workspace in Desktop while preserving unsaved editors.
+- 1681441: Keep syntax highlighting and folding in large Pretty JSON responses with the virtualized CodeMirror 6 viewer.
+- 1681441: Save Settings with any valid history limit, including the current value.
+- 1681441: Keep Desktop workspaces, collections, History, and agent drafts in sync with MCP, and follow verified request moves.
+
 ## 0.2.0-alpha.10
 
 ### Patch Changes
