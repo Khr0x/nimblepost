@@ -64,11 +64,11 @@ For **Codex**, choose an access level and select **Connect** or **Copy command**
 | Run requests and read responses | Also send saved requests and drafts to any HTTP(S) API and read their responses. |
 | Full access | Also save or delete items where writes are allowed, and opt in to scripts per run with `allow_scripts: true`. |
 
-For **Claude Code**, choose **All projects** and **Connect** to register in your local Claude Code profile (`~/.claude.json` by default). The connection is available in local Claude Code sessions, including the **Code** tab in Claude Desktop. Choose **One project** to write `.mcp.json` in the folder you open in Claude Code. **Copy command** uses `claude mcp add` with the selected scope. Run the project-scoped command from your project folder. Claude Code may ask you to approve the project server. An existing project entry takes precedence over the profile entry. From a terminal, `claude mcp get nimblepost` shows the connection status.
+For **Claude Code**, choose **All projects** to register in your local Claude Code profile (`~/.claude.json` by default), or **One project** to select the folder that contains `.mcp.json`. Both scopes offer the same access levels as Codex. Choose **Connect** for a new entry or **Update access** for an existing entry. **Copy command** uses `claude mcp add` for a new entry and NimblePost’s `connect-claude` for updates. Run project-scoped commands from your project folder. Claude Code may ask you to approve a project server. The project entry takes precedence over the profile entry. Start a new local session, including the **Code** tab in Claude Desktop, or use `claude mcp get nimblepost` to check the connection.
 
 For **OpenCode**, choose the project where you use the agent. NimblePost registers its absolute executable path and the `mcp` argument in `opencode.json[c]`. For OpenCode 2, you can also use **Copy command** and run `opencode mcp add` from your project folder.
 
-These connections grant browsing and in-memory drafts. HTTP execution, response bodies, persistent edits, and scripts require the corresponding launch options below. The recorded executable path is specific to your machine. Review project configuration before sharing it. Repeating registration at the same path preserves the entry. A conflicting entry is reported with its file location.
+OpenCode starts with browsing and in-memory drafts. Set additional launch options in the server’s `command` array. The recorded executable path is specific to your machine. Review project configuration before sharing it. A conflicting entry is reported with its file location.
 
 To verify permissions, start a new client session and call `get_context`. The registered executable works with Desktop closed. To remove the integration before uninstalling or after moving the app, remove just the `nimblepost` entry from the indicated client configuration. After moving, register again from the new location.
 
@@ -103,6 +103,14 @@ The options below work with either executable. For the installed app, append opt
 | `--share-responses` | Permit body reads for this connection. A read returns a JSON Pointer or up to 16 KiB of bytes. |
 | `--secret-env NAME=ENV_VAR` | Supply a declared secret at execution from a named process environment variable. |
 
+### Create collections in the profile’s base folder
+
+In NimblePost, open **Settings → Collection base folder → Choose folder** to set the parent folder for new collections. In Desktop, use **Choose another folder** to change the location for one collection. In Claude Code or Codex, select **Full access** and ask the agent to create a collection. The agent can omit `parent` in `create_collection` to use the folder in Settings. A running connection reads the setting on its next creation. An explicit `--root` still limits where that connection can create collections.
+
+To register an existing collection, use **Open collection** in Desktop or authorize its folder with the MCP option `--root` and use `attach_collection`. For example, in OpenCode 2, `"--write", "--root", "/absolute/path/to/API Collections"` goes in `mcp.servers.nimblepost.command` in `opencode.json` or `opencode.jsonc`. With the V1 layout, use `mcp.nimblepost.command`.
+
+### Send requests
+
 For example, to edit a test collection and send requests to the demo API from Codex:
 
 ```sh
@@ -122,6 +130,18 @@ Execution history keeps the latest 200 records by default. The limit in Desktop
 **Settings → History** also applies to MCP sessions using the same profile.
 Desktop displays captured request URLs. The MCP `list_history` result contains
 execution metadata and request paths.
+
+To open a workspace in NimblePost Desktop as well, call `select_workspace`
+with `{"workspace_id": 2, "open_in_desktop": true}` on a connection with
+`--write`. Desktop uses the same profile and waits for any active work and
+unsaved editors before switching. `select_collection` and `select_environment`
+accept the same option. A selection without this option is local to the
+calling connection.
+
+Desktop updates the workspace list, registered collections, execution history,
+and pending proposals as other processes update the same profile. When MCP
+renames a request or a folder, Desktop follows the new path if the destination
+still matches the open request. Conflicting changes remain available as a draft.
 
 ### Edit a request
 

@@ -3,6 +3,12 @@ export const RESPONSE_LINE_LIMIT = 500;
 export const RESPONSE_OVERSCAN = 6;
 export const RESPONSE_SEGMENT_LENGTH = 2048;
 
+const longResponseLine = new RegExp(`(?:^|[\\r\\n])[^\\r\\n]{${RESPONSE_SEGMENT_LENGTH + 1}}`);
+
+export function hasLongResponseLine(text: string): boolean {
+  return longResponseLine.test(text);
+}
+
 export function hasManyLines(text: string): boolean {
   let count = 1, start = 0;
   for (const match of text.matchAll(/\r\n|\r|\n/g)) {

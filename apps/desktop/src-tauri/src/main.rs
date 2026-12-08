@@ -9,8 +9,14 @@ mod linux_renderer;
 
 fn main() {
     let command = std::env::args_os().nth(1);
-    if command.as_deref() == Some(std::ffi::OsStr::new("connect-codex")) {
-        if let Err(error) = nimblepost_desktop::connect_codex_cli() {
+    let connect: Option<fn() -> Result<(), String>> =
+        match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("connect-codex") => Some(nimblepost_desktop::connect_codex_cli),
+            Some("connect-claude") => Some(nimblepost_desktop::connect_claude_cli),
+            _ => None,
+        };
+    if let Some(connect) = connect {
+        if let Err(error) = connect() {
             eprintln!("{error}");
             std::process::exit(1);
         }

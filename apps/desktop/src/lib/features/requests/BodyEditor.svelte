@@ -5,14 +5,13 @@
   import { acceptCompletion, autocompletion, closeBrackets, closeBracketsKeymap, pickedCompletion, startCompletion, type CompletionContext } from '@codemirror/autocomplete';
   import type { VariablePreview } from '$lib/desktop/api';
   import { defaultKeymap, history, historyKeymap, isolateHistory, redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
-  import { HighlightStyle, bracketMatching, indentOnInput, indentUnit, syntaxHighlighting } from '@codemirror/language';
+  import { bracketMatching, indentOnInput, indentUnit } from '@codemirror/language';
   import { openSearchPanel, search, searchKeymap } from '@codemirror/search';
   import { json } from '@codemirror/lang-json';
   import { xml } from '@codemirror/lang-xml';
-  import { tags } from '@lezer/highlight';
   import { formatJSON } from '../responses/response-body';
   import { Button } from '$lib/components/ui/button';
-  import { codeLineSeparator, codeTheme } from '$lib/components/code-editor';
+  import { codeHighlights, codeLineSeparator, codeTheme } from '$lib/components/code-editor';
   import { Redo2, Search, Undo2 } from '@lucide/svelte';
 
   let { value, bodyType, disabled = false, onchange, variables = [], providedSecrets = [], onvariableedit, onaddvariable,
@@ -132,14 +131,6 @@
   const editing = (locked: boolean) => [EditorState.readOnly.of(locked), EditorView.editable.of(!locked),
     EditorView.contentAttributes.of({ 'aria-label': 'Request body', role: 'textbox', 'aria-multiline': 'true',
       'aria-readonly': String(locked), spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' })];
-  const colors = HighlightStyle.define([
-    { tag: [tags.propertyName, tags.tagName, tags.attributeName], color: 'var(--json-key)', '--cm-selection-text': 'var(--json-key)' },
-    { tag: [tags.string, tags.attributeValue], color: 'var(--json-string)', '--cm-selection-text': 'var(--json-string)' },
-    { tag: tags.number, color: 'var(--json-number)', '--cm-selection-text': 'var(--json-number)' },
-    { tag: tags.bool, color: 'var(--json-boolean)', '--cm-selection-text': 'var(--json-boolean)' },
-    { tag: tags.null, color: 'var(--json-null)', '--cm-selection-text': 'var(--json-null)' },
-    { tag: [tags.comment, tags.meta], color: 'var(--text-muted)', '--cm-selection-text': 'var(--text-muted)' },
-  ]);
   const theme = EditorView.theme({
     '.cm-body-variable, .cm-body-variable *': { color: 'var(--json-boolean)', '--cm-selection-text': 'var(--json-boolean)', backgroundColor: 'color-mix(in srgb, var(--json-boolean) 12%, transparent)', borderRadius: '3px' },
     '.cm-body-variable-missing, .cm-body-variable-missing *': { color: 'var(--danger)', '--cm-selection-text': 'var(--danger)', textDecoration: 'underline dotted', backgroundColor: 'var(--danger-subtle)' },
@@ -177,7 +168,7 @@
         requestAnimationFrame(() => variableForm?.querySelector<HTMLElement>('input, textarea')?.focus());
         return true;
       } }])),
-      syntaxHighlighting(colors), codeTheme, theme, language.of(languageSupport(bodyType)), access.of(editing(disabled)),
+      codeHighlights, codeTheme, theme, language.of(languageSupport(bodyType)), access.of(editing(disabled)),
       EditorView.updateListener.of(update => {
         canUndo = undoDepth(update.state) > 0; canRedo = redoDepth(update.state) > 0;
         if (update.docChanged && !disabled) { formatIssue = ''; onchange(update.state.sliceDoc()); }

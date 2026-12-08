@@ -1,11 +1,13 @@
 use crate::git;
 use crate::recovery::{RecoverySnapshot, RecoveryView};
 use crate::session::{
-    CollectionView, CreateRequestInput, DefaultsView, HistoryView, RenameRequestInput,
-    RequestDeletion, RequestInspection, RequestSummary, RequestUpdate, RequestView, ResponseMeta,
-    SaveInput, SendInput, Session, WorkspaceView,
+    CollectionView, CreateRequestInput, DefaultsView, HistoryView, RelocatedRequest,
+    RenameRequestInput, RequestDeletion, RequestInspection, RequestSummary, RequestUpdate,
+    RequestView, ResponseMeta, SaveInput, SendInput, Session, WorkspaceRefresh, WorkspaceView,
 };
-use tauri::{Manager, State};
+use nimblepost_core::CollectionBase;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command]
@@ -54,10 +56,40 @@ pub(crate) async fn read_workspace(session: State<'_, Session>) -> Result<Worksp
     session.read_workspace().await
 }
 #[tauri::command]
+pub(crate) async fn apply_workspace_selection(
+    session: State<'_, Session>,
+    selection: State<'_, nimblepost_core::workspaces::DesktopWorkspaceSelection>,
+    allow_switch: bool,
+) -> Result<WorkspaceRefresh, String> {
+    session
+        .apply_workspace_selection(selection.inner().clone(), allow_switch)
+        .await
+}
+#[tauri::command]
+pub(crate) async fn refresh_workspace_registry(
+    session: State<'_, Session>,
+    allow_switch: bool,
+) -> Result<WorkspaceRefresh, String> {
+    session.refresh_workspace_registry(allow_switch).await
+}
+#[tauri::command]
 pub(crate) async fn refresh_collections(
     session: State<'_, Session>,
 ) -> Result<WorkspaceView, String> {
     session.refresh_collections().await
+}
+#[tauri::command]
+pub(crate) async fn follow_request_move(
+    session: State<'_, Session>,
+    moves: State<'_, nimblepost_core::workspaces::RequestMoveLog>,
+    root: PathBuf,
+    path: String,
+    source: String,
+    reopen: bool,
+) -> Result<Option<RelocatedRequest>, String> {
+    session
+        .follow_request_move(moves.inner(), root, path, source, reopen)
+        .await
 }
 #[tauri::command]
 pub(crate) async fn inspect_request(
@@ -157,34 +189,73 @@ pub(crate) async fn open_example(
 
 #[tauri::command]
 pub(crate) async fn create_collection(
-    app: tauri::AppHandle,
+    app: AppHandle,
     session: State<'_, Session>,
+    collection_base: State<'_, CollectionBase>,
     name: String,
     folder: String,
     activate: Option<bool>,
+    expected_base: Option<PathBuf>,
 ) -> Result<Option<CollectionView>, String> {
+    let parent = match expected_base {
+        Some(expected) => Some(
+            collection_base
+                .resolve()?
+                .filter(|folder| folder == &expected)
+                .ok_or(
+                    "The collection base changed. Reopen this dialog or choose another folder.",
+                )?,
+        ),
+        None => pick_collection_folder(&app, "Choose where to create the collection").await?,
+    };
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    session
+        .create_collection(parent, name, folder, activate.unwrap_or(true))
+        .await
+        .map(Some)
+}
+
+async fn pick_collection_folder(app: &AppHandle, title: &str) -> Result<Option<PathBuf>, String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Choose where to create the collection")
+        .set_title(title)
         .pick_folder(move |folder| {
             let _ = sender.send(folder);
         });
-    match receiver
+    receiver
         .await
         .map_err(|_| "Folder picker closed unexpectedly")?
-    {
-        Some(parent) => session
-            .create_collection(
-                parent.into_path().map_err(|_| "Invalid folder path")?,
-                name,
-                folder,
-                activate.unwrap_or(true),
-            )
-            .await
-            .map(Some),
-        None => Ok(None),
-    }
+        .map(|folder| folder.into_path().map_err(|_| "Invalid folder path".into()))
+        .transpose()
+}
+
+#[tauri::command]
+pub(crate) fn read_collection_base(
+    collection_base: State<'_, CollectionBase>,
+) -> Result<Option<PathBuf>, String> {
+    collection_base.read()
+}
+
+#[tauri::command]
+pub(crate) async fn choose_collection_base(
+    app: AppHandle,
+    collection_base: State<'_, CollectionBase>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(folder) = pick_collection_folder(&app, "Choose the collection base folder").await?
+    else {
+        return Ok(None);
+    };
+    collection_base.set(Some(&folder))
+}
+
+#[tauri::command]
+pub(crate) fn clear_collection_base(
+    collection_base: State<'_, CollectionBase>,
+) -> Result<(), String> {
+    collection_base.set(None).map(|_| ())
 }
 
 #[tauri::command]

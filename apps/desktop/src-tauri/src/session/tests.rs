@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspaces::RequestMove;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -6,6 +7,163 @@ use tokio::{
 
 fn example() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../examples/basic-http")
+}
+
+#[tokio::test]
+async fn external_registry_changes_preserve_current_revisions_and_defer_removing_the_active_workspace()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspaces.json");
+    let session = Session::default();
+    session.init_workspaces(file.clone());
+    let collection = session.open(example()).await.unwrap();
+    let request = session.read_request("users/list.yml").await.unwrap();
+    let mut outside = Store::open(file.clone()).unwrap();
+    outside
+        .update(|registry| {
+            registry.create("Other".into())?;
+            registry.active_workspace = 1;
+            registry.rename(1, "Renamed".into())
+        })
+        .unwrap();
+    let view = session
+        .refresh_workspace_registry(false)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(view.workspaces.len(), 2);
+    assert_eq!(view.active_collection.as_ref(), Some(&collection.root));
+    assert!(
+        session
+            .inner
+            .lock()
+            .unwrap()
+            .snapshots
+            .contains_key(&request.revision)
+    );
+    outside.update(|registry| registry.remove(1)).unwrap();
+    assert!(
+        session
+            .refresh_workspace_registry(false)
+            .await
+            .unwrap()
+            .pending
+    );
+    assert!(
+        session
+            .inner
+            .lock()
+            .unwrap()
+            .snapshots
+            .contains_key(&request.revision)
+    );
+    let view = session
+        .refresh_workspace_registry(true)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(view.workspaces.len(), 2);
+    assert_eq!(view.workspaces[0].name, "My Workspace");
+    assert!(view.active_collection.is_none());
+}
+
+#[tokio::test]
+async fn follows_verified_request_moves_and_ignores_changed_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let view = session
+        .create_collection(dir.path().into(), "API".into(), "api".into(), true)
+        .await
+        .unwrap();
+    let root = PathBuf::from(view.root);
+    let moves = RequestMoveLog::new(dir.path());
+    let yaml = |name| {
+        format!(
+            "info:\n  name: {name}\n  type: http\nhttp:\n  method: GET\n  url: https://example.com/\n"
+        )
+    };
+    std::fs::write(root.join("old.yml"), yaml("Old")).unwrap();
+    let old = session
+        .read_request("old.yml")
+        .await
+        .unwrap()
+        .source_document
+        .unwrap();
+    std::fs::write(root.join("new.yml"), yaml("New")).unwrap();
+    let new = session
+        .read_request("new.yml")
+        .await
+        .unwrap()
+        .source_document
+        .unwrap();
+    std::fs::remove_file(root.join("old.yml")).unwrap();
+    moves
+        .add(RequestMove {
+            root: root.clone(),
+            from: "old.yml".into(),
+            to: "new.yml".into(),
+            fingerprints: Some((document_fingerprint(&old), document_fingerprint(&new))),
+        })
+        .unwrap();
+    let follow =
+        || session.follow_request_move(&moves, root.clone(), "old.yml".into(), old.clone(), true);
+    let relinked = follow().await.unwrap().unwrap();
+    assert_eq!(relinked.path, "new.yml");
+    assert_ne!(relinked.request.revision, 0);
+    std::fs::write(root.join("new.yml"), yaml("Replacement")).unwrap();
+    assert!(follow().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn external_workspace_selection_is_pending_until_desktop_applies_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = directory.path().join("workspaces.json");
+    let session = Session::default();
+    session.init_workspaces(storage.clone());
+    let target = session
+        .create_workspace("Target".into())
+        .await
+        .unwrap()
+        .active_workspace_id;
+    let collection = session.open(example()).await.unwrap();
+    session.select_workspace(1).await.unwrap();
+    let selection = DesktopWorkspaceSelection::new(directory.path());
+
+    selection.request(1).unwrap();
+    selection.request(target).unwrap();
+    assert_eq!(Store::open(storage).unwrap().registry.active_workspace, 1);
+    let selected = session
+        .apply_workspace_selection(selection.clone(), true)
+        .await
+        .unwrap()
+        .workspace
+        .unwrap();
+    assert_eq!(selected.active_workspace_id, target);
+    assert_eq!(selected.active_collection, Some(collection.root));
+    assert!(!selection.path().exists());
+
+    selection.request(target).unwrap();
+    assert!(
+        session
+            .apply_workspace_selection(selection.clone(), true)
+            .await
+            .unwrap()
+            .workspace
+            .is_none()
+    );
+    selection.request(1).unwrap();
+    session.remove_workspace(1).await.unwrap();
+    assert!(
+        session
+            .apply_workspace_selection(selection.clone(), true)
+            .await
+            .unwrap()
+            .workspace
+            .is_none()
+    );
+    assert!(!selection.path().exists());
 }
 
 #[tokio::test]

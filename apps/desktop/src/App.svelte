@@ -20,7 +20,7 @@
   import { draftFrom, editDraft, type Draft, type Config } from '$lib/features/requests/draft';
   import { invalidateGitIndex } from '$lib/features/collections/git-index';
   import { gitDraftMatcher, gitFilePath, isGitPathWithin } from '$lib/features/collections/git-drafts';
-  import { comparableRequestDocument, untitledDraft, discardUntitledTab, refreshTabDraft, refreshExternalTab, type RequestTab } from '$lib/features/requests/request-tabs';
+  import { comparableRequestDocument, untitledDraft, discardUntitledTab, followRequestMove, refreshTabDraft, refreshExternalTab, type RequestTab } from '$lib/features/requests/request-tabs';
   import { captureRecovery, restoreRecovery, recoverAsUntitled, detachMissingCollectionRequests, type RecoverySnapshot, type RecoveryView } from '$lib/features/requests/recovery';
   import UrlInput from '$lib/features/requests/UrlInput.svelte';
   import { editRequestUrl, requestUrlWithParams } from '$lib/features/requests/request-url';
@@ -312,6 +312,7 @@
   let nextDefaultsTab = 0;
   let closingTool = $state<{ id: string; title: string } | null>(null);
   const collectionEditorsDirty = $derived(!!envDraft?.edits.length || defaultsTabs.some(tab => tab.dirty));
+  const workspaceEditorsDirty = $derived(unsavedTabs || isEdited || collectionEditorsDirty);
   let GitChanges = $state<typeof import('$lib/features/collections/GitChanges.svelte').default | null>(null);
   type GitTab = { id: string; collection: Collection; repoRoot: string | null; filesVersion: number; operating: boolean; panel?: { cancel: () => Promise<void> } };
   let gitTabs = $state<GitTab[]>([]);
@@ -452,6 +453,14 @@
   let lastWatchWarning = '';
   const activeExternalChange = $derived(requestTabs.find(item => item.id === activeRequestTab)?.externalChange ?? '');
   const pendingExternalRoots = new Set<string>();
+  let pendingWorkspaceSelection = $state(false);
+  let pendingRegistryRefresh = $state(false);
+  let selectionWaiting = $state(false);
+  let registryWaiting = $state(false);
+  const workspaceChangeWaiting = $derived(selectionWaiting || registryWaiting);
+  let profileTimer: ReturnType<typeof setTimeout> | undefined;
+  let historyChanged = false;
+  let agentDraftsChanged = false;
   let externalTimer: ReturnType<typeof setTimeout> | undefined;
   let externalDisposed = false;
   let closingWindow = $state(false);
@@ -469,6 +478,18 @@
   });
   type Creation = 'rename-workspace' | 'rename-folder' | 'workspace' | 'collection' | 'folder' | 'request' | 'untitled-request' | 'rename' | 'duplicate' | 'save-request';
   let creation = $state<Creation | null>(null);
+  let creationCollectionBase = $state<string | null | undefined>(undefined);
+  $effect(() => {
+    if (creation !== 'collection') return;
+    let current = true;
+    creationCollectionBase = undefined;
+    api.collectionBase().then(folder => {
+      if (current) creationCollectionBase = folder;
+    }).catch(() => {
+      if (current) creationCollectionBase = null;
+    });
+    return () => { current = false; };
+  });
   const requestCreation = $derived(creation === 'request' || creation === 'untitled-request');
   const workspaceCreation = $derived(creation === 'workspace' || creation === 'rename-workspace');
   let workspaceActionId = 1;
@@ -527,16 +548,22 @@
   onMount(() => { void refreshHistory(); if (!isTauri()) void restoreWorkspace(); });
   onMount(() => {
     if (!isTauri()) return;
-    const focus = () => queueExternalRefresh();
-    window.addEventListener('focus', focus);
+    void refreshAgentDrafts();
+    window.addEventListener('focus', refreshWorkspaceFromDisk);
     const listener = listen<CollectionChange>('collection-changed', ({ payload }) => {
       lastWatchWarning = payload.warning ? `File notifications failed: ${payload.warning}. Use Refresh collections to retry.` : '';
       watchWarning = lastWatchWarning;
       invalidateGitTabs(payload.roots);
+      if (payload.workspaceSelection) pendingWorkspaceSelection = true;
+      if (payload.registry) pendingRegistryRefresh = true;
+      queueProfileUpdates(payload.history, payload.agentDrafts);
       queueExternalRefresh(payload.roots);
     }).catch(e => { if (!externalDisposed) { lastWatchWarning = `File notifications are unavailable: ${String(e)}. Use Refresh collections.`; watchWarning = lastWatchWarning; } });
     void listener.then(() => { if (!externalDisposed) void restoreWorkspace(); });
-    return () => { externalDisposed = true; clearTimeout(externalTimer); window.removeEventListener('focus', focus); void listener.then(unlisten => unlisten?.()); };
+    return () => { externalDisposed = true; clearTimeout(externalTimer); clearTimeout(profileTimer); window.removeEventListener('focus', refreshWorkspaceFromDisk); void listener.then(unlisten => unlisten?.()); };
+  });
+  $effect(() => {
+    if (workspace && workspaceChangeWaiting && !workspaceEditorsDirty) queueExternalRefresh([]);
   });
   onMount(() => {
     if (!isTauri()) return;
@@ -554,23 +581,75 @@
     return () => { void listener.then(unlisten => unlisten()); };
   });
   async function refreshHistory() { try { history = await api.history(); } catch (e) { history.warning = String(e); } }
+  function queueProfileUpdates(history: boolean, drafts: boolean) {
+    historyChanged ||= history;
+    agentDraftsChanged ||= drafts;
+    if (!historyChanged && !agentDraftsChanged) return;
+    clearTimeout(profileTimer);
+    profileTimer = setTimeout(() => {
+      if (historyChanged) { historyChanged = false; void refreshHistory(); }
+      if (agentDraftsChanged) { agentDraftsChanged = false; void refreshAgentDrafts(); }
+    }, 150);
+  }
+  function refreshWorkspaceFromDisk() {
+    if (isTauri()) {
+      pendingWorkspaceSelection = true;
+      pendingRegistryRefresh = true;
+      queueProfileUpdates(true, true);
+    }
+    queueExternalRefresh();
+  }
   function queueExternalRefresh(roots = workspace?.collections.map(owner => owner.root) ?? []) {
     if (externalDisposed || closingWindow) return;
     for (const root of roots) pendingExternalRoots.add(root);
-    if (!pendingExternalRoots.size) return;
+    if (!pendingExternalRoots.size && !pendingWorkspaceSelection && !pendingRegistryRefresh && (!workspaceChangeWaiting || workspaceEditorsDirty)) return;
     clearTimeout(externalTimer);
     externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 300);
   }
   async function refreshExternalCollections() {
     if (externalDisposed || closingWindow) return;
-    if (workspaceBusy || chunkLoading || creation || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || deletingEnvironment || protectedSend || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
+    if (workspaceBusy || chunkLoading || creation || collectionImportFormat || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || deletingEnvironment || protectedSend || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
     if (!workspace) return;
     const roots = new Set(pendingExternalRoots); pendingExternalRoots.clear();
-    if (!roots.size) return;
+    const canSwitch = !workspaceEditorsDirty;
+    const selectWorkspace = pendingWorkspaceSelection || (selectionWaiting && canSwitch);
+    const refreshRegistry = pendingRegistryRefresh || (registryWaiting && canSwitch);
+    if (!roots.size && !selectWorkspace && !refreshRegistry) return;
+    if (selectWorkspace) pendingWorkspaceSelection = false;
+    if (refreshRegistry) pendingRegistryRefresh = false;
     const workspaceId = workspace.activeWorkspaceId;
     loading = true; updatingWorkspace = true; stashRequestTab();
     try {
-      const result = await api.refreshCollections();
+      let fresh: WorkspaceView | null = null;
+      if (selectWorkspace) {
+        const next = await api.applyWorkspaceSelection(canSwitch);
+        if (externalDisposed) return;
+        selectionWaiting = next.pending;
+        if (next.workspace) {
+          if (next.workspace.activeWorkspaceId !== workspaceId || next.workspace.activeCollection !== (collection?.root ?? null)) {
+            error = '';
+            await applyWorkspace(next.workspace);
+            manageWorkspacesOpen = false;
+          } else workspace = next.workspace;
+          if (next.environment !== null && collection && (!next.environment || collection.environments.includes(next.environment))) {
+            await environmentChanged(next.environment);
+          }
+          if (workspace.activeWorkspaceId !== workspaceId) return;
+        }
+      }
+      if (refreshRegistry) {
+        const update = await api.refreshWorkspaceRegistry(canSwitch);
+        if (externalDisposed) return;
+        registryWaiting = update.pending;
+        fresh = update.workspace;
+        if (fresh && (fresh.activeWorkspaceId !== workspaceId || fresh.activeCollection !== (collection?.root ?? null))) {
+          await applyWorkspace(fresh);
+          return;
+        }
+        if (fresh) for (const owner of workspace.collections) roots.add(owner.root);
+      }
+      if (!roots.size && !fresh) return;
+      const result = fresh ?? await api.refreshCollections();
       if (externalDisposed || workspace.activeWorkspaceId !== workspaceId || result.activeWorkspaceId !== workspaceId) return;
       watchWarning = result.watchWarning || lastWatchWarning;
       for (const root of roots) {
@@ -581,6 +660,7 @@
         summaryAttempts.delete(root);
       }
       workspace.collections = result.collections;
+      workspace.workspaces = result.workspaces;
       void tick().then(loadVisibleSummaries);
       for (const tab of gitTabs) {
         const owner = result.collections.find(item => item.root === tab.collection.root);
@@ -591,8 +671,16 @@
         if (!item.root || !item.path || !roots.has(item.root)) continue;
         const owner = result.collections.find(owner => owner.root === item.root);
         let updated = false;
+        let moved = false;
         if (!owner || (!owner.warning && !owner.requests.includes(item.path))) {
-          recoverAsUntitled(item, 'The original file was removed or renamed outside NimblePost.'); updated = true;
+          if (owner && item.draft.sourceDocument) {
+            const next = await api.followRequestMove(item.root, item.path, item.draft.sourceDocument, item.id === activeRequestTab).catch(() => null);
+            if (next && owner.requests.includes(next.path) && !requestTabs.some(tab => tab.root === item.root && tab.path === next.path)) {
+              moved = followRequestMove(item, next.path, next.request);
+            }
+          }
+          if (!moved) recoverAsUntitled(item, 'The original file was removed or renamed outside NimblePost.');
+          updated = true;
         } else if (owner.warning) {
           item.externalChange = 'The collection is unavailable. Your request is preserved; Save copy to choose another location.';
         } else {
@@ -605,7 +693,8 @@
           requestName = draft.value.info?.name ?? 'Untitled'; method = draft.value.http?.method ?? 'GET'; url = draft.value.http?.url ?? '';
           response = item.path ? item.response : null; body = item.path ? item.body : '';
           offset = item.path ? item.offset : 0; decoder = (item.path ? item.decoder : undefined) ?? new TextDecoder();
-          if (item.path) {
+          if (moved) { restoreUrlInput(); notice = 'Request path updated.'; }
+          else if (item.path) {
             try { accept(await api.request(item.path)); notice = 'Reloaded from disk.'; }
             catch { item.externalChange = 'The file changed again before it could be reopened. Your request is preserved; Refresh collections to retry.'; }
           } else notice = item.recoveryNotice ?? '';
@@ -644,7 +733,7 @@
       watchWarning = `External changes could not be loaded: ${String(e)}. Use Refresh collections to retry.`;
     } finally {
       loading = false; updatingWorkspace = false;
-      if (pendingExternalRoots.size && !externalDisposed) queueExternalRefresh([...pendingExternalRoots]);
+      queueExternalRefresh([...pendingExternalRoots]);
     }
   }
   function saveExternalCopy() {
@@ -668,7 +757,7 @@
     });
     return recoveryWrite;
   }
-  function canLeave() { if (unsavedTabs || isEdited || collectionEditorsDirty) { error = 'Save or close your unsaved editors before switching workspaces or collections.'; return false; } return true; }
+  function canLeave() { if (workspaceEditorsDirty) { error = 'Save or close your unsaved editors before switching workspaces or collections.'; return false; } return true; }
   function stashRequestTab() {
     const item = requestTabs.find(item => item.id === activeRequestTab);
     if (item && draft) Object.assign(item, { draft, environment, dotenvId, baseUrl, response, body, offset, decoder: response?.text ? decoder : undefined });
@@ -1489,6 +1578,7 @@
       await applyWorkspace(result, recovered);
       if (import.meta.env.VITE_NATIVE_VALIDATION === '1') recordStage('restore-apply', applyStarted);
       recoveryReady = true;
+      if (isTauri()) refreshWorkspaceFromDisk();
     }
     catch (e) { error = String(e); }
     finally {
@@ -1684,7 +1774,7 @@
     await tick(); collectionActionsTrigger?.focus();
   }
 
-  async function create() {
+  async function create(chooseCollectionLocation = false) {
     if (creation === 'untitled-request') { await newUntitled(); return; }
     if (!creation || busy || loading || (creation !== 'save-request' && !creatingSaveCollection && !canLeave())) return;
     loading = true; creationError = ''; error = '';
@@ -1718,7 +1808,8 @@
       } else if (creation === 'workspace') {
         await applyWorkspace(await api.createWorkspace(creationName.trim()));
       } else if (creation === 'collection') {
-        const result = await api.createCollection(creationName.trim(), creationFile, !creatingSaveCollection);
+        const expectedBase = chooseCollectionLocation ? undefined : creationCollectionBase ?? undefined;
+        const result = await api.createCollection(creationName.trim(), creationFile, !creatingSaveCollection, expectedBase);
         if (!result) return;
         if (creatingSaveCollection) {
           updateCollection(result, false); saveRoot = result.root; creationFolder = ''; creationName = pendingSaveName;
@@ -1956,10 +2047,10 @@
 
 <svelte:window onkeydown={shortcut} bind:innerWidth={viewportWidth} />
 
-<div class="app-shell" class:has-banner={!!recoveryWarning || !!watchWarning} class:workspace-updating={updatingWorkspace || (gitOperating && !busy && !loading)}>
+<div class="app-shell" class:has-banner={!!recoveryWarning || !!watchWarning || workspaceChangeWaiting} class:workspace-updating={updatingWorkspace || (gitOperating && !busy && !loading)}>
   <header class="topbar" data-tauri-drag-region>
     <div class="workspace-picker"><Button variant="ghost" size="icon-sm" aria-label="Home" aria-current={home ? 'page' : undefined} title="Home" onclick={goHome} disabled={workspaceBusy}><House aria-hidden="true" /></Button><DropdownMenu.Root onOpenChange={(open) => { if (open) void refreshAgentDrafts(); }}>
-        <DropdownMenu.Trigger bind:ref={workspaceMenuTrigger} class="workspace-select" aria-label="Workspace" title="Switch workspace" disabled={workspaceBusy}><span class="workspace-name">{workspaceOptions.find(item => item.value === String(workspace?.activeWorkspaceId ?? 1))?.label ?? 'My Workspace'}</span><ChevronDown size={12} aria-hidden="true" /></DropdownMenu.Trigger>
+        <DropdownMenu.Trigger bind:ref={workspaceMenuTrigger} class="workspace-select" aria-label="Workspace" title="Switch workspace" disabled={workspaceBusy}><span class="workspace-name">{workspaceOptions.find(item => item.value === String(workspace?.activeWorkspaceId ?? 1))?.label ?? 'My Workspace'}</span>{#if proposals.length}<span class="section-count shrink-0" title={proposals.length + ' pending agent drafts'}>{proposals.length}</span>{/if}<ChevronDown size={12} aria-hidden="true" /></DropdownMenu.Trigger>
         <DropdownMenu.Content class="tree-menu workspace-selector-menu motion-reduce:animate-none" align="start" sideOffset={6} onCloseAutoFocus={(event) => { if (creation || manageWorkspacesOpen || reviewDraftsOpen || setup) event.preventDefault(); }}>
           <div class="workspace-options"><DropdownMenu.RadioGroup bind:value={workspaceValue} onValueChange={async (value) => { await changeWorkspace(Number(value)); workspaceValue = String(workspace?.activeWorkspaceId ?? 1); }}>
             {#each workspaceOptions as item (item.value)}<DropdownMenu.RadioItem class="workspace-option" value={item.value} closeOnSelect={true} title={item.label}>{#snippet children()}<span class="workspace-option-name">{item.label}</span>{/snippet}</DropdownMenu.RadioItem>{/each}
@@ -1985,8 +2076,9 @@
       </DropdownMenu.Root></div>
     <div class="brand"><img class="brand-mark" src={scheme === 'dark' ? brandDark : brandLight} width="18" height="18" alt="" /><span class="brand-wordmark">Nimble<span class="brand-post">Post</span></span><span class="alpha">ALPHA</span></div>
   </header>
-  {#if recoveryWarning || watchWarning}<div>
-    {#if recoveryWarning}<div class="error recovery-warning" role="alert">{recoveryWarning}</div>{/if}{#if watchWarning}<div class="error recovery-warning" role="alert">{watchWarning}</div>{/if}</div>{/if}
+  {#if recoveryWarning || watchWarning || workspaceChangeWaiting}<div>
+    {#if recoveryWarning}<div class="error recovery-warning" role="alert">{recoveryWarning}</div>{/if}{#if watchWarning}<div class="error recovery-warning" role="alert">{watchWarning}</div>{/if}
+    {#if workspaceChangeWaiting}<div class="recovery-warning" role="status">A workspace change is waiting for you to save or close your unsaved editors.</div>{/if}</div>{/if}
   <div class="workspace" class:resizing-sidebar={resizingSidebar} style:--sidebar-width={`${visibleSidebarWidth}px`}>
     <aside id="collection-sidebar">
       <div class="aside-heading">
@@ -2013,7 +2105,7 @@
                 </DropdownMenu.SubContent>
               </DropdownMenu.Sub>
               <DropdownMenu.Separator class="tree-menu-separator" />
-              <DropdownMenu.Item class="tree-menu-item" onSelect={() => queueExternalRefresh()}><RotateCcw size={14} aria-hidden="true" />Refresh collections</DropdownMenu.Item>
+              <DropdownMenu.Item class="tree-menu-item" onSelect={refreshWorkspaceFromDisk}><RotateCcw size={14} aria-hidden="true" />Refresh collections</DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Root>
         </div>
@@ -2386,12 +2478,15 @@
           </Button>
         {/if}
       {/snippet}
-      <Dialog.Description class={creation === 'untitled-request' ? 'sr-only' : undefined}>{creation === 'rename-workspace' ? 'Change the workspace name. Collection folders stay in place.' : creation === 'workspace' ? 'Group local collections in a workspace.' : creation === 'collection' ? 'Give it a name, then choose where to create its folder.' : creation === 'folder' ? `Organize requests in ${collection?.name}.` : creation === 'rename-folder' ? `Rename ${creationSource}. Files and subfolders stay together.` : creation === 'rename' || creation === 'duplicate' ? creationSource : creation === 'save-request' ? 'Choose a name and a location for this temporary request.' : creation === 'untitled-request' ? 'Open an editable request draft.' : `Add a request to ${collection?.name}${creationFolder ? ` / ${creationFolder}` : ''}.`}</Dialog.Description>
+      <Dialog.Description class={creation === 'untitled-request' ? 'sr-only' : undefined}>{creation === 'rename-workspace' ? 'Change the workspace name. Collection folders stay in place.' : creation === 'workspace' ? 'Group local collections in a workspace.' : creation === 'collection' ? 'Create a folder for the collection.' : creation === 'folder' ? `Organize requests in ${collection?.name}.` : creation === 'rename-folder' ? `Rename ${creationSource}. Files and subfolders stay together.` : creation === 'rename' || creation === 'duplicate' ? creationSource : creation === 'save-request' ? 'Choose a name and a location for this temporary request.' : creation === 'untitled-request' ? 'Open an editable request draft.' : `Add a request to ${collection?.name}${creationFolder ? ` / ${creationFolder}` : ''}.`}</Dialog.Description>
     </Dialog.Header>
     <form oninvalidcapture={(event) => reportInvalidField(event, (message) => creationError = message)} onsubmit={(event) => { event.preventDefault(); void create(); }}>
       <label>{creation === 'untitled-request' ? 'Name (optional)' : 'Name'}<Input autofocus aria-label={workspaceCreation ? 'Workspace name' : creation === 'collection' ? 'Collection name' : creation === 'folder' || creation === 'rename-folder' ? 'Folder name' : 'Request name'} value={creationName} oninput={(event) => creationNameChanged(event.currentTarget.value)} placeholder={workspaceCreation ? 'My workspace' : creation === 'collection' ? 'My API' : creation === 'folder' || creation === 'rename-folder' ? 'Users' : creation === 'untitled-request' ? 'Untitled' : 'List users'} pattern={creation === 'rename-folder' ? '(?:[A-Za-z0-9_]|-){1,64}' : undefined} maxlength={creation === 'rename-folder' ? 64 : 128} required={creation !== 'untitled-request'} disabled={loading} /></label>
       {#if !workspaceCreation && creation !== 'rename-folder' && !requestCreation && creation !== 'save-request'}
       <label>{creation === 'collection' || creation === 'folder' ? 'Folder name' : 'File name'}<div class="creation-file"><Input aria-label={creation === 'collection' ? 'Collection folder' : creation === 'folder' ? 'Folder directory' : 'Request file'} bind:value={creationFile} placeholder={creation === 'collection' ? 'my-api' : creation === 'folder' ? 'users' : 'list-users'} pattern={'(?:[A-Za-z0-9_]|-){1,64}'} maxlength={64} required disabled={loading} />{#if creation !== 'collection' && creation !== 'folder'}<span>.{creationSource.endsWith('.yaml') ? 'yaml' : 'yml'}</span>{/if}</div></label>
+      {/if}
+      {#if creation === 'collection' && creationCollectionBase}
+        <p class="break-all text-xs text-muted-foreground">Location: {creationCollectionBase}</p>
       {/if}
       {#if creation === 'save-request'}
         <div class="save-request-destination">
@@ -2408,7 +2503,12 @@
         </Select.Root></div><label>URL (optional)<Input aria-label="New request URL" bind:value={creationUrl} placeholder="https://api.example.com/users" maxlength={8192} disabled={loading} /></label></div>{/if}
       {#if creationError}<div class="error" role="alert">{creationError}</div>{/if}
       <div class="creation-actions">
-        <Button variant="ghost" onclick={cancelCreation} disabled={loading}>Cancel</Button><Button type="submit" disabled={loading || (creation !== 'untitled-request' && !creationName.trim()) || (creation === 'save-request' && !saveCollection) || (!workspaceCreation && creation !== 'rename-folder' && !requestCreation && creation !== 'save-request' && !creationFile)}>{#if loading}<LoaderCircle class="animate-spin" aria-hidden="true" />{/if}{creation === 'save-request' ? 'Save request' : creation === 'rename-workspace' ? 'Save name' : creation === 'rename-folder' ? 'Rename folder' : creation === 'workspace' ? 'Create workspace' : creation === 'collection' ? 'Choose location & create' : creation === 'folder' ? 'Create folder' : creation === 'rename' ? 'Rename request' : creation === 'duplicate' ? 'Duplicate request' : creation === 'untitled-request' ? 'Open draft' : 'Create request'}</Button></div>
+        <Button variant="ghost" onclick={cancelCreation} disabled={loading}>Cancel</Button>
+        {#if creation === 'collection' && creationCollectionBase}
+          <Button type="button" variant="outline" disabled={loading || !creationName.trim() || !creationFile}
+            onclick={(event) => { if (event.currentTarget.closest('form')?.reportValidity()) void create(true); }}>Choose another folder…</Button>
+        {/if}
+        <Button type="submit" disabled={loading || (creation === 'collection' && creationCollectionBase === undefined) || (creation !== 'untitled-request' && !creationName.trim()) || (creation === 'save-request' && !saveCollection) || (!workspaceCreation && creation !== 'rename-folder' && !requestCreation && creation !== 'save-request' && !creationFile)}>{#if loading}<LoaderCircle class="animate-spin" aria-hidden="true" />{/if}{creation === 'save-request' ? 'Save request' : creation === 'rename-workspace' ? 'Save name' : creation === 'rename-folder' ? 'Rename folder' : creation === 'workspace' ? 'Create workspace' : creation === 'collection' ? (creationCollectionBase ? 'Create collection' : 'Choose location & create') : creation === 'folder' ? 'Create folder' : creation === 'rename' ? 'Rename request' : creation === 'duplicate' ? 'Duplicate request' : creation === 'untitled-request' ? 'Open draft' : 'Create request'}</Button></div>
     </form>
     {/if}
   </Dialog.Content></Dialog.Root>
