@@ -6,7 +6,7 @@
   import { Textarea } from '$lib/components/ui/textarea';
   import { Button } from '$lib/components/ui/button';
   import * as Dialog from '$lib/components/ui/dialog';
-  import { api, type AgentClient, type AgentCommands, type AgentRegistration, type ClaudeScope, type CodexAccess, type CodexSetup } from '$lib/desktop/api';
+  import { api, type AccessSetup, type AgentClient, type AgentCommands, type AgentRegistration, type ClaudeScope, type ClaudeSetup, type McpAccess } from '$lib/desktop/api';
 
   let { client, onclose, trigger }: {
     client: { name: AgentClient; logo: string };
@@ -18,7 +18,7 @@
     { value: 'browse', label: 'Browse and prepare drafts' },
     { value: 'requests', label: 'Run requests and read responses' },
     { value: 'full', label: 'Full access' },
-  ] satisfies { value: CodexAccess; label: string }[];
+  ] satisfies { value: McpAccess; label: string }[];
   const scopeOptions = [
     { value: 'user', label: 'All projects' },
     { value: 'project', label: 'One project' },
@@ -27,15 +27,26 @@
   let busy = $state(false);
   let registration = $state<AgentRegistration | null>(null);
   let issue = $state('');
-  let setup = $state<CodexSetup | null>(null);
+  let userIssue = $state('');
+  let userSetup = $state<AccessSetup | null>(null);
+  let projectSetup = $state<ClaudeSetup | null>(null);
   let commands = $state<AgentCommands | null>(null);
-  let access = $state<CodexAccess>('browse');
+  let userAccess = $state<McpAccess>('browse');
+  let projectAccess = $state<McpAccess>('browse');
   let claudeScope = $state<ClaudeScope>('user');
+  let isClaude = $derived(client.name === 'Claude Code');
+  let canSelectAccess = $derived(client.name !== 'OpenCode');
+  let claudeProjectScope = $derived(isClaude && claudeScope === 'project');
+  let setup = $derived(claudeProjectScope ? projectSetup : userSetup);
+  let access = $derived(claudeProjectScope ? projectAccess : userAccess);
   let updating = $derived(setup?.access != null);
-  let projectScoped = $derived(client.name === 'OpenCode' || (client.name === 'Claude Code' && claudeScope === 'project'));
-  let action = $derived(projectScoped ? 'Choose project…' : updating ? 'Update access' : 'Connect');
-  let terminalCommand = $derived(client.name === 'Codex' ? setup?.commands[access]
-    : client.name === 'Claude Code' ? commands?.[projectScoped ? 'claudeProject' : 'claudeUser'] : commands?.opencode);
+  let projectScoped = $derived(client.name === 'OpenCode' || claudeProjectScope);
+  let chooseProject = $derived(client.name === 'OpenCode' || (claudeProjectScope && !projectSetup));
+  let action = $derived(chooseProject ? 'Choose project…' : updating ? 'Update access' : 'Connect');
+  let terminalCommand = $derived(canSelectAccess
+    ? (setup?.commands ?? (claudeProjectScope ? commands?.claudeProject : undefined))?.[access]
+    : commands?.opencode);
+  let visibleIssue = $derived(issue || (!projectScoped ? userIssue : ''));
   let copied = $state(false);
   let connectButton = $state<HTMLButtonElement | null>(null);
   let doneButton = $state<HTMLButtonElement | null>(null);
@@ -43,12 +54,14 @@
   let scopeSelect = $state<HTMLButtonElement | null>(null);
 
   onMount(() => {
-    if (client.name === 'Codex') {
-      api.codexConnectionSetup().then(result => {
-        access = result.access ?? 'browse';
-        setup = result;
-      }).catch(error => { issue = String(error); });
-    } else {
+    if (canSelectAccess) {
+      const load = isClaude ? api.claudeConnectionSetup('user') : api.codexConnectionSetup();
+      load.then(result => {
+        userAccess = result?.access ?? 'browse';
+        userSetup = result;
+      }).catch(error => { userIssue = String(error); });
+    }
+    if (client.name !== 'Codex') {
       api.agentConnectionCommands().then(result => { commands = result; }).catch(error => { issue = String(error); });
     }
   });
@@ -61,14 +74,39 @@
     catch { issue = 'Select the terminal command and copy it to your clipboard.'; }
   }
 
-  async function connect() {
+  async function selectClaudeProject() {
     if (busy) return;
     busy = true;
     issue = '';
     try {
+      const result = await api.claudeConnectionSetup('project');
+      if (result) {
+        projectAccess = result.access ?? (projectSetup ? 'browse' : projectAccess);
+        projectSetup = result;
+        copied = false;
+      }
+    }
+    catch (error) { issue = String(error); }
+    finally {
+      busy = false;
+      await tick();
+      connectButton?.focus();
+    }
+  }
+
+  async function connect() {
+    if (busy) return;
+    if (claudeProjectScope && !projectSetup) {
+      await selectClaudeProject();
+      return;
+    }
+    busy = true;
+    issue = '';
+    try {
       registration = await api.registerAgent(client.name,
-        client.name === 'Codex' ? access : undefined,
-        client.name === 'Claude Code' ? claudeScope : undefined);
+        canSelectAccess ? access : undefined,
+        isClaude ? claudeScope : undefined,
+        claudeProjectScope ? projectSetup?.project ?? undefined : undefined);
     }
     catch (error) { issue = String(error); }
     finally {
@@ -83,15 +121,15 @@
   <Dialog.Content class="max-h-[85dvh] overflow-y-auto sm:max-w-[460px] motion-reduce:animate-none" showCloseButton={false}
     onEscapeKeydown={(event) => { if (busy) event.preventDefault(); }}
     onInteractOutside={(event) => { if (busy) event.preventDefault(); }}
-    onOpenAutoFocus={(event) => { event.preventDefault(); (accessSelect?.disabled ? doneButton : accessSelect ?? scopeSelect ?? connectButton)?.focus(); }}
+    onOpenAutoFocus={(event) => { event.preventDefault(); (scopeSelect ?? (accessSelect?.disabled ? doneButton : accessSelect) ?? connectButton)?.focus(); }}
     onCloseAutoFocus={(event) => { event.preventDefault(); trigger?.focus(); }}>
-    <Dialog.Header heading={updating ? 'Update Codex access' : `Connect to ${client.name}`} {onclose} closeDisabled={busy}>
+    <Dialog.Header heading={updating ? `Update ${client.name} access` : `Connect to ${client.name}`} {onclose} closeDisabled={busy}>
       {#snippet leading()}
         <img src={client.logo} alt="" width="20" height="20" class={['size-[20px] shrink-0', client.name === 'OpenCode' && 'dark:invert']} />
       {/snippet}
       <Dialog.Description>
-        {#if client.name === 'Codex'}
-          Choose what Codex can do across your NimblePost workspaces.
+        {#if canSelectAccess}
+          Choose what {client.name} can do across your NimblePost workspaces.
         {:else}
           {client.name} can browse your local workspaces and prepare in-memory drafts. Running requests, reading response bodies, saving changes, and enabling scripts require separate MCP launch options.
         {/if}
@@ -115,55 +153,66 @@
           Open a new Codex session and check <code>/mcp</code>.
         {/if}
       </p>
-    {:else if client.name === 'Codex'}
-      <div class="grid gap-2">
-        <Label for="agent-access">Access</Label>
-        <Select.Root type="single" items={accessOptions} bind:value={access} disabled={!setup || busy}
-          allowDeselect={false} onValueChange={() => { copied = false; }}>
-          <Select.Trigger id="agent-access" bind:ref={accessSelect} class="w-full">
-            <Select.Value />
-          </Select.Trigger>
-          <Select.Content class="z-[60]">
-            {#each accessOptions as option (option.value)}
-              <Select.Item {...option} />
-            {/each}
-          </Select.Content>
-        </Select.Root>
-      </div>
-      <p class="text-muted-foreground">
-        {#if access === 'browse'}
-          Codex can browse workspaces and edit in-memory drafts.
-        {:else}
-          Codex can browse, prepare drafts, and send requests to any HTTP or HTTPS API and read their responses.
-          {#if access === 'full'}
-            It can also save or delete items where writes are allowed. Scripts require opt-in for each request.
-          {/if}
-        {/if}
-      </p>
-    {:else if client.name === 'Claude Code'}
-      <div class="grid gap-2">
-        <Label for="claude-scope">Scope</Label>
-        <Select.Root type="single" items={scopeOptions} bind:value={claudeScope} disabled={busy}
-          allowDeselect={false} onValueChange={() => { copied = false; }}>
-          <Select.Trigger id="claude-scope" bind:ref={scopeSelect} class="w-full">
-            <Select.Value />
-          </Select.Trigger>
-          <Select.Content class="z-[60]">
-            {#each scopeOptions as option (option.value)}
-              <Select.Item {...option} />
-            {/each}
-          </Select.Content>
-        </Select.Root>
-      </div>
-      <p class="text-muted-foreground">
-        {#if projectScoped}
-          Choose the folder you open in Claude Code. Its <code>.mcp.json</code> will include this computer’s NimblePost path.
-        {:else}
-          Add NimblePost to your local Claude Code profile for use in any project on this computer.
-        {/if}
-      </p>
     {:else}
-      <p>Choose a project. Its <code>opencode.json or opencode.jsonc</code> configuration will include this computer’s application path.</p>
+      {#if isClaude}
+        <div class="grid gap-2">
+          <Label id="claude-scope-label" for="claude-scope">Scope</Label>
+          <Select.Root type="single" items={scopeOptions} bind:value={claudeScope} disabled={busy}
+            allowDeselect={false} onValueChange={() => { copied = false; issue = ''; }}>
+            <Select.Trigger id="claude-scope" aria-labelledby="claude-scope-label" bind:ref={scopeSelect} class="w-full">
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content class="z-[60]">
+              {#each scopeOptions as option (option.value)}
+                <Select.Item {...option} />
+              {/each}
+            </Select.Content>
+          </Select.Root>
+        </div>
+        {#if claudeProjectScope && projectSetup?.project}
+          <div class="flex min-w-0 items-center justify-between gap-2">
+            <span class="min-w-0 break-all text-muted-foreground">{projectSetup.project}</span>
+            <Button variant="outline" size="sm" disabled={busy} onclick={selectClaudeProject}>Change project…</Button>
+          </div>
+        {:else if claudeProjectScope}
+          <p class="text-muted-foreground">Choose the folder you open in Claude Code. NimblePost uses its <code>.mcp.json</code>.</p>
+        {/if}
+      {/if}
+      {#if canSelectAccess}
+        <div class="grid gap-2">
+          <Label id="agent-access-label" for="agent-access">Access</Label>
+          <Select.Root type="single" items={accessOptions} value={access} disabled={busy || (!setup && !claudeProjectScope)}
+            allowDeselect={false} onValueChange={(value) => {
+              if (claudeProjectScope) projectAccess = value as McpAccess;
+              else userAccess = value as McpAccess;
+              copied = false;
+            }}>
+            <Select.Trigger id="agent-access" aria-labelledby="agent-access-label" bind:ref={accessSelect} class="w-full">
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content class="z-[60]">
+              {#each accessOptions as option (option.value)}
+                <Select.Item {...option} />
+              {/each}
+            </Select.Content>
+          </Select.Root>
+        </div>
+        <p class="text-muted-foreground">
+          {#if access === 'browse'}
+            {client.name} can browse workspaces and edit in-memory drafts.
+          {:else}
+            {client.name} can browse, prepare drafts, and send requests to any HTTP or HTTPS API and read their responses.
+            {#if access === 'full'}
+              It can also save or delete items where writes are allowed. Scripts require opt-in for each request.
+            {/if}
+          {/if}
+        </p>
+        {#if isClaude && access === 'full'}
+          <p class="text-xs text-muted-foreground">Choose a collection base folder in NimblePost Settings to let Claude Code create collections there.</p>
+        {/if}
+      {:else}
+        <p>Choose a project. Its <code>opencode.json or opencode.jsonc</code> configuration will include this computer’s application path.</p>
+      {/if}
     {/if}
     {#if !registration && terminalCommand}
       <div class="grid gap-2">
@@ -180,15 +229,15 @@
         {/if}
       </div>
     {/if}
-    {#if issue}
+    {#if visibleIssue}
       <Alert.Root variant="destructive">
-        <Alert.Description class="break-words">{issue}</Alert.Description>
+        <Alert.Description class="break-words">{visibleIssue}</Alert.Description>
       </Alert.Root>
     {/if}
     <div class="flex flex-wrap justify-end gap-2">
       <Button bind:ref={doneButton} variant={registration ? 'default' : 'ghost'} disabled={busy} onclick={onclose}>{registration ? 'Done' : 'Cancel'}</Button>
       {#if !registration}
-        <Button bind:ref={connectButton} disabled={busy || (client.name === 'Codex' && !setup)} onclick={connect}>{busy ? (updating ? 'Updating…' : 'Connecting…') : action}</Button>
+        <Button bind:ref={connectButton} disabled={busy || (canSelectAccess && !claudeProjectScope && !setup)} onclick={connect}>{busy ? (updating ? 'Updating…' : 'Connecting…') : action}</Button>
       {/if}
     </div>
   </Dialog.Content>

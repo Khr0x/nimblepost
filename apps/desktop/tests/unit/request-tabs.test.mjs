@@ -1,7 +1,23 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { comparableRequestDocument, untitledDraft, discardUntitledTab, refreshTabDraft, refreshExternalTab } from '../../src/lib/features/requests/request-tabs.ts';
+import { comparableRequestDocument, untitledDraft, discardUntitledTab, followRequestMove, refreshTabDraft, refreshExternalTab } from '../../src/lib/features/requests/request-tabs.ts';
 import { draftFrom, editDraft } from '../../src/lib/features/requests/draft.ts';
+
+test('verified moves keep independent edits and leave conflicting renames for recovery', () => {
+  const source = { name: 'Original', revision: 1, document: { info: { name: 'Original' }, http: { url: 'https://example.com' } } };
+  const renamed = { ...source, name: 'Moved', revision: 2, document: { ...source.document, info: { name: 'Moved' } } };
+  const tab = { path: 'old.yml', source, draft: draftFrom(source) };
+  editDraft(tab.draft, ['http', 'url'], 'https://example.com/edited');
+  assert.equal(followRequestMove(tab, 'new.yml', renamed), true);
+  assert.equal(tab.path, 'new.yml');
+  assert.equal(tab.draft.value.info.name, 'Moved');
+  assert.equal(tab.draft.value.http.url, 'https://example.com/edited');
+  assert.equal(tab.draft.revision, 2);
+  const conflicting = { path: 'old.yml', source, draft: draftFrom(source) };
+  editDraft(conflicting.draft, ['info', 'name'], 'Local rename');
+  assert.equal(followRequestMove(conflicting, 'new.yml', renamed), false);
+  assert.equal(conflicting.draft.value.info.name, 'Local rename');
+});
 
 test('Untitled starts in memory and independent tabs retain their own edits', () => {
   const first = untitledDraft();

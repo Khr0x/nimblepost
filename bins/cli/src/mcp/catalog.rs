@@ -137,6 +137,9 @@ pub fn catalog() -> BTreeMap<&'static str, Definition> {
                 "offset" => json!({"type":"integer","minimum":0}),
                 "limit" => json!({"type":"integer","minimum":1,"maximum":100}),
                 "allow_scripts" => json!({"type":"boolean"}),
+                "open_in_desktop" => {
+                    json!({"type":"boolean","description":"Also apply this selection in NimblePost Desktop for this profile when it can switch safely. Requires --write."})
+                }
                 "environment" if matches!(name, "preview_request" | "run_request") => {
                     json!({"type":"string","maxLength":8192,"description":"An environment name. Omit to use the environment selected on this connection, or use an empty string to run without an environment."})
                 }
@@ -187,8 +190,8 @@ pub fn catalog() -> BTreeMap<&'static str, Definition> {
     );
     add(
         "select_workspace",
-        "Select a workspace for this connection.",
-        "workspace_id",
+        "Select a workspace for this connection. Set open_in_desktop when the user wants the NimblePost app to switch too.",
+        "workspace_id open_in_desktop?",
         false,
     );
     add(
@@ -229,14 +232,14 @@ pub fn catalog() -> BTreeMap<&'static str, Definition> {
     );
     add(
         "select_collection",
-        "Select a registered collection for this connection.",
-        "collection_id",
+        "Select a registered collection for this connection. Set open_in_desktop if the user wants to open it in Desktop too.",
+        "collection_id open_in_desktop?",
         false,
     );
     add(
         "create_collection",
-        "Create in an authorized parent directory and register the new collection.",
-        "parent name folder",
+        "Create and register a new collection. Omit parent to use the collection base folder from NimblePost Settings. An explicit parent must be in an authorized directory.",
+        "parent? name folder",
         true,
     );
     add(
@@ -367,8 +370,8 @@ pub fn catalog() -> BTreeMap<&'static str, Definition> {
     );
     add(
         "select_environment",
-        "Select the default environment; pass an empty string to clear.",
-        "environment",
+        "Select the default environment; pass an empty string to clear. Set open_in_desktop if the user wants Desktop to use this environment too.",
+        "environment open_in_desktop?",
         false,
     );
     add(

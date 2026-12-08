@@ -6,6 +6,7 @@ pub use agent_edits::{AgentEdit, apply_agent_edits};
 mod assertions;
 mod bundled;
 mod collection;
+mod collection_base;
 mod collection_import;
 mod credentials;
 mod curl_import;
@@ -28,6 +29,7 @@ pub use collection::{
     environment_variable_usage, load_defaults, load_environment, load_request,
     read_collection_request, read_within, visit_collection_requests,
 };
+pub use collection_base::CollectionBase;
 pub use collection_import::{
     CollectionImportPlan as PostmanPlan, CollectionImportPreview as PostmanPreview,
     ImportError as PostmanImportError,

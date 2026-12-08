@@ -1,6 +1,8 @@
 use crate::recovery::{RecoverySnapshot, RecoveryStore, RecoveryView};
 use crate::watcher::{CollectionChange, CollectionWatcher};
-use crate::workspaces::{CollectionRef, Registry, Store};
+use crate::workspaces::{
+    CollectionRef, DesktopWorkspaceSelection, Registry, RequestMoveLog, Store, document_fingerprint,
+};
 use crate::{dotenv, git};
 use base64::Engine;
 use nimblepost_core::{
@@ -114,12 +116,25 @@ pub struct WorkspaceView {
     validation_plan: Option<serde_json::Value>,
 }
 
+#[derive(Default, Serialize)]
+pub struct WorkspaceRefresh {
+    workspace: Option<WorkspaceView>,
+    pending: bool,
+    environment: Option<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestInspection {
     request: RequestView,
     changed: Option<bool>,
     content_changed: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct RelocatedRequest {
+    path: String,
+    request: RequestView,
 }
 
 #[derive(Serialize)]
@@ -396,8 +411,15 @@ impl Drop for ActiveGuard<'_> {
 }
 
 impl Session {
-    pub fn init_watcher(&self, callback: impl Fn(CollectionChange) + Send + 'static) {
-        self.watcher.lock().unwrap().start(callback);
+    pub fn init_watcher(
+        &self,
+        selection: &DesktopWorkspaceSelection,
+        callback: impl Fn(CollectionChange) + Send + 'static,
+    ) {
+        self.watcher
+            .lock()
+            .unwrap()
+            .start(Some(selection.path().into()), callback);
         let registry = self.workspaces.lock().unwrap().registry.clone();
         self.sync_watcher(&registry);
     }
@@ -738,6 +760,79 @@ impl Session {
             content_changed,
         })
     }
+    pub async fn follow_request_move(
+        &self,
+        moves: &RequestMoveLog,
+        root: PathBuf,
+        path: String,
+        source: String,
+        reopen: bool,
+    ) -> Result<Option<RelocatedRequest>, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        if !self
+            .workspaces
+            .lock()
+            .unwrap()
+            .registry
+            .active()
+            .collections
+            .iter()
+            .any(|item| item.root == root)
+        {
+            return Ok(None);
+        }
+        let original = PathBuf::from(path);
+        if original.as_os_str().is_empty()
+            || original
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        if !tokio::fs::canonicalize(&root)
+            .await
+            .is_ok_and(|canonical| canonical == root)
+        {
+            return Ok(None);
+        }
+        if !matches!(tokio::fs::symlink_metadata(root.join(&original)).await, Err(error) if error.kind() == ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        let mut path = original.clone();
+        let mut fingerprint = document_fingerprint(&source);
+        for change in moves.read().map_err(|error| error.kind().to_string())? {
+            if let Some(next) = change.destination(&root, &path, &fingerprint) {
+                (path, fingerprint) = next;
+            }
+        }
+        if path == original {
+            return Ok(None);
+        }
+        let Ok(document) = read_collection_request(&root, &path).await else {
+            return Ok(None);
+        };
+        if document.value()["info"]["type"] != "http"
+            || document_fingerprint(&document.value().to_string()) != fingerprint
+        {
+            return Ok(None);
+        }
+        let request = if reopen && self.root().as_ref().is_ok_and(|current| *current == root) {
+            self.snapshot(DocumentKind::HttpRequest, document)
+        } else {
+            Self::request_view(DocumentKind::HttpRequest, &document, 0)
+        };
+        let path = path
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok(Some(RelocatedRequest { path, request }))
+    }
+
     pub async fn read_workspace(&self) -> Result<WorkspaceView, String> {
         let _operation = self
             .operation
@@ -750,6 +845,84 @@ impl Session {
             store.registry.clone()
         };
         Ok(self.workspace_view(registry, true).await)
+    }
+    pub async fn refresh_workspace_registry(
+        &self,
+        allow_switch: bool,
+    ) -> Result<WorkspaceRefresh, String> {
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        self.ensure_idle()?;
+        let current_root = self.inner.lock().unwrap().root.clone();
+        let (registry, switched) = {
+            let mut store = self.workspaces.lock().unwrap();
+            let Some(fresh) = store.external_change()? else {
+                return Ok(WorkspaceRefresh::default());
+            };
+            let active = fresh.registry.active();
+            let switched = active.id != store.registry.active_workspace
+                || current_root
+                    .as_ref()
+                    .is_some_and(|root| !active.collections.iter().any(|item| &item.root == root));
+            if switched && !allow_switch {
+                return Ok(WorkspaceRefresh {
+                    pending: true,
+                    ..Default::default()
+                });
+            }
+            let registry = fresh.registry.clone();
+            *store = fresh;
+            (registry, switched)
+        };
+        if switched {
+            self.clear_collection();
+        }
+        Ok(WorkspaceRefresh {
+            workspace: Some(self.workspace_view(registry, switched).await),
+            ..Default::default()
+        })
+    }
+
+    pub async fn apply_workspace_selection(
+        &self,
+        selection: DesktopWorkspaceSelection,
+        allow_switch: bool,
+    ) -> Result<WorkspaceRefresh, String> {
+        if !allow_switch {
+            return Ok(WorkspaceRefresh {
+                pending: selection.pending()?,
+                ..Default::default()
+            });
+        }
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        self.ensure_idle()?;
+        if let Some(warning) = self.workspace_warning.lock().unwrap().clone() {
+            return Err(warning);
+        }
+        let store = self.workspaces.clone();
+        let previous_workspace = store.lock().unwrap().registry.active_workspace;
+        let applied =
+            tokio::task::spawn_blocking(move || selection.apply(&mut store.lock().unwrap()))
+                .await
+                .map_err(|_| "Could not open the workspace requested by MCP")??;
+        let Some(applied) = applied else {
+            return Ok(WorkspaceRefresh::default());
+        };
+        let switched = applied.registry.active_workspace != previous_workspace
+            || applied.registry.active().active_collection != self.inner.lock().unwrap().root;
+        if switched {
+            self.clear_collection();
+        }
+        Ok(WorkspaceRefresh {
+            workspace: Some(self.workspace_view(applied.registry, switched).await),
+            environment: applied.environment,
+            pending: false,
+        })
     }
     pub async fn create_workspace(&self, name: String) -> Result<WorkspaceView, String> {
         let _operation = self

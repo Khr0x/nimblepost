@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { responseLineIndex, appendResponseLineIndex, RESPONSE_SEGMENT_LENGTH } from '../../src/lib/features/responses/response-lines.ts';
+import { hasLongResponseLine, responseLineIndex, appendResponseLineIndex, RESPONSE_SEGMENT_LENGTH } from '../../src/lib/features/responses/response-lines.ts';
 import { hasManyLines, responseLineStarts, responseLine, responseLineTops, responseLineWindow, responseLineAt, RESPONSE_LINE_HEIGHT, RESPONSE_OVERSCAN } from '../../src/lib/features/responses/response-lines.ts';
 
 test('Response line offsets preserve blank lines, mixed newlines, Unicode and partial final lines', () => {
@@ -12,7 +12,11 @@ test('Response line offsets preserve blank lines, mixed newlines, Unicode and pa
     assert.deepEqual([...offsets].map((_, index) => responseLine(value, offsets, index)), value.split(/\r\n|\r|\n/));
   }
   assert.equal(hasManyLines('x\n'.repeat(499)), false);
-  assert.equal(hasManyLines('x\r\n'.repeat(500)), true);
+  const manyShortLines = 'x\r\n'.repeat(2500);
+  assert.equal(hasManyLines(manyShortLines), true);
+  assert.equal(hasLongResponseLine(manyShortLines), false);
+  assert.equal(hasLongResponseLine('short\r\n' + 'x'.repeat(RESPONSE_SEGMENT_LENGTH)), false);
+  assert.equal(hasLongResponseLine('short\r\n' + 'x'.repeat(RESPONSE_SEGMENT_LENGTH + 1)), true);
 });
 
 test('A 2 MiB response mounts a bounded window at the start, middle and end', () => {

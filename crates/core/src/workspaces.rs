@@ -1,3 +1,8 @@
+mod desktop_selection;
+mod request_moves;
+
+pub use desktop_selection::DesktopWorkspaceSelection;
+pub use request_moves::{RequestMove, RequestMoveLog, document_fingerprint};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -225,6 +230,14 @@ impl Store {
             *self = Self::open(path.clone())?;
         }
         Ok(())
+    }
+
+    pub fn external_change(&self) -> Result<Option<Self>, String> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let fresh = Self::open(path.clone())?;
+        Ok((fresh.original != self.original).then_some(fresh))
     }
 
     fn check_revision(&self) -> Result<(), String> {

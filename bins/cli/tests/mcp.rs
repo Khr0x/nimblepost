@@ -1,3 +1,4 @@
+use nimblepost_core::CollectionBase;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -126,6 +127,109 @@ fn make_collection(agent: &mut Client, dir: &Path) -> Value {
 fn write_flags(tmp: &TempDir) -> [&str; 3] {
     ["--write", "--root", tmp.path().to_str().unwrap()]
 }
+
+#[test]
+fn collection_creation_uses_the_shared_base_without_adding_mcp_permissions() {
+    let tmp = TempDir::new().unwrap();
+    let profile = tmp.path().join("profile");
+    let base = CollectionBase::new(&profile);
+    let first = tmp.path().join("First collection base");
+    let nested = first.join("nested");
+    let second = tmp.path().join("Second collection base");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&second).unwrap();
+
+    let mut writable = Client::start(&profile, &["--write"]);
+    let create = |folder| json!({"name":"My API","folder":folder});
+    writable.denied("create_collection", create("unconfigured"));
+    base.set(Some(&first)).unwrap();
+    let mut browse = Client::start(&profile, &[]);
+    browse.denied("create_collection", create("readonly"));
+    let created = writable.call("create_collection", create("first"));
+    assert!(first.join("first/opencollection.yml").is_file());
+    assert_eq!(
+        created["collection_id"],
+        json!(first.join("first").canonicalize().unwrap())
+    );
+    assert_eq!(
+        writable.call("list_collections", json!({}))["collections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    writable.denied(
+        "attach_collection",
+        json!({"path":created["collection_id"]}),
+    );
+    writable.denied(
+        "create_collection",
+        json!({"parent":second,"name":"Outside","folder":"outside"}),
+    );
+    writable.call(
+        "create_collection",
+        json!({"parent":nested,"name":"Nested","folder":"nested-api"}),
+    );
+    assert!(nested.join("nested-api/opencollection.yml").is_file());
+
+    let mut scoped = Client::start(&profile, &["--write", "--root", nested.to_str().unwrap()]);
+    scoped.denied("create_collection", create("outside-explicit-root"));
+    scoped.call(
+        "create_collection",
+        json!({"parent":nested,"name":"Explicit","folder":"explicit"}),
+    );
+    assert!(nested.join("explicit/opencollection.yml").is_file());
+
+    base.set(Some(&second)).unwrap();
+    writable.call("create_collection", create("after-change"));
+    assert!(second.join("after-change/opencollection.yml").is_file());
+    fs::rename(&second, tmp.path().join("moved")).unwrap();
+    writable.denied("create_collection", create("unavailable"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&first, &second).unwrap();
+        writable.denied("create_collection", create("redirected"));
+        assert!(!first.join("redirected").exists());
+    }
+    base.set(None).unwrap();
+    writable.denied("create_collection", create("after-clear"));
+}
+
+#[test]
+fn workspace_selection_can_also_request_desktop_navigation() {
+    use nimblepost_core::workspaces::{DesktopWorkspaceSelection, Store};
+
+    let tmp = TempDir::new().unwrap();
+    let profile = tmp.path();
+    let mut writable = Client::start(profile, &["--write"]);
+    let mut reader = Client::start(profile, &[]);
+    let workspace = writable.call("create_workspace", json!({"name":"Engineering"}));
+    let id = workspace["workspace_id"].as_u64().unwrap();
+    let selection = DesktopWorkspaceSelection::new(profile);
+    writable.call("select_workspace", workspace);
+    assert!(!selection.path().exists());
+    let open = json!({"workspace_id":id,"open_in_desktop":true});
+    reader.denied("select_workspace", open.clone());
+    assert!(!selection.path().exists());
+    writable.denied(
+        "select_workspace",
+        json!({"workspace_id":999,"open_in_desktop":true}),
+    );
+    writable.call("select_workspace", open);
+    let mut store = Store::open(profile.join("workspaces.json")).unwrap();
+    assert_eq!(store.registry.active_workspace, 1);
+    assert_eq!(
+        selection
+            .apply(&mut store)
+            .unwrap()
+            .unwrap()
+            .registry
+            .active_workspace as u64,
+        id
+    );
+    assert_eq!(reader.call("get_context", json!({}))["workspace_id"], 1);
+}
+
 #[test]
 fn navigation_editing_revisions_and_permissions_across_two_sessions() {
     let tmp = TempDir::new().unwrap();

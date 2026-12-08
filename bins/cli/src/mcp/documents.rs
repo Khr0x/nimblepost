@@ -1,6 +1,7 @@
 use super::*;
 use nimblepost_core::{
     self as core, AgentEdit, Document, DocumentKind as Kind, FieldEdit, LoadedRequest,
+    workspaces::{RequestMove, RequestMoveLog, document_fingerprint},
 };
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -402,11 +403,31 @@ impl Session {
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| core::suggested_request_filename(&root, &label));
-                let saved = if name == "rename_request" {
-                    core::rename_request(root.clone(), doc, label, file).await?
-                } else {
-                    core::duplicate_request(root.clone(), doc, label, file).await?
-                };
+                if name == "rename_request" {
+                    let from = doc.path().strip_prefix(&root)?.to_owned();
+                    let before = document_fingerprint(&doc.value().to_string());
+                    let saved = core::rename_request(root.clone(), doc, label, file).await?;
+                    let to = saved.path().strip_prefix(&root)?;
+                    let mut result = json!({"request_id":to,"revision":revision(&saved)});
+                    if RequestMoveLog::new(&self.profile)
+                        .add(RequestMove {
+                            root,
+                            from,
+                            to: to.into(),
+                            fingerprints: Some((
+                                before,
+                                document_fingerprint(&saved.value().to_string()),
+                            )),
+                        })
+                        .is_err()
+                    {
+                        result["desktop_sync_warning"] = json!(
+                            "The request was renamed, but Desktop could not be notified of the new path."
+                        );
+                    }
+                    return Ok(result);
+                }
+                let saved = core::duplicate_request(root.clone(), doc, label, file).await?;
                 Ok(
                     json!({"request_id":saved.path().strip_prefix(root)?,"revision":revision(&saved)}),
                 )

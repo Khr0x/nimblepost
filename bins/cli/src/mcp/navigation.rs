@@ -1,19 +1,67 @@
 use super::*;
 use nimblepost_core::{
-    collection_index, create_collection, create_folder, rename_folder, visit_collection_requests,
-    workspaces::{CollectionRef, Workspace},
+    CollectionBase, collection_index, create_collection, create_folder, rename_folder,
+    visit_collection_requests,
+    workspaces::{
+        CollectionRef, DesktopWorkspaceSelection, RequestMove, RequestMoveLog, Workspace,
+    },
 };
 
 fn references(w: &Workspace) -> Vec<Value> {
     w.collections.iter().map(|c|json!({"collection_id":c.root,"name":c.name,"read_only":c.read_only,"available":c.root.is_dir()})).collect()
 }
+
+fn authorized_directory(path: &Path, roots: &[PathBuf], message: &str) -> Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if !path.is_dir() || !roots.iter().any(|root| path.starts_with(root)) {
+        return Err(message.into());
+    }
+    Ok(path)
+}
+
+const OUTSIDE_ROOTS: &str = "Directory is outside the configured --root directories";
+
 impl Session {
-    fn authorized_directory(&self, path: &str) -> Result<PathBuf> {
-        let path = Path::new(path).canonicalize()?;
-        if !path.is_dir() || !self.options.roots.iter().any(|r| path.starts_with(r)) {
-            return Err("Directory is outside the configured --root directories".into());
+    fn open_desktop(
+        &self,
+        args: &Value,
+        workspace: u32,
+        collection: Option<&Path>,
+        environment: Option<&str>,
+    ) -> Result<()> {
+        if args["open_in_desktop"].as_bool() == Some(true) {
+            if !self.options.write {
+                return Err("Opening a selection in Desktop requires --write".into());
+            }
+            DesktopWorkspaceSelection::new(&self.profile).request_context(
+                workspace,
+                collection,
+                environment,
+            )?;
         }
-        Ok(path)
+        Ok(())
+    }
+    fn collection_parent(&self, parent: Option<&str>) -> Result<PathBuf> {
+        let roots = &self.options.roots;
+        if let Some(parent) = parent
+            && !roots.is_empty()
+        {
+            return authorized_directory(Path::new(parent), roots, OUTSIDE_ROOTS);
+        }
+        let base = CollectionBase::new(&self.profile)
+            .resolve()?
+            .ok_or("Choose a collection base folder in NimblePost Settings, or pass a parent authorized by --root.")?;
+        if !roots.is_empty() {
+            return authorized_directory(&base, roots, OUTSIDE_ROOTS);
+        }
+        match parent {
+            Some(parent) => authorized_directory(
+                Path::new(parent),
+                std::slice::from_ref(&base),
+                "Directory is outside the collection base configured in Settings",
+            ),
+            None => Ok(base),
+        }
     }
     pub(super) async fn navigation(&mut self, name: &str, a: &Value) -> Result<Value> {
         let mut store = self.store()?;
@@ -78,6 +126,7 @@ impl Session {
                 json!({"workspace_id":id,"name":w.name,"collections":references(w),"active_collection":w.active_collection}),
             ),
             "select_workspace" => {
+                self.open_desktop(a, id, None, None)?;
                 self.workspace = id;
                 self.collection = w.active_collection.clone();
                 self.environment = None;
@@ -92,6 +141,7 @@ impl Session {
                     .find(|c| c.root == path)
                     .ok_or("Unknown collection")?;
                 if name == "select_collection" {
+                    self.open_desktop(a, id, Some(&c.root), None)?;
                     self.collection = Some(c.root.clone());
                     self.environment = None;
                     return Ok(self.context_view());
@@ -110,13 +160,17 @@ impl Session {
             "create_collection" | "attach_collection" => {
                 let path = if name == "create_collection" {
                     create_collection(
-                        self.authorized_directory(string(a, "parent")?)?,
+                        self.collection_parent(a["parent"].as_str())?,
                         string(a, "name")?.into(),
                         string(a, "folder")?.into(),
                     )
                     .await?
                 } else {
-                    self.authorized_directory(string(a, "path")?)?
+                    authorized_directory(
+                        Path::new(string(a, "path")?),
+                        &self.options.roots,
+                        OUTSIDE_ROOTS,
+                    )?
                 };
                 let index = collection_index(&path).await?;
                 let read_only = reg
@@ -142,7 +196,7 @@ impl Session {
                     }
                     Ok(())
                 }).map_err(|issue| if name=="create_collection" {
-                    format!("Collection created at {}. Registration failed: {issue}. Use attach_collection for this path.",path.display())
+                    format!("Collection created at {}. Registration failed: {issue}. Use Open collection in Desktop to register it.",path.display())
                 } else {issue})?;
                 Ok(json!({"collection_id":path}))
             }
@@ -177,12 +231,27 @@ impl Session {
                 let root = self.selected(true)?;
                 let label = string(a, "name")?.to_owned();
                 let folder = optional(a, "folder").to_owned();
-                let path = if name == "create_folder" {
-                    create_folder(root.clone(), folder, label.clone(), label).await?
-                } else {
-                    rename_folder(root.clone(), folder, label).await?
-                };
-                Ok(json!({"folder":path.strip_prefix(&root)?}))
+                if name == "create_folder" {
+                    let path = create_folder(root.clone(), folder, label.clone(), label).await?;
+                    return Ok(json!({"folder":path.strip_prefix(root)?}));
+                }
+                let path = rename_folder(root.clone(), folder.clone(), label).await?;
+                let to = path.strip_prefix(&root)?;
+                let mut result = json!({"folder":to});
+                if RequestMoveLog::new(&self.profile)
+                    .add(RequestMove {
+                        root,
+                        from: PathBuf::from(folder),
+                        to: to.into(),
+                        fingerprints: None,
+                    })
+                    .is_err()
+                {
+                    result["desktop_sync_warning"] = json!(
+                        "The folder was renamed, but Desktop could not be notified of the new path."
+                    );
+                }
+                Ok(result)
             }
             "list_items" | "search_requests" | "list_environments" | "select_environment" => {
                 let root = self.selected(false)?;
@@ -197,6 +266,7 @@ impl Session {
                     if !env.is_empty() && !index.environments.iter().any(|e| e == env) {
                         return Err("Unknown environment".into());
                     }
+                    self.open_desktop(a, self.workspace, Some(&root), Some(env))?;
                     self.environment = (!env.is_empty()).then(|| env.into());
                     return Ok(self.context_view());
                 }

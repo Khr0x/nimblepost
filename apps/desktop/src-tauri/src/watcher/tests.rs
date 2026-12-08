@@ -52,7 +52,7 @@ fn native_notifications_resume_after_a_collection_is_replaced_and_stop_after_det
     std::fs::create_dir(&root).unwrap();
     let (tx, rx) = mpsc::channel();
     let mut watcher = CollectionWatcher::default();
-    watcher.start(move |change| {
+    watcher.start(None, move |change| {
         let _ = tx.send(change);
     });
     watcher.update(BTreeSet::from([root.clone()]));
@@ -83,4 +83,23 @@ fn native_notifications_resume_after_a_collection_is_replaced_and_stop_after_det
     watcher.update(BTreeSet::new());
     assert!(watcher.subscriptions.is_empty());
     assert!(watcher.roots.lock().unwrap().is_empty());
+}
+
+#[test]
+fn desktop_selection_notifies_even_in_an_empty_workspace() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = std::fs::canonicalize(directory.path()).unwrap();
+    let selection = nimblepost_core::workspaces::DesktopWorkspaceSelection::new(&profile);
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = CollectionWatcher::default();
+    watcher.start(Some(selection.path().into()), move |change| {
+        if change.workspace_selection {
+            let _ = tx.send(change);
+        }
+    });
+    watcher.update(BTreeSet::new());
+    selection.request(2).unwrap();
+    let change = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert!(change.roots.is_empty());
+    assert!(change.warning.is_none());
 }

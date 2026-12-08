@@ -1,6 +1,6 @@
 mod agent_drafts;
 mod agent_registration;
-pub use agent_registration::connect_codex_cli;
+pub use agent_registration::{connect_claude_cli, connect_codex_cli};
 mod collection_import;
 mod commands;
 mod dotenv;
@@ -49,15 +49,21 @@ pub fn run() {
                 .init_workspaces(data.join("workspaces.json"));
             app.state::<Session>()
                 .init_recovery(data.join("recovery.json"));
+            app.manage(nimblepost_core::CollectionBase::new(&data));
             app.manage(agent_drafts::Inbox(data.join("agent-drafts")));
+            app.manage(nimblepost_core::workspaces::RequestMoveLog::new(&data));
             let handle = app.handle().clone();
-            app.state::<Session>().init_watcher(move |change| {
-                let _ = handle.emit("collection-changed", change);
-            });
+            let selection = nimblepost_core::workspaces::DesktopWorkspaceSelection::new(&data);
+            app.state::<Session>()
+                .init_watcher(&selection, move |change| {
+                    let _ = handle.emit("collection-changed", change);
+                });
+            app.manage(selection);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             agent_registration::codex_connection_setup,
+            agent_registration::claude_connection_setup,
             agent_registration::agent_connection_commands,
             agent_registration::register_agent,
             agent_drafts::list_agent_drafts,
@@ -70,6 +76,9 @@ pub fn run() {
             collection_import::cancel_collection_import,
             collection_import::import_collection,
             commands::read_workspace,
+            commands::apply_workspace_selection,
+            commands::refresh_workspace_registry,
+            commands::follow_request_move,
             commands::refresh_collections,
             commands::inspect_request,
             commands::git_operation,
@@ -85,6 +94,9 @@ pub fn run() {
             commands::choose_collection,
             commands::open_example,
             commands::create_collection,
+            commands::read_collection_base,
+            commands::choose_collection_base,
+            commands::clear_collection_base,
             commands::create_request,
             commands::create_folder,
             commands::rename_folder,

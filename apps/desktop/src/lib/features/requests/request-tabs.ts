@@ -1,5 +1,5 @@
 import type { RequestInfo, RequestInspection, ResponseMeta } from '../../desktop/api';
-import { draftFrom, type Config, type Draft } from './draft.ts';
+import { draftFrom, editDraft, type Config, type Draft } from './draft.ts';
 
 export interface RequestTab {
   id: number;
@@ -81,5 +81,16 @@ export function refreshExternalTab(tab: RequestTab, inspection: RequestInspectio
   if (contentChanged || (!bundled && inspection.changed) || discardedResponseDraft) {
     clearTabResponse(tab);
   }
+  return true;
+}
+
+export function followRequestMove(tab: RequestTab, path: string, request: RequestInfo): boolean {
+  const edits = tab.draft.edits;
+  if (tab.source?.name !== request.name && edits.some(edit => edit.path[0] === 'info' && (edit.path.length === 1 || edit.path[1] === 'name'))) {
+    return false;
+  }
+  const draft = draftFrom(request);
+  for (const edit of edits) editDraft(draft, edit.path, edit.value);
+  Object.assign(tab, { path, source: request, draft, externalChange: '', recoveryNotice: '', restored: request.revision === 0 && edits.length > 0 });
   return true;
 }

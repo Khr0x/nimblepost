@@ -1,28 +1,56 @@
 <script lang="ts">
-  import * as Collapsible from '$lib/components/ui/collapsible';
-  import type { JSONLine, JSONToken } from './response-body';
-  import { ChevronRight } from '@lucide/svelte';
-  let { lines, wrap = true }: { lines: JSONLine[]; wrap?: boolean } = $props();
+  import { defaultKeymap } from '@codemirror/commands';
+  import { json } from '@codemirror/lang-json';
+  import { foldGutter, foldKeymap } from '@codemirror/language';
+  import { Compartment, EditorState } from '@codemirror/state';
+  import { EditorView, keymap } from '@codemirror/view';
+  import { codeHighlights, codeTheme } from '$lib/components/code-editor';
+
+  let { text, wrap }: { text: string; wrap: boolean } = $props();
+
+  const theme = EditorView.theme({
+    '&': { height: '100%', backgroundColor: 'var(--workbench-response)' },
+    '.cm-gutters': { backgroundColor: 'var(--workbench-response)' },
+    '.cm-foldGutter .cm-gutterElement': { minWidth: '20px', textAlign: 'center' },
+    '.cm-foldPlaceholder': {
+      backgroundColor: 'var(--workbench)',
+      borderColor: 'var(--border)',
+      color: 'var(--text-secondary)',
+    },
+  });
+
+  function renderJson(parent: HTMLDivElement, options: { text: string; wrap: boolean }) {
+    const wrapping = new Compartment();
+    const lineWrap = (enabled: boolean) => enabled ? EditorView.lineWrapping : [];
+    const createState = ({ text, wrap }: typeof options) => EditorState.create({
+      doc: text,
+      extensions: [
+        EditorState.readOnly.of(true),
+        EditorView.editable.of(false),
+        EditorView.contentAttributes.of({
+          tabindex: '0', role: 'textbox', 'aria-label': 'Formatted JSON',
+          'aria-multiline': 'true', 'aria-readonly': 'true',
+        }),
+        json(), foldGutter(), keymap.of([...foldKeymap, ...defaultKeymap]),
+        theme, codeTheme, codeHighlights, wrapping.of(lineWrap(wrap)),
+      ],
+    });
+    const view = new EditorView({ parent, state: createState(options) });
+
+    return {
+      update(next: typeof options) {
+        if (next.text !== options.text) view.setState(createState(next));
+        else if (next.wrap !== options.wrap) view.dispatch({ effects: wrapping.reconfigure(lineWrap(next.wrap)) });
+        options = next;
+      },
+      destroy: () => view.destroy(),
+    };
+  }
 </script>
 
-{#snippet tokens(values: JSONToken[])}
-  {#each values as token}{#if token.kind === 'plain'}{token.text}{:else}<span class={`json-token json-${token.kind}`}>{token.text}</span>{/if}{/each}
-{/snippet}
+<div class="response-json" role="region" aria-label="Response body" use:renderJson={{ text, wrap }}></div>
 
-{#snippet rows(values: JSONLine[])}
-  {#each values as line (line.id)}
-    {#if line.children && line.closing}
-      <Collapsible.Root class="json-fold" open={true}>
-        <Collapsible.Trigger class="json-line" aria-label={`Toggle ${line.label}`}><ChevronRight class="json-fold-chevron" size={12} aria-hidden="true" />{@render tokens(line.tokens)}<span class="json-fold-preview" aria-hidden="true"> … {@render tokens(line.closing.filter(token => token.kind !== 'plain'))}</span></Collapsible.Trigger>
-        <Collapsible.Content forceMount>
-        {@render rows(line.children)}
-        <div class="json-line">{@render tokens(line.closing)}</div>
-      </Collapsible.Content>
-      </Collapsible.Root>
-    {:else}
-      <div class="json-line">{@render tokens(line.tokens)}</div>
-    {/if}
-  {/each}
-{/snippet}
-
-<div class="response-json" class:nowrap={!wrap} role="region" aria-label="Response body">{@render rows(lines)}</div>
+<style>
+  .response-json { flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
+  .response-json :global(.cm-editor:focus-within) { outline: 1px solid var(--text-muted); outline-offset: -1px; }
+</style>

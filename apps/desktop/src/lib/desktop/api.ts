@@ -13,7 +13,8 @@ const invoke = import.meta.env.VITE_NATIVE_VALIDATION === '1'
 
 export interface Collection { name: string; root: string; historyKey: string; requests: string[]; folders: string[]; folderNames?: Record<string, string>; environments: string[]; environmentColors?: Record<string, string>; bundled?: boolean; readOnly: boolean; warning?: string | null; missing?: boolean }
 export interface WorkspaceView { workspaces: { id: number; name: string }[]; activeWorkspaceId: number; collections: Collection[]; activeCollection: string | null; warning: string | null; watchWarning?: string | null; validationPlan?: { url: string; responses?: boolean; responseDiagnostics?: boolean; fineProfile?: boolean; heapProfile?: boolean; profileReady?: boolean; treeOnly?: boolean; responseOnly?: boolean; heapInspector?: boolean; hideResponseView?: boolean } | null }
-export interface CollectionChange { roots: string[]; warning: string | null }
+export interface CollectionChange { roots: string[]; warning: string | null; workspaceSelection: boolean; registry: boolean; history: boolean; agentDrafts: boolean }
+interface WorkspaceRefresh { workspace: WorkspaceView | null; pending: boolean; environment: string | null }
 export interface RequestInspection { request: RequestInfo; changed: boolean | null; contentChanged: boolean | null }
 export interface DotenvFile { id: number; path: string; name: string; keys: string[] }
 export interface FieldEdit { path: string[]; value: unknown }
@@ -104,16 +105,18 @@ export function nextGitOperationId() { return ++gitOperationId; }
 
 export interface AgentProposal { id: string; name: string; workspace: number; root: string; request: string | null; folder: string }
 export type AgentClient = 'Codex' | 'Claude Code' | 'OpenCode';
-export type CodexAccess = 'browse' | 'requests' | 'full';
+export type McpAccess = 'browse' | 'requests' | 'full';
 export type ClaudeScope = 'user' | 'project';
-export interface CodexSetup { access: CodexAccess | null; commands: Record<CodexAccess, string> }
-export interface AgentCommands { claudeUser: string; claudeProject: string; opencode: string }
+export interface AccessSetup { access: McpAccess | null; commands: Record<McpAccess, string> }
+export interface ClaudeSetup extends AccessSetup { project: string | null }
+export interface AgentCommands { claudeProject: Record<McpAccess, string>; opencode: string }
 export interface AgentRegistration { configFile: string; alreadyRegistered: boolean }
 export const api = {
-  codexConnectionSetup: () => invoke<CodexSetup>('codex_connection_setup'),
+  codexConnectionSetup: () => invoke<AccessSetup>('codex_connection_setup'),
+  claudeConnectionSetup: (scope: ClaudeScope) => invoke<ClaudeSetup | null>('claude_connection_setup', { scope }),
   agentConnectionCommands: () => invoke<AgentCommands>('agent_connection_commands'),
-  registerAgent: (client: AgentClient, access?: CodexAccess, claudeScope?: ClaudeScope) =>
-    invoke<AgentRegistration | null>('register_agent', { client, access, claudeScope }),
+  registerAgent: (client: AgentClient, access?: McpAccess, claudeScope?: ClaudeScope, claudeProject?: string) =>
+    invoke<AgentRegistration | null>('register_agent', { client, access, claudeScope, claudeProject }),
   agentDrafts: () => invoke<AgentProposal[]>('list_agent_drafts'),
   openAgentDraft: (id: string) => invoke<{ original: RequestInfo; edits: FieldEdit[] }>('open_agent_draft', { id }),
   dismissAgentDraft: (id: string) => invoke<void>('dismiss_agent_draft', { id }),
@@ -128,6 +131,9 @@ export const api = {
   recovery: () => invoke<RecoveryView>('read_recovery'),
   saveRecovery: (snapshot: RecoverySnapshot) => invoke<void>('save_recovery', { snapshot }),
   workspace: () => invoke<WorkspaceView>('read_workspace'),
+  applyWorkspaceSelection: (allowSwitch: boolean) => invoke<WorkspaceRefresh>('apply_workspace_selection', { allowSwitch }),
+  refreshWorkspaceRegistry: (allowSwitch: boolean) => invoke<WorkspaceRefresh>('refresh_workspace_registry', { allowSwitch }),
+  followRequestMove: (root: string, path: string, source: string, reopen: boolean) => invoke<{ path: string; request: RequestInfo } | null>('follow_request_move', { root, path, source, reopen }),
   refreshCollections: () => invoke<WorkspaceView>('refresh_collections'),
   inspectRequest: (root: string, path: string, revision: number, reopen = false) => invoke<RequestInspection>('inspect_request', { root, path, revision, reopen }),
   createWorkspace: (name: string) => invoke<WorkspaceView>('create_workspace', { name }),
@@ -138,7 +144,11 @@ export const api = {
   removeCollection: (root: string, missingOnly: boolean) => invoke<WorkspaceView>('remove_collection', { root, missingOnly }),
   open: () => invoke<Collection | null>('choose_collection'),
   example: () => invoke<Collection>('open_example'),
-  createCollection: (name: string, folder: string, activate = true) => invoke<Collection | null>('create_collection', { name, folder, activate }),
+  createCollection: (name: string, folder: string, activate = true, expectedBase?: string) =>
+    invoke<Collection | null>('create_collection', { name, folder, activate, expectedBase }),
+  collectionBase: () => invoke<string | null>('read_collection_base'),
+  chooseCollectionBase: () => invoke<string | null>('choose_collection_base'),
+  clearCollectionBase: () => invoke<void>('clear_collection_base'),
   createRequest: (input: CreateRequestInput) => invoke<RequestUpdate>('create_request', { input }),
   createFolder: (parent: string, name: string, folder: string) => invoke<Collection>('create_folder', { parent, name, folder }),
   renameFolder: (folder: string, name: string) => invoke<Collection>('rename_folder', { folder, name }),
