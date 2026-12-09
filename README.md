@@ -58,6 +58,21 @@ Performance targets are not guarantees. See [current limitations](#current-limit
 
 *Tested on an Apple Mac mini (M4).*
 
+### Linux (Debian x86-64)
+
+| Benchmark | NimblePost alpha.11 | Bruno 4.4.0 | Test |
+|---|---:|---:|---|
+| **App launch** | **194 ms** | 3,334 ms | First window · median of 5 launches |
+| **Idle memory** | **275 MiB** | 633 MiB | Empty workspace |
+| **Large collection memory** | **332 MiB** | 602 MiB | 5,000 saved requests |
+| **Memory after closing tabs** | **419 MiB** | 624 MiB | 9 tabs closed after 114 MiB of responses |
+| **CPU during transfers** | **28.10%** | 120.52% | 15 transfers · average share of one core |
+| **Local HTTP response** | **10 ms** | 106 ms | 10 MiB JSON · median of 3 app timings |
+
+*Tested on Debian 13.7 x86-64 in a Proxmox Lab VM with 2 vCPUs and 4 GiB
+RAM, using Xvfb, Openbox, and LLVMpipe. Memory is the summed proportional set size
+(PSS) of the app and its child processes. CPU is expressed relative to one core.*
+
 ## Screenshots
 
 ### Request editor and response
