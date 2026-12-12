@@ -501,3 +501,15 @@ test('an escaped single brace in a structured value keeps its row when appending
   assert.equal(draft.value.http.url, '/items?flag');
   assert.deepEqual(draft.value.http.params, [row, {type: 'query', name: 'page', value: '2'}]);
 });
+
+test('an edit to both path and params must fit completely in the draft', () => {
+  const draft = draftFrom({revision: 1, diagnostics: [], document: {http: {url: '/old'}}});
+  draft.edits = Array.from({length: 1023}, (_, i) => ({path: ['info', 'name'], value: String(i)}));
+  const before = structuredClone(draft);
+  assert.match(editRequestUrl(draft, '/new?page=1'), /Save first/);
+  assert.deepEqual(draft, before);
+  draft.edits.pop();
+  assert.equal(editRequestUrl(draft, '/new?page=1'), undefined);
+  assert.equal(draft.edits.length, 1024);
+  assert.equal(requestUrlWithParams(draft.value.http.url, draft.value.http.params), '/new?page=1');
+});

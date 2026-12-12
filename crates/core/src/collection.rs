@@ -340,7 +340,18 @@ impl LoadedRequest {
     ) -> Result<Self> {
         let mut loaded = Self::in_collection(root, request, environment).await?;
         if !folder.as_os_str().is_empty() {
+            if folder.components().any(|part| !matches!(part, Component::Normal(name)
+                if !crate::is_hidden_collection_entry(&name.to_string_lossy()) && name != "environments")) {
+                return Err(Error::config(folder, "folder", "Invalid draft folder"));
+            }
             let scope = load_defaults(root, folder).await?;
+            if scope.document.file_path() != root.join(folder).join("folder.yml") {
+                return Err(Error::config(
+                    folder,
+                    "folder",
+                    "Draft folder location changed",
+                ));
+            }
             loaded.defaults = scope.ancestors;
             if !scope.missing {
                 loaded.defaults.push(scope.document);

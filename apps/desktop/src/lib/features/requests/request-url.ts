@@ -1,4 +1,5 @@
-import { editDraft, type Config, type Draft } from './draft.ts';
+import type { FieldEdit } from '../../desktop/api';
+import { editDraft, editDraftFields, type Config, type Draft } from './draft.ts';
 import { placeholderName, variablePlaceholderPattern as queryTemplate } from './url-completion.ts';
 
 function splitUrl(value: string) {
@@ -114,7 +115,7 @@ export function editRequestUrl(draft: Draft, text: string) {
   const literal = splitUrl(stored).query;
   if (query === splitUrl(requestUrlWithParams(stored, rows)).query) {
     const url = joinUrl(base, literal, fragment);
-    if (stored !== url) editDraft(draft, ['http', 'url'], url);
+    if (stored !== url) return editDraft(draft, ['http', 'url'], url);
     return;
   }
 
@@ -278,8 +279,10 @@ export function editRequestUrl(draft: Draft, text: string) {
   params.push(...parsed.slice(next));
   const rawQuery = literalEnd ? fields.slice(0, literalEnd).map(field => field.text).join('&') : query === '' ? '' : undefined;
   const url = joinUrl(base, rawQuery, fragment);
-  if (stored !== url) editDraft(draft, ['http', 'url'], url);
-  if (JSON.stringify(rows) !== JSON.stringify(params)) editDraft(draft, ['http', 'params'], params.length ? params : null);
+  const edits: FieldEdit[] = [];
+  if (stored !== url) edits.push({ path: ['http', 'url'], value: url });
+  if (JSON.stringify(rows) !== JSON.stringify(params)) edits.push({ path: ['http', 'params'], value: params.length ? params : null });
+  return editDraftFields(draft, edits);
 }
 
 function matchQueryRows(fields: { key: string; row?: Config }[], original: Config[]) {

@@ -57,7 +57,8 @@ export interface ResponseMeta {
 }
 export interface ResolvedVariable { name: string; value: string | null; scope: string | null; path: string | null; secret: boolean; sensitive?: boolean; missing: boolean }
 export interface RequestResolution { origin: string | null; destinationIssue: string | null; variables: ResolvedVariable[] }
-export interface SendInput { tabId: number; path: string; environment: string | null; dotenvId?: number | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; approvedOrigin?: string }
+export interface DraftLocation { root: string | null; folder: string }
+export interface SendInput { draftLocation?: DraftLocation; tabId: number; path: string; environment: string | null; dotenvId?: number | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; approvedOrigin?: string }
 export interface HistoryEntry { timestamp: number; requestPath: string; collectionKey?: string; requestUrl?: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
 export interface HistoryView {
   entries: HistoryEntry[];
@@ -165,12 +166,12 @@ export const api = {
   chunk: (id: number, offset: number) => invoke<string>('read_response', { id, offset }),
   releaseResponse: (id: number) => invoke<void>('release_response', { id }),
   save: (revision: number, edits: FieldEdit[]) => invoke<RequestInfo>('save_document', { input: { revision, edits } }),
-  requestSources: (path: string | null) => invoke<DefaultsSource[]>('read_request_sources', { path }),
+  requestSources: (path: string | null, draftLocation?: DraftLocation) => invoke<DefaultsSource[]>('read_request_sources', { path, draftLocation }),
   defaults: (folder: string, inspectOnly = false) => invoke<DefaultsView>('read_defaults', { folder, inspectOnly }),
   createFolderDefaults: (folder: string, edits: FieldEdit[]) => invoke<RequestInfo>('create_folder_defaults', { folder, edits }),
   environment: (name: string) => invoke<RequestInfo>('read_environment', { name }),
   inspectEnvironment: (name: string) => invoke<RequestInfo>('read_environment', { name, inspectOnly: true }),
-  variables: (path: string | null, environment: string | null, dotenvId: number | null) => invoke<VariablePreview[]>('read_variable_context', { path, environment, dotenvId }),
+  variables: (path: string | null, environment: string | null, dotenvId: number | null, draftLocation?: DraftLocation) => invoke<VariablePreview[]>('read_variable_context', { path, environment, dotenvId, draftLocation }),
   releaseEditorRevision: (revision: number) => invoke<void>('release_editor_revision', { revision }),
   createEnvironment: (name: string, inspectOnly: boolean, copyRevision?: number) => invoke<RequestInfo>('create_environment', { name, inspectOnly, copyRevision }),
   deleteEnvironment: (revision: number) => invoke<void>('delete_environment', { revision }),

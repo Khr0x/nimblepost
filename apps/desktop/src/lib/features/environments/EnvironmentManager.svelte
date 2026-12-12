@@ -10,7 +10,7 @@
   import { Checkbox } from '$lib/components/ui/checkbox';
   import { environmentColor, palette } from './appearance';
   import { Input } from '$lib/components/ui/input';
-  import type { Collection, DotenvFile } from '$lib/desktop/api';
+  import type { Collection, DotenvFile, FieldEdit } from '$lib/desktop/api';
   import type { Draft } from '$lib/features/requests/draft';
 
   let { collection, editingEnvironment, requestEnvironment, draft, active, editableSecrets, providedSecrets, onsecretedit, protectedEnvironment, onprotect, onduplicate, ondelete, onexport, onimport,
@@ -26,7 +26,7 @@
     onselectfile: (file: DotenvFile) => void; onaddfile: (trigger: HTMLElement) => void; onimportfile: (file: DotenvFile) => void;
     disabled?: boolean; saved?: boolean; exported?: boolean; error?: string;
     onselect: (name: string) => Promise<void>; oncreate: () => void;
-    onsave: () => void; ondiscard: () => void; onedit: (path: string[], value: unknown) => void;
+    onsave: () => void; ondiscard: () => void; onedit: (path: string[], value: unknown, ...related: FieldEdit[]) => string | undefined;
   } = $props();
   const listId = $props.id();
   let query = $state('');
@@ -45,6 +45,10 @@
   const externalRows = $derived((external?.variables ?? []).filter((row: { name: string; disabled?: boolean }) =>
     matches(row.name)));
   $effect(() => { editingEnvironment; variableQuery = ''; filter = 'All'; colorPickerOpen = false; });
+  let rejectedEdit = $state(0);
+  function edit(path: string[], value: unknown, ...related: FieldEdit[]) {
+    if (onedit(path, value, ...related)) rejectedEdit++;
+  }
   let nameInput = $state<HTMLInputElement | null>(null);
   const environments = $derived(collection.environments.filter(name => name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())));
   const readOnly = $derived(disabled || collection.readOnly || !!collection.warning);
@@ -194,8 +198,10 @@
         <div class="environment-editor-heading environment-toolbar">
           <Database size={14} aria-hidden="true" />
           <div class="environment-name-field" data-name={draft.value.name}>
+            {#key rejectedEdit}
             <Input bind:ref={nameInput} class="environment-name" aria-label="Environment name" value={draft.value.name}
-              disabled={readOnly} oninput={(event) => onedit(['name'], event.currentTarget.value)} />
+              disabled={readOnly} oninput={(event) => edit(['name'], event.currentTarget.value)} />
+            {/key}
           </div>
           <Tooltip.Root>
             <Tooltip.Trigger disabled={readOnly}>
@@ -275,7 +281,8 @@
             {:else}<p class="secret-state">{external ? 'No external references match.' : 'No external sources configured.'}</p>{/if}
           {:else}
             {#if rowFilter && !(draft.value.variables ?? []).some(rowFilter)}<p class="secret-state">No variables match.</p>{/if}
-          <Rows rows={draft.value.variables ?? []} path={['variables']} mode="variables" environment disabled={readOnly} {rowFilter} {onedit}>
+          {#key rejectedEdit}
+          <Rows rows={draft.value.variables ?? []} path={['variables']} mode="variables" environment disabled={readOnly} {rowFilter} onedit={edit}>
             {#snippet secretValue(name, rowDisabled)}
               {#if rowDisabled}<span class="secret-state">Disabled</span>
               {:else if !editableSecrets.includes(name)}<span class="secret-state">Save environment to set</span>
@@ -287,6 +294,7 @@
               {/if}
             {/snippet}
           </Rows>
+          {/key}
           {/if}
         </section>
       </Tooltip.Provider>

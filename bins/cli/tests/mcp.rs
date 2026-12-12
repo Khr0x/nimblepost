@@ -626,3 +626,62 @@ fn connection_can_opt_into_current_and_future_api_origins() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn deleted_workspaces_are_not_reused_by_pending_selections_or_other_sessions() {
+    use nimblepost_core::workspaces::{DesktopWorkspaceSelection, Store};
+    let tmp = TempDir::new().unwrap();
+    let profile = tmp.path().join("profile");
+    let mut a = Client::start(&profile, &write_flags(&tmp));
+    let mut b = Client::start(&profile, &write_flags(&tmp));
+    let first = a.call("create_workspace", json!({"name":"First"}));
+    a.call(
+        "select_workspace",
+        json!({"workspace_id":first["workspace_id"],"open_in_desktop":true}),
+    );
+    b.call("remove_workspace", first.clone());
+    let second = b.call("create_workspace", json!({"name":"Second"}));
+    assert_ne!(first, second);
+    a.denied(
+        "create_collection",
+        json!({"parent":tmp.path(),"name":"Stale","folder":"stale"}),
+    );
+    assert!(!tmp.path().join("stale").exists());
+    assert_eq!(b.call("get_workspace", second)["collections"], json!([]));
+    let mut store = Store::open(profile.join("workspaces.json")).unwrap();
+    let selection = DesktopWorkspaceSelection::new(&profile);
+    assert!(selection.apply(&mut store).unwrap().is_none());
+    assert!(!selection.pending().unwrap());
+    assert_eq!(store.registry.active_workspace, 1);
+}
+
+#[test]
+fn environment_selection_follows_only_successful_renames_of_the_selected_environment() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = Client::start(&tmp.path().join("profile"), &write_flags(&tmp));
+    let collection = make_collection(&mut client, tmp.path());
+    let qa = client.call("create_environment", json!({"name":"qa"}));
+    let test = client.call("create_environment", json!({"name":"test"}));
+    client.call("select_environment", json!({"environment":"qa"}));
+    let rename = |old: &str, env: &Value, new: &str| json!({"environment":old,"revision":env["revision"],"edits":[{"path":["name"],"value":new}]});
+    client.call("update_environment", rename("test", &test, "prod"));
+    client.denied("update_environment", rename("qa", &qa, "prod"));
+    assert_eq!(
+        client.call("list_environments", json!({}))["selected"],
+        "qa"
+    );
+    client.call("update_environment", rename("qa", &qa, "dev"));
+    assert_eq!(
+        client.call("list_environments", json!({}))["selected"],
+        "dev"
+    );
+    assert_eq!(
+        client.call("get_collection", collection)["environments"],
+        json!(["dev", "prod"])
+    );
+    let draft = client.call(
+        "create_request",
+        json!({"name":"Check","url":"https://example.invalid/path"}),
+    );
+    client.call("preview_request", json!({"draft_id":draft["draft_id"]}));
+}

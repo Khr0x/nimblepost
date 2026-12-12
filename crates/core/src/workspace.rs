@@ -49,6 +49,73 @@ impl Document {
     }
 }
 
+const ENTRY_LIMIT: usize = 10_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Folder,
+    Request,
+}
+
+impl EntryKind {
+    fn check_count(self, root: &Path, count: usize) -> Result<()> {
+        if count > ENTRY_LIMIT {
+            let message = match self {
+                Self::Folder => "This version indexes up to 10,000 folders",
+                Self::Request => "This version indexes up to 10,000 YAML files",
+            };
+            return Err(Error::config(root, "tree", message));
+        }
+        Ok(())
+    }
+}
+
+fn indexed_entry(path: &Path, name: &str, kind: std::fs::FileType) -> Option<EntryKind> {
+    if skip_folder_entry(name) {
+        return None;
+    }
+    if kind.is_dir() && name != "environments" {
+        Some(EntryKind::Folder)
+    } else if kind.is_file()
+        && is_yaml(path)
+        && !matches!(name, "opencollection.yml" | "folder.yml")
+    {
+        Some(EntryKind::Request)
+    } else {
+        None
+    }
+}
+
+/// Count only discoverable entries under the writer lock. Do not parse YAML or follow links.
+pub(crate) fn check_capacity(root: &Path, adding: EntryKind) -> Result<()> {
+    let mut pending = vec![(root.to_owned(), 0)];
+    let mut requests = usize::from(adding == EntryKind::Request);
+    let mut folders = usize::from(adding == EntryKind::Folder);
+    while let Some((dir, depth)) = pending.pop() {
+        if depth > 64 {
+            return Err(Error::config(dir, "tree", "Maximum depth is 64"));
+        }
+        for entry in std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))? {
+            let entry = entry.map_err(|e| Error::io(&dir, e))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
+            match indexed_entry(&path, &entry.file_name().to_string_lossy(), kind) {
+                Some(EntryKind::Folder) => {
+                    folders += 1;
+                    EntryKind::Folder.check_count(root, folders)?;
+                    pending.push((path, depth + 1));
+                }
+                Some(EntryKind::Request) => {
+                    requests += 1;
+                    EntryKind::Request.check_count(root, requests)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Index filenames lazily; request YAML is parsed only when selected.
 pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex> {
     let root = tokio::fs::canonicalize(root.as_ref())
@@ -79,10 +146,7 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
             let path = entry.path();
             let file_type = entry.file_type().await.map_err(|e| Error::io(&path, e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            // Symlink roots can be opened explicitly; discovery never follows links.
-            if file_type.is_symlink() || skip_folder_entry(&name) {
-                continue;
-            }
+            // Only files and directories are discovered. Do not follow links.
             if file_type.is_dir() {
                 if folder == root && name == "environments" {
                     let mut env_files = tokio::fs::read_dir(&path)
@@ -115,15 +179,9 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                             environment_colors.insert(name.into(), color.into());
                         }
                     }
-                } else if name != "environments" {
+                } else if indexed_entry(&path, &name, file_type) == Some(EntryKind::Folder) {
                     directories.push(relative_path(&root, &path)?);
-                    if directories.len() > 10_000 {
-                        return Err(Error::config(
-                            &root,
-                            "tree",
-                            "This version indexes up to 10,000 folders",
-                        ));
-                    }
+                    EntryKind::Folder.check_count(&root, directories.len())?;
                     folders.push((path, depth + 1));
                 }
             } else if file_type.is_file() && name == "folder.yml" && folder != root {
@@ -142,18 +200,9 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
                         folder_names.insert(relative, label.into());
                     }
                 }
-            } else if file_type.is_file()
-                && is_yaml(&path)
-                && !["opencollection.yml", "folder.yml"].contains(&name.as_str())
-            {
+            } else if indexed_entry(&path, &name, file_type) == Some(EntryKind::Request) {
                 requests.push(relative_path(&root, &path)?);
-                if requests.len() > 10_000 {
-                    return Err(Error::config(
-                        &root,
-                        "tree",
-                        "This version indexes up to 10,000 YAML files",
-                    ));
-                }
+                EntryKind::Request.check_count(&root, requests.len())?;
             }
         }
     }

@@ -17,10 +17,10 @@
   import CollectionImport from '$lib/features/collections/CollectionImport.svelte';
   import CollectionTree from '$lib/features/collections/CollectionTree.svelte';
   import { recordStage } from '$lib/desktop/native-profile';
-  import { draftFrom, editDraft, type Draft, type Config } from '$lib/features/requests/draft';
+  import { draftFrom, editDraft, editLimitIssue, type Draft, type Config } from '$lib/features/requests/draft';
   import { invalidateGitIndex } from '$lib/features/collections/git-index';
   import { gitDraftMatcher, gitFilePath, isGitPathWithin } from '$lib/features/collections/git-drafts';
-  import { comparableRequestDocument, untitledDraft, discardUntitledTab, followRequestMove, refreshTabDraft, refreshExternalTab, type RequestTab } from '$lib/features/requests/request-tabs';
+  import { proposalLocation, comparableRequestDocument, untitledDraft, discardUntitledTab, followRequestMove, refreshTabDraft, refreshExternalTab, type RequestTab } from '$lib/features/requests/request-tabs';
   import { captureRecovery, restoreRecovery, recoverAsUntitled, detachMissingCollectionRequests, type RecoverySnapshot, type RecoveryView } from '$lib/features/requests/recovery';
   import UrlInput from '$lib/features/requests/UrlInput.svelte';
   import { editRequestUrl, requestUrlWithParams } from '$lib/features/requests/request-url';
@@ -266,6 +266,8 @@
   const displayedUrl = $derived(urlTyping ?? requestUrlWithParams(url, queryRows));
   const hasSensitiveParams = $derived(queryRows.some(row => !row.disabled && row.type === 'query' && row.sensitive === true));
   let bodyEditorReset = $state(0);
+  // Native inputs can show rejected text even when the draft itself did not change.
+  let rejectedRequestEdit = $state(0);
   let requestTabs = $state<RequestTab[]>([]);
   let activeRequestTab = $state(0);
   let requestSection = $state('Params');
@@ -320,7 +322,8 @@
   const workspaceBusy = $derived(busy || loading || gitOperating || defaultsTabs.some(tab => tab.pending));
   let nextGitTab = 0;
   let gitOpening = false;
-  const variableContextKey = $derived(JSON.stringify([collection?.root, selected, environment, dotenvId, draft?.revision, variableContextVersion]));
+  const draftLocation = $derived(untitled ? proposalLocation(requestTabs.find(item => item.id === activeRequestTab)) : undefined);
+  const variableContextKey = $derived(JSON.stringify([collection?.root, selected, draftLocation, environment, dotenvId, draft?.revision, variableContextVersion]));
   let inherited = $state<VariablePreview[]>([]), loadedContext = $state(''), variableIssue = $state('');
   $effect(() => {
     const key = variableContextKey;
@@ -328,7 +331,7 @@
     const path = selected || null, env = environment || null, file = dotenvId;
     let current = true;
     inherited = []; loadedContext = ''; variableIssue = '';
-    void untrack(() => api.variables(path, env, file)).then(rows => {
+    void untrack(() => api.variables(path, env, file, draftLocation)).then(rows => {
       if (current) { inherited = rows; loadedContext = key; }
     }).catch(() => { if (current) variableIssue = 'Inherited variables could not be loaded. Change environment or reopen the request to retry.'; });
     return () => { current = false; };
@@ -608,7 +611,7 @@
   }
   async function refreshExternalCollections() {
     if (externalDisposed || closingWindow) return;
-    if (workspaceBusy || chunkLoading || creation || collectionImportFormat || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || deletingEnvironment || protectedSend || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
+    if (reviewingAgent || workspaceBusy || chunkLoading || creation || collectionImportFormat || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || deletingEnvironment || protectedSend || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
     if (!workspace) return;
     const roots = new Set(pendingExternalRoots); pendingExternalRoots.clear();
     const canSwitch = !workspaceEditorsDirty;
@@ -895,7 +898,7 @@
     restoreUrlInput();
     draft = nextDraft; requestName = view.name; method = view.method; url = view.url;
     const existing = requestTabs.find(item => item.id === activeRequestTab);
-    if (existing) Object.assign(existing, { root: collection?.root ?? null, path: selected, source: view, draft, restored: false, recoveryNotice: '', externalChange: '' });
+    if (existing) Object.assign(existing, { root: collection?.root ?? null, path: selected, suggestedFolder: undefined, source: view, draft, restored: false, recoveryNotice: '', externalChange: '' });
     else if (selected) {
       activeRequestTab = ++nextRequestTab;
       requestTabs.push({ id: activeRequestTab, root: collection?.root ?? null, path: selected, source: view, draft, environment, dotenvId, baseUrl, response: null, body: '', offset: 0 });
@@ -928,11 +931,17 @@
     if (!draft || updatingWorkspace) return;
     if (error && error === requestOptionsIssue) error = '';
     if (path[0] === 'http' && ['url', 'params'].includes(path[1])) restoreUrlInput();
-    editDraft(draft, path, value); requestName = draft.value.info?.name ?? requestName; method = draft.value.http?.method ?? method; url = draft.value.http?.url ?? url; notice = '';
+    const issue = editDraft(draft, path, value);
+    if (issue) { rejectedRequestEdit++; error = issue; return; }
+    if (error === editLimitIssue) error = '';
+    requestName = draft.value.info?.name ?? requestName; method = draft.value.http?.method ?? method; url = draft.value.http?.url ?? url; notice = '';
   }
   function changeRequestUrl(text: string) {
     if (!draft || busy || loading) return;
-    urlEditIssue = editRequestUrl(draft, text) ?? '';
+    const issue = editRequestUrl(draft, text);
+    if (issue === editLimitIssue) { rejectedRequestEdit++; restoreUrlInput(); error = issue; return; }
+    if (error === editLimitIssue) error = '';
+    urlEditIssue = issue ?? '';
     url = draft.value.http?.url ?? '';
     urlTyping = text;
     notice = '';
@@ -1904,7 +1913,7 @@
       dotenvId: comparison === undefined ? dotenvId : null, method, url, baseUrl,
       revision: untitled ? undefined : draft.revision, edits: untitled && !draft.sourceDocument ? [] : draft.edits,
       secrets: supplied,
-      ...(untitled ? { document: draft.sourceDocument ?? draft.value } : {}) };
+      ...(untitled ? { document: draft.sourceDocument ?? draft.value, draftLocation } : {}) };
   }
 
   async function send() {
@@ -2011,6 +2020,7 @@
       const { original, edits } = await api.openAgentDraft(item.id);
       if (!item.request) {
         await newUntitled();
+        baseUrl = ''; requestSecrets = {};
       } else {
         stashRequestTab();
         activeRequestTab = existing?.id ?? 0;
@@ -2209,6 +2219,7 @@
         </div>
         {#if activeExternalChange}<div class="error external-change" role="alert"><span>{activeExternalChange}</span><div class="save-actions"><Button variant="outline" size="sm" onclick={discard} disabled={busy || loading}>Reload from disk</Button><Button variant="outline" size="sm" onclick={saveExternalCopy} disabled={busy || loading || !!urlEditIssue}>Save copy</Button></div></div>{/if}
         <form class="request-bar" oninvalidcapture={(event) => reportInvalidField(event, (message) => error = message)} onsubmit={(e) => { e.preventDefault(); void send(); }}>
+          {#key rejectedRequestEdit}
           <div class="request-target">
           <Select.Root type="single" value={method} items={methodOptions} allowDeselect={false} disabled={busy || loading} onValueChange={(value) => change(['http', 'method'], value)}><Select.Trigger class="request-method-select" aria-label="HTTP method" data-method={method.toUpperCase()}><Select.Value class="http-method" data-method={method.toUpperCase()} /></Select.Trigger><Select.Content align="start">{#each methodOptions as option}<Select.Item value={option.value} label={option.label}><span class="http-method" data-method={option.value.toUpperCase()}>{option.label}</span></Select.Item>{/each}</Select.Content></Select.Root>
           <UrlInput value={displayedUrl} {variables} onvariableedit={editVariable} disabled={busy || loading} onchange={changeRequestUrl} onblur={() => { if (!urlEditIssue) urlTyping = null; }} />
@@ -2219,6 +2230,7 @@
             </Button>
           {/if}
           </div>
+          {/key}
           {#if busy}
             <Button type="button" variant="secondary" size="lg" onclick={cancel}><LoaderCircle class="animate-spin" aria-hidden="true" />Cancel</Button>
           {:else}
@@ -2241,11 +2253,13 @@
         {#if error}<div class="error" role="alert">{error}</div>{/if}
         {#if draft?.diagnostics.length}<div class="error">{draft.diagnostics.join('\n')} · Incompatible fields are retained; execution may be blocked.</div>{/if}
         {#if requestOptionsIssue && error !== requestOptionsIssue}<p class="error" role="alert">{requestOptionsIssue}</p>{/if}
+        {#key rejectedRequestEdit}
         {#if draft}<RequestEditor value={draft.value} requestId={activeRequestTab} bind:tab={requestSection} {bodyEditorReset} disabled={workspaceBusy && !updatingWorkspace} inert={updatingWorkspace} onedit={change}
           {variables} {variableIssue} variablesLoading={!variableIssue && loadedContext !== variableContextKey} providedSecrets={providedRequestSecrets}
-          sourceRoot={collection?.root ?? null} requestPath={selected}
+          sourceRoot={collection?.root ?? null} requestPath={selected} {draftLocation}
           sourceVersion={variableContextVersion} visible={!activeToolId} invalidOptions={invalidRequestOptions}
           onvariableedit={editVariable} />{/if}
+        {/key}
         {#if response?.historyWarning}<div class="error">HTTP completed; history could not be saved: {response.historyWarning}</div>{/if}
         </div>
         {#snippet responseHistory()}
@@ -2340,7 +2354,13 @@
             onselectfile={(file) => { selectedEnvFile = file; environmentError = ''; }}
             onaddfile={addManagedEnvFile} onimportfile={beginEnvFileImport}
             onselect={selectManagedEnvironment} oncreate={() => { void manageEnvironment(true); }} onsave={() => { void saveEnvironment(); }}
-            ondiscard={() => { void discardEnvironment(); }} onedit={(path, value) => { if (envDraft) { editDraft(envDraft, path, value); notice = ''; } }} />
+            ondiscard={() => { void discardEnvironment(); }} onedit={(path, value, ...related) => {
+              if (!envDraft) return;
+              const issue = editDraft(envDraft, path, value, ...related);
+              if (issue || environmentError === editLimitIssue) environmentError = issue ?? '';
+              notice = '';
+              return issue;
+            }} />
         </section>
       {/if}
       {#if DefaultsEditor && collection}

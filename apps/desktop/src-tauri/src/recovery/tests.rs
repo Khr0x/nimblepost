@@ -135,6 +135,7 @@ fn regular_backup_of_a_large_request_does_not_escape_the_body_twice() {
         id: 3,
         root: Some(directory.path().into()),
         path: "large.yml".into(),
+        suggested_folder: None,
         environment: String::new(),
         dotenv_id: None,
         dotenv_path: None,
@@ -155,4 +156,14 @@ fn regular_backup_of_a_large_request_does_not_escape_the_body_twice() {
         reopened.tabs[1].source_document.as_deref(),
         Some(exact.as_str())
     );
+}
+
+#[test]
+fn proposal_folder_survives_recovery_and_must_be_relative() {
+    let mut data = snapshot();
+    data.tabs[0].suggested_folder = Some("nested/qa".into());
+    let saved = RecoverySnapshot::from_disk(&data.to_disk().unwrap()).unwrap();
+    assert_eq!(saved.tabs[0].suggested_folder.as_deref(), Some("nested/qa"));
+    data.tabs[0].suggested_folder = Some("../sibling".into());
+    assert!(data.to_disk().is_err());
 }

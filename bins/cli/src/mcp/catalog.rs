@@ -144,7 +144,7 @@ pub fn catalog() -> BTreeMap<&'static str, Definition> {
                     json!({"type":"string","maxLength":8192,"description":"An environment name. Omit to use the environment selected on this connection, or use an empty string to run without an environment."})
                 }
                 "edits" => {
-                    json!({"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","additionalProperties":false,"required":["path","value"],"properties":{"path":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string"}},"value":{}}},"description":"Ordered OpenCollection field edits. Set value to null to remove. Address array rows by zero-based string index. Example: [{\"path\":[\"http\",\"headers\",\"0\",\"value\"],\"value\":\"es-MX\"}]."})
+                    json!({"type":"array","minItems":1,"maxItems":nimblepost_core::MAX_DRAFT_EDITS,"items":{"type":"object","additionalProperties":false,"required":["path","value"],"properties":{"path":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string"}},"value":{}}},"description":"Ordered OpenCollection field edits. Set value to null to remove. Address array rows by zero-based string index. Example: [{\"path\":[\"http\",\"headers\",\"0\",\"value\"],\"value\":\"es-MX\"}]."})
                 }
                 _ => json!({"type":"string","maxLength":8192}),
             };

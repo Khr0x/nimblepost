@@ -83,6 +83,11 @@ claude mcp add --scope user nimblepost -- nimblepost mcp
 opencode mcp add nimblepost -- nimblepost mcp
 ```
 
+Update Desktop and the CLI together when they share a profile. Both read
+workspace registries in versions 1 and 2 and save version 3 on the next
+registry write. Version 3 prevents reuse of deleted workspace IDs. Older
+clients cannot read the upgraded registry.
+
 Each client launches its own stdio process. The default profile is Desktop's
 application data directory. A connection can inspect the workspaces and
 collections registered in that profile and prepare in-memory drafts. Its active

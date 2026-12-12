@@ -52,12 +52,12 @@ pub use scripts::{
     run_request_with_reclaimable_body,
 };
 pub use storage::{
-    FieldEdit, create_collection, create_environment, create_environment_from_keys, create_folder,
-    create_folder_defaults, create_request, create_request_from_draft,
-    create_request_from_draft_with_edits, create_request_with_edits, delete_environment,
-    delete_environment_with_revision, delete_request, duplicate_environment, duplicate_request,
-    export_environment, import_environment, rename_folder, rename_request, save_document,
-    suggested_request_filename, write_environment,
+    FieldEdit, MAX_DRAFT_EDITS, create_collection, create_environment,
+    create_environment_from_keys, create_folder, create_folder_defaults, create_request,
+    create_request_from_draft, create_request_from_draft_with_edits, create_request_with_edits,
+    delete_environment, delete_environment_with_revision, delete_request, duplicate_environment,
+    duplicate_request, export_environment, import_environment, rename_folder, rename_request,
+    save_document, suggested_request_filename, write_environment,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use workspace::skip_folder_entry as is_hidden_collection_entry;

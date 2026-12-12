@@ -542,6 +542,9 @@ pub(crate) fn save(original: Document, mut edited: Document) -> Result<Document>
         return Err(collection.error("yaml", "The change would modify another bundled item"));
     }
     updated.validate(DocumentKind::Collection)?;
+    if matches!(backing.target, Target::Environment(_)) {
+        environment_names(&updated)?;
+    }
     let saved = save_atomic(collection, updated)?;
     edited.backing = Some(Backing {
         path: backing.path.clone(),
