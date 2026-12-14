@@ -1,4 +1,4 @@
-import type { RequestInfo, RequestInspection, ResponseMeta } from '../../desktop/api';
+import type { DraftLocation, RequestInfo, RequestInspection, ResponseMeta } from '../../desktop/api';
 import { draftFrom, editDraft, type Config, type Draft } from './draft.ts';
 
 export interface RequestTab {
@@ -21,6 +21,10 @@ export interface RequestTab {
   externalChange?: string;
 }
 
+export function proposalLocation(tab?: RequestTab): DraftLocation | undefined {
+  return tab && !tab.path && tab.suggestedFolder ? { root: tab.root, folder: tab.suggestedFolder } : undefined;
+}
+
 export function untitledDraft(): Draft {
   return draftFrom({ name: 'Untitled', method: 'GET', url: '', revision: 0, diagnostics: [],
     document: { info: { name: 'Untitled', type: 'http' }, http: { method: 'GET', url: '' } } });
@@ -33,6 +37,7 @@ function clearTabResponse(tab: RequestTab) {
 
 export function discardUntitledTab(tab: RequestTab) {
   tab.draft = untitledDraft();
+  delete tab.suggestedFolder;
   tab.recoveryNotice = '';
   clearTabResponse(tab);
 }

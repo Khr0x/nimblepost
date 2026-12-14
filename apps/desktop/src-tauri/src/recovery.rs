@@ -16,6 +16,8 @@ pub struct RecoveryTab<Source = String> {
     pub id: u64,
     pub root: Option<PathBuf>,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_folder: Option<String>,
     pub environment: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dotenv_id: Option<u32>,
@@ -53,6 +55,7 @@ impl<Source> RecoverySnapshot<Source> {
                     id: tab.id,
                     root: tab.root,
                     path: tab.path,
+                    suggested_folder: tab.suggested_folder,
                     environment: tab.environment,
                     dotenv_id: tab.dotenv_id,
                     dotenv_path: tab.dotenv_path,
@@ -115,6 +118,13 @@ impl RecoverySnapshot {
             if tab.id == 0
                 || tab.id > 9_007_199_254_740_991
                 || !ids.insert(tab.id)
+                || tab.suggested_folder.as_ref().is_some_and(|folder| {
+                    !tab.path.is_empty()
+                        || folder.is_empty()
+                        || Path::new(folder)
+                            .components()
+                            .any(|part| !matches!(part, Component::Normal(_)))
+                })
                 || tab.environment.len() > 512
                 || tab.dotenv_id.is_some()
                 || tab.dotenv_path.as_ref().is_some_and(|path| {
@@ -123,7 +133,7 @@ impl RecoverySnapshot {
                         || !path.is_absolute()
                         || crate::dotenv::file_name(path).is_err()
                 })
-                || tab.edits.len() > 1024
+                || tab.edits.len() > nimblepost_core::MAX_DRAFT_EDITS
                 || document["info"]["type"] != "http"
                 || !document["http"].is_object()
                 || tab.root.as_ref().is_some_and(|root| !root.is_absolute())

@@ -3,7 +3,7 @@ import { editDraft, type Config, type Draft } from './draft.ts';
 import type { RequestTab } from './request-tabs';
 
 export interface RecoveryTab {
-  id: number; root: string | null; path: string; environment: string;
+  id: number; root: string | null; path: string; suggestedFolder?: string; environment: string;
   value?: Config; edits: FieldEdit[]; sourceDocument?: string; dotenvId?: number;
 }
 export interface RecoverySnapshot {
@@ -20,6 +20,7 @@ export function captureRecovery(workspaceId: number, tabs: RequestTab[], activeI
       const file = current ? dotenvId : tab.dotenvId;
       const { sourceDocument, value, edits } = current && draft ? draft : tab.draft;
       return { id: tab.id, root: tab.root, path: tab.path, environment: current ? environment : tab.environment,
+        ...(!tab.path && tab.suggestedFolder ? { suggestedFolder: tab.suggestedFolder } : {}),
         ...(file == null ? {} : { dotenvId: file }),
         edits, ...(sourceDocument === undefined ? { value } : { sourceDocument }) };
     }) }));
@@ -37,6 +38,7 @@ export function restoreRecovery(snapshot: RecoverySnapshot, collections: Collect
       for (const { path, value } of saved.edits) editDraft(draft, path, value);
     }
     const tab: RequestTab = { id: saved.id, root: owner?.root ?? null, path: saved.path, source: null,
+      ...(!saved.path && saved.suggestedFolder ? { suggestedFolder: saved.suggestedFolder } : {}),
       draft, environment: owner?.environments.includes(saved.environment) ? saved.environment : '',
       dotenvId: owner ? saved.dotenvId : undefined,
       baseUrl: '', response: null, body: '', offset: 0, restored: true };

@@ -151,6 +151,24 @@ async fn copying_and_deleting_environments_is_revision_checked_in_both_layouts()
                 .is_err()
         );
 
+        let bytes = fs::read(copy.file_path()).unwrap();
+        let duplicate = copy
+            .edited(
+                DocumentKind::Environment,
+                &[FieldEdit {
+                    path: vec!["name".into()],
+                    value: Some(json!("Staging")),
+                }],
+            )
+            .unwrap();
+        let conflict = save_document(copy.clone(), duplicate).await.err().unwrap();
+        assert!(conflict.to_string().contains("already used"), "{conflict}");
+        assert_eq!(fs::read(copy.file_path()).unwrap(), bytes);
+        assert_eq!(
+            collection_index(&root).await.unwrap().environments,
+            ["Staging", "Staging copy"]
+        );
+
         let changed = copy
             .edited(
                 DocumentKind::Environment,

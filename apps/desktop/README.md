@@ -97,13 +97,17 @@ the files. A reference to a moved or inaccessible folder remains visible
 with a warning so you can remove it and open the new location.
 
 Tauri restores names, folder references, read-only access, and the active
-selection from `workspaces.json` in the app's local data directory. The
-current format is version 2. It loads version 1 and migrates the original
-workspace label while retaining references. The app writes the file through
-a temporary file with mode 0600 on Unix. It stores references and selections
+selection from `workspaces.json` in the app's local data directory. Desktop
+and the CLI read versions 1 and 2 and write version 3 on the next registry
+change. Existing workspace IDs and references are preserved. Version 3
+records the last ID issued so that a deleted workspace's ID cannot be
+reassigned. Update Desktop and the CLI together when sharing a profile.
+Older clients cannot read version 3.
+
+The app replaces the registry through a temporary file with mode 0600 on Unix. It stores references and selections
 outside the collections. Requests, responses, secrets, and drafts are kept
 out of this file. A corrupt or externally changed file is retained and
-blocks writes to the registry. One app instance writes the registry.
+blocks writes to the registry. Desktop and MCP serialize registry writes.
 Workspace variables and cross-device synchronization are outside the
 current scope.
 
@@ -122,7 +126,13 @@ overflowing tabs while **+** stays visible. Opening or selecting a request
 scrolls its tab into view.
 
 A dot in a request, environment, or defaults tab marks unsaved edits. Hover
-or focus the dot to reveal the close button.
+or focus the dot to reveal the close button. Each document supports 1,024
+pending edits. If a change would exceed the limit, the editor leaves the
+document intact. Save the draft and retry the change.
+
+New requests proposed by an agent keep their intended folder through
+recovery. Variable previews and sends apply defaults from that folder.
+If the folder is missing, save the draft to a new location before sending.
 
 A new, unedited tab closes immediately. Closing an edited request offers
 **Save**, **Close without saving**, and **Cancel**. Saving an untitled request

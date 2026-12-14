@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, type Collection, type DefaultsView } from '$lib/desktop/api';
-  import { draftFrom, editDraft, type Draft } from '../requests/draft';
+  import { draftFrom, editDraft, editLimitIssue, type Draft } from '../requests/draft';
   import { defaultsProvenance, editableDefaults } from './defaults';
   import { folderLabel } from './tree';
   import Rows from '$lib/components/Rows.svelte';
@@ -20,6 +20,7 @@
     pending?: boolean; dirty?: boolean; onenvironments: () => void; onsaved: () => Promise<void>;
   } = $props();
   let view = $state<DefaultsView | null>(null), draft = $state<Draft | null>(null);
+  let rejectedEdit = $state(0);
   let error = $state(''), sourcesError = $state(''), notice = $state(''), tab = $state('Overview');
   const readOnly = $derived(disabled || pending || collection.readOnly || !!collection.warning || (!!draft && !editableDefaults(draft.value)));
   const heading = $derived(folder ? folderLabel(folder, collection.folderNames) : collection.name);
@@ -87,7 +88,9 @@
   }
   function edit(path: string[], value: unknown) {
     if (draft && !readOnly) {
-      editDraft(draft, path, value);
+      const issue = editDraft(draft, path, value);
+      if (issue) { rejectedEdit++; error = issue; return; }
+      if (error === editLimitIssue) error = '';
       dirty = true;
       notice = '';
     }
@@ -120,6 +123,7 @@
     {#if collection.readOnly}<p role="status">This collection is read-only.</p>{/if}
     {#if !editableDefaults(draft.value)}<p role="alert">The defaults structure is retained but cannot be edited here. Correct it in YAML and reload.</p>{/if}
     {#if draft.diagnostics.length}<p role="alert">{draft.diagnostics.join(' · ')}</p>{/if}
+    {#key rejectedEdit}
     <div class="config-editor"><Tabs.Root bind:value={tab} class="gap-0">
       <div class="settings-tabs-scroll">
       <Tabs.List variant="line" aria-label="Settings sections" class="config-tabs min-w-max w-full justify-start border-b border-border">
@@ -189,6 +193,7 @@
         <p>A disabled local header group suppresses inheritance. A disabled variable allows the inherited variable to remain active.</p>
       </Tabs.Content>
     </Tabs.Root></div>
+    {/key}
     <span class="sr-only" role="status">{pending ? 'Loading…' : notice}</span>
     <div class="save-actions">
       <Button variant="ghost" size="sm" onclick={() => reload()} disabled={disabled || pending}>{dirty ? 'Discard and reload' : 'Reload from disk'}</Button>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { captureRecovery, restoreRecovery, recoverAsUntitled, detachMissingCollectionRequests } from '../../src/lib/features/requests/recovery.ts';
-import { untitledDraft, refreshTabDraft, refreshExternalTab } from '../../src/lib/features/requests/request-tabs.ts';
+import { proposalLocation, discardUntitledTab, untitledDraft, refreshTabDraft, refreshExternalTab } from '../../src/lib/features/requests/request-tabs.ts';
 import { draftFrom, editDraft } from '../../src/lib/features/requests/draft.ts';
 
 const owner = { root: '/tmp/api', requests: ['saved.yml'], environments: ['local'] };
@@ -157,4 +157,16 @@ test('activating a recovered background draft clears a stale conflict only after
     assert.equal(restored.draft.value.http.url, 'https://example.com/pending');
     assert.deepEqual(restored.draft.edits, snapshot.tabs[0].edits);
   }
+});
+
+test('a proposed folder stays tied to the original collection after recovery until saved or discarded', () => {
+  const item = tab(1);
+  item.suggestedFolder = 'users/qa';
+  const snapshot = captureRecovery(1, [item], 1, item.draft, '', false);
+  const [restored] = restoreRecovery(snapshot, [owner]);
+  assert.deepEqual(proposalLocation(restored), {root: owner.root, folder: 'users/qa'});
+  assert.deepEqual(proposalLocation(restoreRecovery(snapshot, [])[0]), {root: null, folder: 'users/qa'});
+  assert.equal(proposalLocation({...restored, path: 'saved.yml'}), undefined);
+  discardUntitledTab(restored);
+  assert.equal(proposalLocation(restored), undefined);
 });

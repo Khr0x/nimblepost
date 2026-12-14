@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { DraftLocation } from '$lib/desktop/api';
   import { tick, untrack } from 'svelte';
   import { Ellipsis, FileUp } from '@lucide/svelte';
   import ScopedScripts from '../collections/ScopedScripts.svelte';
@@ -16,10 +17,10 @@
   import * as Select from '$lib/components/ui/select';
   import * as Tabs from '$lib/components/ui/tabs';
   let { value, requestId, bodyEditorReset = 0, disabled = false, inert = false, onedit, variables = [], variableIssue = '', variablesLoading = false,
-    providedSecrets = [], tab = $bindable('Params'), sourceRoot, requestPath, sourceVersion, visible, invalidOptions, onvariableedit }: {
+    providedSecrets = [], tab = $bindable('Params'), sourceRoot, requestPath, draftLocation, sourceVersion, visible, invalidOptions, onvariableedit }: {
     value: Config; requestId: number; bodyEditorReset?: number; disabled?: boolean; inert?: boolean;
     onedit: (path: string[], value: unknown) => void; variables?: VariablePreview[]; variableIssue?: string; variablesLoading?: boolean; providedSecrets?: string[];
-    tab?: string; sourceRoot: string | null; requestPath: string; sourceVersion: number; visible: boolean;
+    tab?: string; sourceRoot: string | null; requestPath: string; draftLocation?: DraftLocation; sourceVersion: number; visible: boolean;
     invalidOptions: readonly (typeof numericOptions)[number][];
     onvariableedit: (name: string, value: string) => void;
   } = $props();
@@ -27,7 +28,7 @@
   let bodyFile: HTMLInputElement;
   let fileNotice = $state<{ request: number; reset: number; message: string; error: boolean } | null>(null);
   let importGeneration = 0;
-  const sourceKey = $derived(JSON.stringify([sourceRoot, requestPath, sourceVersion]));
+  const sourceKey = $derived(JSON.stringify([sourceRoot, requestPath, draftLocation, sourceVersion]));
   let loadedSources = $state<{ key: string; rows: DefaultsSource[] | null } | null>(null);
   let sourceAttempt = $state(0);
   const sources = $derived(!sourceRoot ? [] : loadedSources?.key === sourceKey ? loadedSources.rows : undefined);
@@ -42,7 +43,7 @@
     if (untrack(() => loadedSources?.key === key)) return;
     const path = requestPath || null;
     let current = true;
-    void api.requestSources(path).then(rows => {
+    void api.requestSources(path, draftLocation).then(rows => {
       if (current) loadedSources = { key, rows };
     }).catch(() => { if (current) loadedSources = { key, rows: null }; });
     return () => { current = false; };

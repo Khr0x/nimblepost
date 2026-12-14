@@ -255,9 +255,17 @@ pub struct DefaultsView {
     missing: bool,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftLocation {
+    root: Option<PathBuf>,
+    folder: PathBuf,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SendInput {
+    pub draft_location: Option<DraftLocation>,
     pub tab_id: Option<u64>,
     pub path: String,
     pub environment: Option<String>,
@@ -1199,9 +1207,6 @@ impl Session {
         if index.root != root {
             return Err("Collection folder now points to a different location".into());
         }
-        if index.requests.len() >= 10_000 {
-            return Err("This version indexes up to 10,000 requests".into());
-        }
         let document = if let Some(document) = input.document {
             if (!document.is_string() && !input.edits.is_empty()) || !input.file_name.is_empty() {
                 return Err("A complete draft cannot also supply field edits or a filename".into());
@@ -1299,9 +1304,6 @@ impl Session {
             .map_err(|_| "Another operation is running")?;
         let root = self.writable_root()?;
         let mut index = collection_index(&root).await.map_err(|e| e.to_string())?;
-        if index.folders.len() >= 10_000 {
-            return Err("This version indexes up to 10,000 folders".into());
-        }
         let path = create_folder(root, parent, name, folder)
             .await
             .map_err(|e| e.to_string())?;
@@ -1474,9 +1476,6 @@ impl Session {
             .map_err(|_| "Another operation is running")?;
         let root = self.writable_root()?;
         let index = collection_index(&root).await.map_err(|e| e.to_string())?;
-        if !rename && index.requests.len() >= 10_000 {
-            return Err("This version indexes up to 10,000 requests".into());
-        }
         let (kind, original, _) = self.draft(input.revision, &[])?;
         if kind != DocumentKind::HttpRequest {
             return Err("Select an HTTP request".into());
@@ -1764,6 +1763,7 @@ impl Session {
     pub async fn read_variable_context(
         &self,
         path: Option<&str>,
+        location: Option<&DraftLocation>,
         environment: Option<&str>,
         dotenv_id: Option<u32>,
     ) -> Result<Vec<VariablePreview>, String> {
@@ -1777,7 +1777,7 @@ impl Session {
         if environment.is_some() && dotenv_id.is_some() {
             return Err("Select one environment at a time".into());
         }
-        let mut loaded = Self::load_request_context(&root, path, environment).await?;
+        let mut loaded = Self::load_request_context(&root, path, location, environment).await?;
         if let Some(id) = dotenv_id {
             self.load_dotenv_environment(Some(&root), id, &mut loaded)
                 .await
@@ -1785,9 +1785,32 @@ impl Session {
         }
         inherited_variables(&loaded).map_err(|e| e.to_string())
     }
+    async fn load_transient(
+        root: Option<&Path>,
+        location: Option<&DraftLocation>,
+        document: Document,
+        environment: Option<&str>,
+    ) -> nimblepost_core::Result<LoadedRequest> {
+        if let Some(location) = location {
+            let Some(root) = root.filter(|root| Some(*root) == location.root.as_deref()) else {
+                return Err(nimblepost_core::Error::Config {
+                    path: PathBuf::new(),
+                    field: "folder".into(),
+                    message: "The draft collection is unavailable. Save the draft to choose a new location.",
+                });
+            };
+            return LoadedRequest::in_folder(root, &location.folder, document, environment).await;
+        }
+        match root {
+            Some(root) => LoadedRequest::in_collection(root, document, environment).await,
+            None => LoadedRequest::standalone(document),
+        }
+    }
+
     async fn load_request_context(
         root: &Path,
         path: Option<&str>,
+        location: Option<&DraftLocation>,
         environment: Option<&str>,
     ) -> Result<LoadedRequest, String> {
         if let Some(path) = path {
@@ -1798,7 +1821,7 @@ impl Session {
                 r#"{"info":{"name":"Untitled","type":"http"},"http":{"method":"GET","url":""}}"#,
             )
             .map_err(|e| e.to_string())?;
-            LoadedRequest::in_collection(root, document, environment).await
+            Self::load_transient(Some(root), location, document, environment).await
         }
         .map_err(|e| e.to_string())
     }
@@ -1806,12 +1829,13 @@ impl Session {
     pub async fn read_request_sources(
         &self,
         path: Option<&str>,
+        location: Option<&DraftLocation>,
     ) -> Result<Vec<DefaultsSource>, String> {
         let root = self.inner.lock().unwrap().root.clone();
         let Some(root) = root else {
             return Ok(Vec::new());
         };
-        let context = Self::load_request_context(&root, path, None).await?;
+        let context = Self::load_request_context(&root, path, location, None).await?;
         Ok(context
             .defaults()
             .iter()
@@ -1993,21 +2017,6 @@ impl Session {
             );
         }
         let (kind, original, edited) = self.draft(input.revision, &input.edits)?;
-        if kind == DocumentKind::Environment && original.value()["name"] != edited.value()["name"] {
-            let name = edited.value()["name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .ok_or("Environment name cannot be empty")?;
-            if collection_index(self.root()?)
-                .await
-                .map_err(|e| e.to_string())?
-                .environments
-                .iter()
-                .any(|existing| existing == name)
-            {
-                return Err("Environment name already exists".into());
-            }
-        }
         let environment_before = (kind == DocumentKind::Environment).then(|| original.clone());
         let saved = save_document(original, edited)
             .await
@@ -2107,13 +2116,13 @@ impl Session {
                 &[]
             };
             let document = Document::from_request_draft(path, value, edits)?;
-            match &root {
-                Some(root) => {
-                    LoadedRequest::in_collection(root, document, input.environment.as_deref())
-                        .await?
-                }
-                None => LoadedRequest::standalone(document)?,
-            }
+            Self::load_transient(
+                root.as_deref(),
+                input.draft_location.as_ref(),
+                document,
+                input.environment.as_deref(),
+            )
+            .await?
         } else {
             load_request(
                 root.as_ref()

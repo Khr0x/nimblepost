@@ -1613,3 +1613,50 @@ async fn rename_and_duplicate_preserve_yaml_permissions_and_protect_existing_or_
         ["users/list.yaml", "users/renamed.yaml"]
     );
 }
+
+#[tokio::test]
+async fn concurrent_creates_respect_the_index_limit_and_renames_do_not_consume_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = create_collection(dir.path().into(), "API".into(), "api".into())
+        .await
+        .unwrap();
+    fs::create_dir(root.join("nested")).unwrap();
+    for i in 0..9_999 {
+        fs::write(root.join(format!("nested/{i}.yml")), "").unwrap();
+    }
+    fs::write(
+        root.join("nested/folder.yml"),
+        "info: {name: Nested, type: folder}",
+    )
+    .unwrap();
+    fs::write(root.join(".ignored.yml"), "").unwrap();
+    let new_request = |name: &str| {
+        create_request(
+            root.clone(),
+            "".into(),
+            name.into(),
+            name.into(),
+            "GET".into(),
+            "https://example.invalid".into(),
+        )
+    };
+    let (a, b) = tokio::join!(new_request("a"), new_request("b"));
+    let (created, failure) = match (a, b) {
+        (Ok(doc), Err(err)) | (Err(err), Ok(doc)) => (doc, err),
+        _ => panic!("exactly one writer can take the final slot"),
+    };
+    assert!(failure.to_string().contains("10,000"));
+    assert!(
+        duplicate_request(root.clone(), created.clone(), "Copy".into(), "copy".into())
+            .await
+            .is_err()
+    );
+    assert!(!root.join("copy.yml").exists());
+    rename_request(root.clone(), created, "Moved".into(), "moved".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        collection_index(&root).await.unwrap().requests.len(),
+        10_000
+    );
+}

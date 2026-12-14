@@ -27,24 +27,38 @@ pub struct Workspace {
     pub active_collection: Option<PathBuf>,
 }
 
+impl Workspace {
+    fn empty(id: u32, name: &str) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            collections: vec![],
+            active_collection: None,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Registry {
     pub version: u8,
     pub active_workspace: u32,
+    // Deleted IDs can still be referenced by another process, recovery or a queued selection.
+    #[serde(default)]
+    last_workspace_id: u32,
+    // A recreated default keeps its identity even if the user renames it.
+    #[serde(default)]
+    default_workspace_id: u32,
     pub workspaces: Vec<Workspace>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
+            last_workspace_id: 1,
+            default_workspace_id: 1,
             active_workspace: 1,
-            workspaces: vec![Workspace {
-                id: 1,
-                name: "My Workspace".into(),
-                collections: vec![],
-                active_collection: None,
-            }],
+            workspaces: vec![Workspace::empty(1, "My Workspace")],
         }
     }
 }
@@ -77,6 +91,12 @@ impl Registry {
             workspace.collections.push(collection);
         }
     }
+    fn next_id(&self) -> Result<u32, String> {
+        self.last_workspace_id
+            .checked_add(1)
+            .ok_or_else(|| "Workspace IDs exhausted".into())
+    }
+
     pub fn create(&mut self, name: String) -> Result<(), String> {
         validate_name(&name)?;
         if self
@@ -86,20 +106,9 @@ impl Registry {
         {
             return Err("A workspace with this name already exists".into());
         }
-        let id = self
-            .workspaces
-            .iter()
-            .map(|workspace| workspace.id)
-            .max()
-            .unwrap()
-            .checked_add(1)
-            .ok_or("Workspace IDs exhausted")?;
-        self.workspaces.push(Workspace {
-            id,
-            name: name.trim().into(),
-            collections: vec![],
-            active_collection: None,
-        });
+        let id = self.next_id()?;
+        self.last_workspace_id = id;
+        self.workspaces.push(Workspace::empty(id, name.trim()));
         self.active_workspace = id;
         Ok(())
     }
@@ -124,29 +133,41 @@ impl Registry {
         if !self.workspaces.iter().any(|workspace| workspace.id == id) {
             return Err("Workspace not found".into());
         }
-        self.workspaces.retain(|workspace| workspace.id != id);
         if self.active_workspace == id {
-            let fallback = self
+            let mut remaining = self
                 .workspaces
                 .iter()
+                .filter(|workspace| workspace.id != id);
+            let fallback = remaining
+                .clone()
                 .find(|workspace| workspace.name.eq_ignore_ascii_case("My Workspace"))
-                .or_else(|| self.workspaces.iter().find(|workspace| workspace.id == 1));
+                .or_else(|| remaining.find(|workspace| workspace.id == self.default_workspace_id));
             if let Some(workspace) = fallback {
                 self.active_workspace = workspace.id;
             } else {
+                let next = self.next_id()?;
                 self.workspaces
-                    .insert(0, Self::default().workspaces.remove(0));
-                self.active_workspace = 1;
+                    .insert(0, Workspace::empty(next, "My Workspace"));
+                self.default_workspace_id = next;
+                self.active_workspace = next;
+                self.last_workspace_id = next;
             }
         }
+        self.workspaces.retain(|workspace| workspace.id != id);
         Ok(())
     }
     fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1 | 2) || self.workspaces.is_empty() {
+        if !matches!(self.version, 1..=3) || self.workspaces.is_empty() {
             return Err("Unsupported workspace file".into());
+        }
+        if self.version == 3 && !(1..=self.last_workspace_id).contains(&self.default_workspace_id) {
+            return Err("Invalid default workspace ID".into());
         }
         let mut ids = std::collections::BTreeSet::new();
         for workspace in &self.workspaces {
+            if self.version == 3 && (workspace.id == 0 || workspace.id > self.last_workspace_id) {
+                return Err("Invalid workspace ID sequence".into());
+            }
             validate_name(&workspace.name)?;
             if !ids.insert(workspace.id) {
                 return Err("Duplicate workspace ID".into());
@@ -217,7 +238,11 @@ impl Store {
         {
             workspace.name = "My Workspace".into();
         }
-        registry.version = 2;
+        if registry.version < 3 {
+            registry.last_workspace_id = registry.workspaces.iter().map(|w| w.id).max().unwrap();
+            registry.default_workspace_id = 1;
+            registry.version = 3;
+        }
         Ok(Self {
             path: Some(path),
             original: Some(bytes),

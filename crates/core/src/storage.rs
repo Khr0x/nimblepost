@@ -29,7 +29,8 @@ pub(crate) fn writer_lock() -> std::io::Result<fs::File> {
     file.lock()?;
     Ok(file)
 }
-const MAX_EDITS: usize = 1024;
+/// Maximum number of ordered field edits accepted for a single document.
+pub const MAX_DRAFT_EDITS: usize = 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +95,7 @@ impl Document {
     }
 
     fn check_edit_count(&self, edits: &[FieldEdit]) -> Result<()> {
-        if edits.len() > MAX_EDITS {
+        if edits.len() > MAX_DRAFT_EDITS {
             return Err(self.error("edits", "You can save up to 1,024 edits at once"));
         }
         Ok(())
@@ -744,6 +745,13 @@ pub async fn save_document(original: Document, edited: Document) -> Result<Docum
         if original.backing.is_some() {
             crate::bundled::save(original, edited)
         } else {
+            if original.value()["name"] != edited.value()["name"]
+                && let Some(dir) = original.path().parent()
+                && dir.file_name().is_some_and(|name| name == "environments")
+            {
+                check_revision(&original)?;
+                check_environment_name(dir, edited.value()["name"].as_str().unwrap_or_default())?;
+            }
             save_atomic(original, edited)
         }
     })
@@ -866,6 +874,39 @@ pub async fn create_environment_from_keys(
     .await
 }
 
+fn check_environment_name(directory: &Path, name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::config(
+            directory,
+            "name",
+            "Environment name cannot be empty",
+        ));
+    }
+    for entry in fs::read_dir(directory).map_err(|e| Error::io(directory, e))? {
+        let entry = entry.map_err(|e| Error::io(directory, e))?;
+        let path = entry.path();
+        if !crate::workspace::is_yaml(&path)
+            || !entry
+                .file_type()
+                .map_err(|e| Error::io(&path, e))?
+                .is_file()
+        {
+            continue;
+        }
+        let source = fs::File::open(&path).map_err(|e| Error::io(&path, e))?;
+        let mut text = String::new();
+        source
+            .take((crate::collection::MAX_YAML_BYTES + 1) as u64)
+            .read_to_string(&mut text)
+            .map_err(|e| Error::io(&path, e))?;
+        let doc = Document::from_yaml(&path, text)?;
+        if doc.value()["name"] == name {
+            return Err(doc.error("name", "Environment name is already used"));
+        }
+    }
+    Ok(())
+}
+
 async fn write_environment_value(
     root: PathBuf,
     name: String,
@@ -925,28 +966,7 @@ async fn write_environment_value(
                 "Environment directory must be inside the collection",
             ));
         }
-        for entry in fs::read_dir(&directory).map_err(|e| Error::io(&directory, e))? {
-            let entry = entry.map_err(|e| Error::io(&directory, e))?;
-            let path = entry.path();
-            if !crate::workspace::is_yaml(&path)
-                || !entry
-                    .file_type()
-                    .map_err(|e| Error::io(&path, e))?
-                    .is_file()
-            {
-                continue;
-            }
-            let source = fs::File::open(&path).map_err(|e| Error::io(&path, e))?;
-            let mut text = String::new();
-            source
-                .take((crate::collection::MAX_YAML_BYTES + 1) as u64)
-                .read_to_string(&mut text)
-                .map_err(|e| Error::io(&path, e))?;
-            let doc = Document::from_yaml(&path, text)?;
-            if doc.value()["name"] == name {
-                return Err(doc.error("name", "Environment name is already used"));
-            }
-        }
+        check_environment_name(&directory, &name)?;
         // Display names need not be valid portable file stems.
         let file_name = if validate_new_name(&root, &name, &name).is_ok()
             && !directory.join(format!("{name}.yml")).exists()
@@ -1297,6 +1317,7 @@ pub async fn create_folder(
             ),
         )?;
         doc.validate(DocumentKind::Folder)?;
+        crate::workspace::check_capacity(&root, crate::workspace::EntryKind::Folder)?;
         fs::create_dir(&path).map_err(|e| Error::io(&path, e))?;
         if let Err(error) = write_new_document(&doc) {
             let _ = fs::remove_dir(&path);
@@ -1454,6 +1475,7 @@ async fn create_request_from_source(
         if validate_new {
             doc.validate(DocumentKind::HttpRequest)?;
         }
+        crate::workspace::check_capacity(&root, crate::workspace::EntryKind::Request)?;
         write_new_document(&doc)?;
         Ok(doc)
     })
@@ -1553,6 +1575,9 @@ async fn copy_request(
     tokio::task::spawn_blocking(move || {
         let _writer = writer_lock().map_err(|e| Error::io("storage.lock", e))?;
         let metadata = check_revision(&original)?;
+        if !rename {
+            crate::workspace::check_capacity(&root, crate::workspace::EntryKind::Request)?;
+        }
         write_new_with_permissions(&copy, Some(metadata.permissions()))?;
         if rename {
             if check_revision(&original).is_err() {

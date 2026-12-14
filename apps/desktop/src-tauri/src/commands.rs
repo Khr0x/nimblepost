@@ -381,20 +381,29 @@ pub(crate) async fn save_document(
 #[tauri::command]
 pub(crate) async fn read_variable_context(
     path: Option<String>,
+    draft_location: Option<crate::session::DraftLocation>,
     environment: Option<String>,
     dotenv_id: Option<u32>,
     session: State<'_, Session>,
 ) -> Result<Vec<nimblepost_core::VariablePreview>, String> {
     session
-        .read_variable_context(path.as_deref(), environment.as_deref(), dotenv_id)
+        .read_variable_context(
+            path.as_deref(),
+            draft_location.as_ref(),
+            environment.as_deref(),
+            dotenv_id,
+        )
         .await
 }
 #[tauri::command]
 pub(crate) async fn read_request_sources(
     path: Option<String>,
+    draft_location: Option<crate::session::DraftLocation>,
     session: State<'_, Session>,
 ) -> Result<Vec<crate::session::DefaultsSource>, String> {
-    session.read_request_sources(path.as_deref()).await
+    session
+        .read_request_sources(path.as_deref(), draft_location.as_ref())
+        .await
 }
 
 #[tauri::command]

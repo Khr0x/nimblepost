@@ -21,11 +21,18 @@ fn renaming_validates_names_and_removing_keeps_a_usable_default() {
     registry.remove(other).unwrap();
     assert_eq!(registry.active().name, "My Workspace");
     assert!(registry.active().collections.is_empty());
-    registry.remove(1).unwrap();
+    let fallback = registry.active_workspace;
+    assert!(fallback > other);
+    registry.remove(fallback).unwrap();
+    assert!(registry.active_workspace > fallback);
     assert_eq!(registry.workspaces.len(), 1);
     registry.validate().unwrap();
-    // A renamed default keeps its user-chosen label when used as fallback.
-    registry.rename(1, "Home".into()).unwrap();
+    // Recreating and renaming the default must preserve its role across restarts.
+    let mut registry: Registry =
+        serde_json::from_slice(&serde_json::to_vec(&registry).unwrap()).unwrap();
+    registry
+        .rename(registry.active_workspace, "Home".into())
+        .unwrap();
     registry.create("Team".into()).unwrap();
     registry.remove(registry.active_workspace).unwrap();
     assert_eq!(registry.active().name, "Home");
@@ -170,4 +177,31 @@ fn symlink_cannot_redirect_workspace_writes() {
     );
     assert_eq!(fs::read(target).unwrap(), bytes);
     assert_eq!(store.registry.workspaces.len(), 1);
+}
+
+#[test]
+fn migrating_old_profiles_never_recycles_a_removed_workspace_id() {
+    for version in [1, 2] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspaces.json");
+        let legacy = serde_json::json!({"version":version, "activeWorkspace":7,"workspaces":[
+            {"id":7,"name":"API","collections":[],"activeCollection":null}
+        ]})
+        .to_string();
+        fs::write(&path, &legacy).unwrap();
+        let mut store = Store::open(path.clone()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        assert_eq!(store.registry.active_workspace, 7);
+        store.update(|r| r.create("Team".into())).unwrap();
+        assert_eq!(store.registry.active_workspace, 8);
+        store
+            .update(|r| {
+                r.active_workspace = 7;
+                r.remove(8)
+            })
+            .unwrap();
+        let mut reopened = Store::open(path).unwrap();
+        reopened.update(|r| r.create("Replacement".into())).unwrap();
+        assert_eq!(reopened.registry.active_workspace, 9);
+    }
 }

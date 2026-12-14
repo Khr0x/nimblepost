@@ -2,7 +2,7 @@
   import { tick } from 'svelte';
   import type { Snippet } from 'svelte';
   import { Tooltip } from 'bits-ui';
-  import type { VariablePreview } from '$lib/desktop/api';
+  import type { VariablePreview, FieldEdit } from '$lib/desktop/api';
   type Row = Record<string, any>;
   import * as Table from '$lib/components/ui/table';
   import { Button } from '$lib/components/ui/button';
@@ -16,7 +16,7 @@
     rows?: Row[]; path: string[]; mode: 'headers' | 'params' | 'variables'; disabled?: boolean;
     secretValue?: Snippet<[name: string, disabled: boolean]>;
     rowFilter?: (row: Row, index: number) => boolean;
-    environment?: boolean; rowOptions?: boolean; variables?: VariablePreview[]; onvariableedit?: (name: string, value: string) => void; onedit: (path: string[], value: unknown) => void;
+    environment?: boolean; rowOptions?: boolean; variables?: VariablePreview[]; onvariableedit?: (name: string, value: string) => void; onedit: (path: string[], value: unknown, ...related: FieldEdit[]) => void;
   } = $props();
   const emptyRow = $derived<Row>(mode === 'params' ? { name: '', value: '', type: 'query' } : { name: '', value: '' });
   const items = { headers: 'header', params: 'parameter', variables: 'variable' } as const;
@@ -77,8 +77,11 @@
     } else onedit([...path, String(index), key], value);
   }
   function secret(index: number, active: boolean) {
-    if (active) { set(index, 'value', null); set(index, 'secret', true); set(index, 'type', 'string'); }
-    else { set(index, 'secret', null); set(index, 'type', null); set(index, 'value', ''); }
+    const row = [...path, String(index)];
+    if (active) onedit([...row, 'value'], null,
+      { path: [...row, 'secret'], value: true }, { path: [...row, 'type'], value: 'string' });
+    else onedit([...row, 'secret'], null,
+      { path: [...row, 'type'], value: null }, { path: [...row, 'value'], value: '' });
   }
   const text = (row: Row) => typeof row.value === 'string' ? row.value : row.value?.type === 'string' ? row.value.data : JSON.stringify(row.value ?? '');
   const requestTypes = ['string', 'number', 'boolean', 'object', 'null'];

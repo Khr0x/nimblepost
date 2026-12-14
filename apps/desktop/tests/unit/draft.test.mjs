@@ -24,3 +24,19 @@ test('crear variables y declarar secretos elimina el valor persistido de la decl
   editDraft(draft, ['variables', '0', 'type'], 'string');
   assert.deepEqual(draft.value.variables, [{ name: 'token', secret: true, type: 'string' }]);
 });
+
+test('the last edit remains editable but overflow and multi-field changes never mutate the draft', () => {
+  const draft = draftFrom({ revision: 1, document: { name: 'API', variables: [{name: 'x', value: 'keep'}] }, diagnostics: [] });
+  for (let i = 0; i < 1023; i++) editDraft(draft, [i % 2 ? 'name' : 'color'], String(i));
+  const before = structuredClone(draft);
+  assert.match(editDraft(draft, ['variables', '0', 'value'], null,
+    {path: ['variables', '0', 'secret'], value: true},
+    {path: ['variables', '0', 'type'], value: 'string'}), /Save first/);
+  assert.deepEqual(draft, before);
+  assert.equal(editDraft(draft, ['name'], 'ok'), undefined);
+  assert.equal(editDraft(draft, ['name'], 'updated'), undefined);
+  assert.equal(draft.edits.length, 1024);
+  const full = structuredClone(draft);
+  assert.match(editDraft(draft, ['variables', '0'], null), /1,024/);
+  assert.deepEqual(draft, full);
+});

@@ -340,10 +340,11 @@ impl Session {
                 return Ok(json!({"deleted":true}));
             }
             let edited = checked_edit(&doc, Kind::Environment, &changes(a)?)?;
-            return Ok(view(
-                &core::save_document(doc, edited).await?,
-                Kind::Environment,
-            ));
+            let saved = core::save_document(doc, edited).await?;
+            if self.environment.as_deref() == Some(environment) {
+                self.environment = saved.value()["name"].as_str().map(str::to_owned);
+            }
+            return Ok(view(&saved, Kind::Environment));
         }
         match name {
             "get_request" | "create_request" | "edit_request" => {
@@ -438,7 +439,7 @@ impl Session {
                 match name {
                     "update_request" => {
                         let edits: Vec<AgentEdit> = serde_json::from_value(a["edits"].clone())?;
-                        if d.edits.len() + edits.len() > 1024 {
+                        if d.edits.len() + edits.len() > core::MAX_DRAFT_EDITS {
                             return Err("Draft edit limit reached".into());
                         }
                         let (edited, _) = core::apply_agent_edits(&d.edited, &edits)?;

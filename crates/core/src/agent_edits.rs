@@ -23,7 +23,7 @@ impl AgentEdit {
 /// Reorders reference row positions so credentials need never be copied into MCP arguments.
 pub fn apply_agent_edits(doc: &Document, ops: &[AgentEdit]) -> Result<(Document, Vec<FieldEdit>)> {
     let kind = DocumentKind::HttpRequest;
-    if ops.len() > 1024 {
+    if ops.len() > crate::MAX_DRAFT_EDITS {
         return Err(Error::config(
             doc.path(),
             "edits",

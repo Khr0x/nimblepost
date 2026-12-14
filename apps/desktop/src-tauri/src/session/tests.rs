@@ -520,7 +520,7 @@ async fn defaults_editor_revisions_creation_privacy_and_runtime_inheritance() {
         .await
         .unwrap();
     let context = session
-        .read_variable_context(Some("users/list.yml"), None, None)
+        .read_variable_context(Some("users/list.yml"), None, None, None)
         .await
         .unwrap();
     assert!(context.iter().any(|row| row.name == "token"
@@ -614,7 +614,7 @@ async fn variable_context_uses_inherited_scopes_without_secrets_or_snapshot_chan
     let session = Session::default();
     assert!(
         session
-            .read_variable_context(None, None, None)
+            .read_variable_context(None, None, None, None)
             .await
             .unwrap()
             .is_empty()
@@ -637,7 +637,7 @@ async fn variable_context_uses_inherited_scopes_without_secrets_or_snapshot_chan
     std::fs::write(root.join("environments/local.yml"), "name: local\nvariables: [{name: shared, value: environment}, {name: token, secret: true, type: string}, {name: disabled, value: ignored, disabled: true}]\n").unwrap();
     let draft = session.read_request("users/request.yml").await.unwrap();
     let rows = session
-        .read_variable_context(Some("users/request.yml"), Some("local"), None)
+        .read_variable_context(Some("users/request.yml"), None, Some("local"), None)
         .await
         .unwrap();
     let shared = rows.iter().find(|row| row.name == "shared").unwrap();
@@ -660,7 +660,7 @@ async fn variable_context_uses_inherited_scopes_without_secrets_or_snapshot_chan
     assert!(!rows.iter().any(|row| row.name == "disabled"));
     assert!(session.draft(draft.revision, &[]).is_ok());
     let folder = session
-        .read_variable_context(Some("users/request.yml"), None, None)
+        .read_variable_context(Some("users/request.yml"), None, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -672,13 +672,13 @@ async fn variable_context_uses_inherited_scopes_without_secrets_or_snapshot_chan
         "folder"
     );
     let untitled = session
-        .read_variable_context(None, Some("local"), None)
+        .read_variable_context(None, None, Some("local"), None)
         .await
         .unwrap();
     assert!(!untitled.iter().any(|row| row.name == "service"));
     assert!(
         session
-            .read_variable_context(Some("../escape.yml"), None, None)
+            .read_variable_context(Some("../escape.yml"), None, None, None)
             .await
             .is_err()
     );
@@ -1110,7 +1110,7 @@ async fn renames_and_removes_workspaces_without_touching_collection_files() {
         .await
         .unwrap();
     let empty = restored.remove_workspace(team).await.unwrap();
-    assert_eq!(empty.active_workspace_id, 1);
+    assert!(empty.active_workspace_id > team);
     assert_eq!(empty.workspaces[0].name, "My Workspace");
     assert!(empty.collections.is_empty());
     assert!(empty.active_collection.is_none());
@@ -2112,6 +2112,7 @@ async fn saves_drafts_with_conflict_detection_and_never_persists_supplied_secret
             secrets: BTreeMap::from([("token".into(), "supplied-secret-token".into())]),
             document: None,
             approved_origin: None,
+            draft_location: None,
         })
         .await
         .unwrap();
@@ -2931,7 +2932,7 @@ async fn dotenv_environment_reloads_for_send_and_keeps_values_private() {
         ..Default::default()
     };
     let metadata = session
-        .read_variable_context(Some("request.yml"), None, Some(attached.id))
+        .read_variable_context(Some("request.yml"), None, None, Some(attached.id))
         .await
         .unwrap();
     assert!(metadata.iter().any(|row| row.name == "TOKEN"
@@ -3105,4 +3106,78 @@ async fn dotenv_selection_recovers_only_an_attached_path_after_restart() {
             .unwrap()
             .contains("attached .env file is unavailable")
     );
+}
+
+#[tokio::test]
+async fn agent_proposals_use_folder_defaults_for_sources_preview_and_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::default();
+    let root = PathBuf::from(
+        session
+            .create_collection(dir.path().into(), "API".into(), "api".into(), true)
+            .await
+            .unwrap()
+            .root,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let folder = root.join("qa");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(root.join("opencollection.yml"), "opencollection: '1.0.0'\ninfo: {name: API}\nrequest:\n  variables: [{name: baseUrl, value: 'http://127.0.0.1:1'}]\n").unwrap();
+    std::fs::write(folder.join("folder.yml"), format!("info: {{name: QA, type: folder}}\nrequest:\n  variables: [{{name: baseUrl, value: '{base}'}}]\n  headers: [{{name: X-Test, value: folder}}]\n")).unwrap();
+    let input = || {
+        serde_json::from_value::<SendInput>(serde_json::json!({
+            "path": "Untitled", "method": "GET", "url": "{{baseUrl}}/orders", "baseUrl": "",
+            "draftLocation": {"root": root, "folder": "qa"},
+            "document": {
+                "info": {"name": "Orders", "type": "http"},
+                "http": {"method": "GET", "url": "{{baseUrl}}/orders"}
+            }
+        }))
+        .unwrap()
+    };
+    let location = input().draft_location.unwrap();
+    let sources = session
+        .read_request_sources(None, Some(&location))
+        .await
+        .unwrap();
+    assert_eq!(
+        Path::new(&sources.last().unwrap().path),
+        Path::new("qa/folder.yml")
+    );
+    let variables = session
+        .read_variable_context(None, Some(&location), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        variables
+            .iter()
+            .find(|row| row.name == "baseUrl")
+            .unwrap()
+            .scope,
+        "folder"
+    );
+    let preview = session.resolve_request(input()).await.unwrap();
+    assert_eq!(preview.origin.as_deref(), Some(base.as_str()));
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let text = String::from_utf8(request).unwrap().to_ascii_lowercase();
+        assert!(text.starts_with("get /orders ") && text.contains("x-test: folder"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    assert_eq!(session.send(input()).await.unwrap().status, 200);
+    server.await.unwrap();
+    let mut wrong_root = input();
+    wrong_root.draft_location.as_mut().unwrap().root = None;
+    assert!(session.resolve_request(wrong_root).await.is_err());
+    std::fs::rename(&folder, root.join("other")).unwrap();
+    assert!(session.resolve_request(input()).await.is_err());
+    assert!(session.send(input()).await.is_err());
 }
