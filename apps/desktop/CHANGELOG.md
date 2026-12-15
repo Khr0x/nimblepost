@@ -1,5 +1,14 @@
 # @nimblepost/desktop
 
+## 0.2.0-alpha.13
+
+### Minor Changes
+
+- 414eaf5: Add a sequential collection runner to the CLI. Run a whole collection or folder in order with iterations, configurable delays, fail-fast and Ctrl+C cancellation using `nimblepost run-collection`. The existing single-request `run` command keeps its behavior and exit codes.
+- 739bbbc: Add the Collection Runner to Desktop: run a saved collection or folder with iterations or a CSV/JSON dataset, ordered environment matrices, bounded concurrency, retries and fail-fast. The dialog preserves tabs and drafts, reports live bounded progress, checks saved inputs again before sending, supports cancellation during preparation, requests and waits, requires explicit protected origins and per-run script consent, and keeps the eight most recent results in memory.
+- d25be62: Extend the CLI collection runner with CSV/JSON datasets, repeatable environment matrices, bounded concurrency and explicit retries. Datasets and environment values are isolated per execution and never echoed in results; mutations are not retried unless `--retry-mutations` is supplied.
+- b10d76c: Add deterministic JSON, JUnit XML and HTML reports to `nimblepost run-collection` via repeatable `--report FORMAT:PATH`, with escaped output and no runtime secrets or dataset values. Package the standalone headless CLI with licenses and checksums, verify it without display/WebView dependencies, and document a CI example. Reject conflicting report destinations before sending requests, reuse each format across files, and keep wide HTML tables scrollable on mobile.
+
 ## 0.2.0-alpha.12
 
 ### Patch Changes
