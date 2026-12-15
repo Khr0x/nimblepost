@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ExecutionContext {
     pub overrides: BTreeMap<String, String>,
     pub secrets: BTreeMap<String, String>,

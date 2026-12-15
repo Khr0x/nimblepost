@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -107,6 +107,36 @@ pub async fn run_request_with_history(
     reclaimable: bool,
     history_url: Option<&mut Option<String>>,
 ) -> Result<HttpResponse<ResponseBody>> {
+    let approved_origins = approved_origin.map(|origin| BTreeSet::from([origin.to_owned()]));
+    let outcome = execute_with_hooks(
+        loaded,
+        context,
+        allow_scripts,
+        approved_origins.as_ref(),
+        cancel,
+        reclaimable,
+        history_url,
+    )
+    .await?;
+    outcome.post_response?;
+    Ok(outcome.response)
+}
+
+// A hook failure after HTTP completion must not erase already evaluated checks.
+pub(crate) struct RequestOutcome {
+    pub response: HttpResponse<ResponseBody>,
+    pub post_response: Result<()>,
+}
+
+pub(crate) async fn execute_with_hooks(
+    loaded: &LoadedRequest,
+    context: &ExecutionContext,
+    allow_scripts: bool,
+    approved_origins: Option<&BTreeSet<String>>,
+    cancel: &CancellationToken,
+    reclaimable: bool,
+    history_url: Option<&mut Option<String>>,
+) -> Result<RequestOutcome> {
     validate_http(loaded, allow_scripts, true)?;
     let path = loaded.request.path();
     let mut checks = Vec::new();
@@ -165,7 +195,7 @@ pub async fn run_request_with_history(
     let variables = Variables::new(loaded, context)?;
     let variables = apply_hooks(path, variables, before, None, cancel).await?;
     let prepared = prepare_http(loaded, &variables)?;
-    if approved_origin.is_some_and(|approved| prepared.origin() != approved) {
+    if approved_origins.is_some_and(|approved| !approved.contains(&prepared.origin())) {
         return Err(loaded.request.error(
             "http.url",
             "The protected destination changed before sending. Check the URL or request script.",
@@ -178,26 +208,33 @@ pub async fn run_request_with_history(
     let mut response = execute_with_buffer(prepared, cancel, reclaimable).await?;
     let elapsed = started.elapsed().as_millis() as u64;
     response.assertions = evaluate(&checks, &response, elapsed);
-    if after.is_empty() && tests.is_empty() {
-        return Ok(response);
+    let post_response = async {
+        if after.is_empty() && tests.is_empty() {
+            return Ok(());
+        }
+        let summary = json!({
+            "status":response.status, "bodyBytes":response.body.len(), "elapsedMs":elapsed
+        });
+        let variables = apply_hooks(path, variables, after, Some(summary.clone()), cancel).await?;
+        if !tests.is_empty() {
+            let input = test_response(
+                &response,
+                summary,
+                context.secrets.is_empty()
+                    && !variables.has_private_values()
+                    && sensitive_fields(loaded).next().is_none(),
+            );
+            response
+                .assertions
+                .extend(run_tests(path, variables, tests, input, cancel).await?);
+        }
+        Ok(())
     }
-    let summary = json!({
-        "status":response.status, "bodyBytes":response.body.len(), "elapsedMs":elapsed
-    });
-    let variables = apply_hooks(path, variables, after, Some(summary.clone()), cancel).await?;
-    if !tests.is_empty() {
-        let input = test_response(
-            &response,
-            summary,
-            context.secrets.is_empty()
-                && !variables.has_private_values()
-                && sensitive_fields(loaded).next().is_none(),
-        );
-        response
-            .assertions
-            .extend(run_tests(path, variables, tests, input, cancel).await?);
-    }
-    Ok(response)
+    .await;
+    Ok(RequestOutcome {
+        response,
+        post_response,
+    })
 }
 
 fn test_response(response: &HttpResponse<ResponseBody>, mut summary: Value, public: bool) -> Value {

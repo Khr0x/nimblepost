@@ -118,12 +118,19 @@ pub(crate) fn check_capacity(root: &Path, adding: EntryKind) -> Result<()> {
 
 /// Index filenames lazily; request YAML is parsed only when selected.
 pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex> {
+    Ok(index_with_bundle(root).await?.0)
+}
+
+/// Bundled paths identify positions, so the runner needs the exact indexed document.
+pub(crate) async fn index_with_bundle(
+    root: impl AsRef<Path>,
+) -> Result<(CollectionIndex, Option<Document>)> {
     let root = tokio::fs::canonicalize(root.as_ref())
         .await
         .map_err(|e| Error::io(root.as_ref(), e))?;
     let collection = read_collection(&root).await?;
     if collection.value()["bundled"] == true {
-        return bundled::index(root, &collection);
+        return Ok((bundled::index(root, &collection)?, Some(collection)));
     }
     let mut requests = Vec::new();
     let mut directories = Vec::new();
@@ -208,25 +215,36 @@ pub async fn collection_index(root: impl AsRef<Path>) -> Result<CollectionIndex>
     }
     requests.sort();
     directories.sort();
-    Ok(CollectionIndex {
-        name: collection.value["info"]["name"].as_str().unwrap().into(),
-        root,
-        requests,
-        folders: directories,
-        folder_names,
-        environments: environments.into_iter().collect(),
-        environment_colors,
-        bundled: false,
-    })
+    Ok((
+        CollectionIndex {
+            name: collection.value["info"]["name"].as_str().unwrap().into(),
+            root,
+            requests,
+            folders: directories,
+            folder_names,
+            environments: environments.into_iter().collect(),
+            environment_colors,
+            bundled: false,
+        },
+        None,
+    ))
 }
 
 fn relative_path(root: &Path, path: &Path) -> Result<String> {
-    Ok(path
+    let relative = path
         .strip_prefix(root)
         .unwrap()
         .to_str()
-        .ok_or_else(|| Error::config(path, "path", "A UTF-8 path is required"))?
-        .replace('\\', "/"))
+        .ok_or_else(|| Error::config(path, "path", "A UTF-8 path is required"))?;
+    // On Unix a literal backslash is a filename character, not a separator.
+    if !cfg!(windows) && relative.contains('\\') {
+        return Err(Error::config(
+            path,
+            "path",
+            "Literal backslashes in collection paths are unsupported",
+        ));
+    }
+    Ok(relative.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 pub fn skip_folder_entry(name: &str) -> bool {

@@ -232,6 +232,14 @@ fn environment_names(collection: &Document) -> Result<BTreeSet<String>> {
 }
 
 pub(crate) fn environment(collection: &Document, name: &str) -> Result<Document> {
+    environment_with_source(collection, name, Arc::from(collection.original()))
+}
+
+fn environment_with_source(
+    collection: &Document,
+    name: &str,
+    source: Arc<str>,
+) -> Result<Document> {
     environment_names(collection)?;
     let (index, node) = collection.value()["config"]["environments"]
         .as_array()
@@ -251,7 +259,7 @@ pub(crate) fn environment(collection: &Document, name: &str) -> Result<Document>
         &logical,
         node,
         Target::Environment(index),
-        Arc::from(collection.original()),
+        source,
     )
 }
 
@@ -477,25 +485,76 @@ pub(crate) fn load(
     path: &Path,
     environment_name: Option<&str>,
 ) -> Result<LoadedRequest> {
+    let mut loaded = load_item(
+        &collection,
+        path,
+        environment_name,
+        Arc::from(collection.original()),
+    )?;
+    loaded.defaults.insert(0, collection);
+    Ok(loaded)
+}
+
+/// Keep positional paths tied to the indexed YAML. Only the inherited defaults
+/// are cloned per request, never the entire items tree or the YAML source.
+pub(crate) struct RunBundle {
+    collection: Document,
+    source: Arc<str>,
+    defaults: Document,
+}
+
+impl RunBundle {
+    pub(crate) fn new(collection: Document) -> Result<Self> {
+        let defaults = Document::from_generated_value(
+            collection.path().to_owned(),
+            &serde_json::json!({
+                "request": collection.value()["request"],
+                "extensions": collection.value()["extensions"],
+            }),
+        )?;
+        let source = Arc::from(collection.original());
+        Ok(Self {
+            collection,
+            source,
+            defaults,
+        })
+    }
+
+    pub(crate) fn load(&self, path: &Path, environment: Option<&str>) -> Result<LoadedRequest> {
+        let mut loaded = load_item(&self.collection, path, environment, self.source.clone())?;
+        loaded.defaults.insert(0, self.defaults.clone());
+        Ok(loaded)
+    }
+
+    pub(crate) fn validate_environment(&self, name: &str) -> Result<()> {
+        environment_with_source(&self.collection, name, self.source.clone()).map(|_| ())
+    }
+}
+
+fn load_item(
+    collection: &Document,
+    path: &Path,
+    environment_name: Option<&str>,
+    source: Arc<str>,
+) -> Result<LoadedRequest> {
     let indices = positions(path)
         .ok_or_else(|| Error::config(path, "items", "Invalid bundled request path"))?;
-    let (value, folders) = item(&collection, path, &indices)?;
+    let (value, folders) = item(collection, path, &indices)?;
     let request = projection(
-        &collection,
+        collection,
         path,
         value,
         Target::Item(indices),
-        Arc::from(collection.original()),
+        source.clone(),
     )?;
     let environment = environment_name
-        .map(|name| environment(&collection, name))
+        .map(|name| environment_with_source(collection, name, source))
         .transpose()?;
     let mut defaults = vec![];
     for folder in folders {
         let values = serde_json::json!({"info":folder["info"],"request":folder["request"]});
         defaults.push(Document::from_yaml(collection.path(), values.to_string())?);
     }
-    defaults.insert(0, collection);
     Ok(LoadedRequest {
         request,
         defaults,

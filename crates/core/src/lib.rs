@@ -10,12 +10,14 @@ mod collection_base;
 mod collection_import;
 mod credentials;
 mod curl_import;
+mod dataset;
 mod environment;
 mod error;
 mod history;
 mod http;
 mod json;
 mod response_body;
+mod runner;
 mod scripts;
 mod storage;
 mod workspace;
@@ -47,6 +49,13 @@ pub use http::{
     resolve_request,
 };
 pub use response_body::ResponseBody;
+pub use runner::{
+    CheckedRun, MAX_RUN_CONCURRENCY, MAX_RUN_DELAY_MS, MAX_RUN_ENVIRONMENTS, MAX_RUN_ITERATIONS,
+    MAX_RUN_RETRIES, RunExecution, RunOptions, RunOriginPolicy, RunPlan, RunPlanPreview,
+    RunProgress, RunRequestResult, RunRequestStatus, RunResult, RunRevision, RunStatus,
+    plan_collection_run, prepare_checked_run, preview_collection_run, run_collection,
+    run_collection_with_progress,
+};
 pub use scripts::{
     run_request, run_request_with_history, run_request_with_origin,
     run_request_with_reclaimable_body,
