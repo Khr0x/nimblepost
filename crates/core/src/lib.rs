@@ -16,6 +16,7 @@ mod error;
 mod history;
 mod http;
 mod json;
+mod report;
 mod response_body;
 mod runner;
 mod scripts;
@@ -47,6 +48,9 @@ pub use history::{DEFAULT_HISTORY_LIMIT, History, HistoryEntry, MAX_HISTORY_LIMI
 pub use http::{
     HttpResponse, PreparedRequest, RequestResolution, ResponseHeader, execute, prepare,
     resolve_request,
+};
+pub use report::{
+    ReportFormat, render_html_report, render_json_report, render_junit_report, render_report,
 };
 pub use response_body::ResponseBody;
 pub use runner::{

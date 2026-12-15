@@ -21,3 +21,9 @@ url = "2"
 serde.workspace = true
 tempfile.workspace = true
 jsonschema.workspace = true
+
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1"

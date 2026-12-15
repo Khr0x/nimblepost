@@ -63,6 +63,7 @@ cargo run -p nimblepost-cli -- run-collection examples/basic-http --env local
 cargo run -p nimblepost-cli -- run-collection examples/basic-http --folder users --env local --iterations 2 --delay 100 --fail-fast
 cargo run -p nimblepost-cli -- run-collection examples/basic-http --env dev --env qa --data users.csv --concurrency 4
 cargo run -p nimblepost-cli -- run-collection examples/basic-http --retries 2 --retry-delay 250
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --env local --report json:report.json --report junit:junit.xml --report html:report.html
 ```
 
 `run-collection` accepts `--folder`, `--env`, `--var`, `--secret-env`, and
@@ -81,6 +82,7 @@ cargo run -p nimblepost-cli -- run-collection examples/basic-http --retries 2 --
 | `--retries N` | Extra attempts for retryable failures. Default `0`; accepted range `0`–`10`. |
 | `--retry-delay MS` | Wait between retry attempts. Default `0`; accepted range `0`–`3600000`. Ctrl+C interrupts the wait. |
 | `--retry-mutations` | Permit retries for non-safe methods (`POST`, `PUT`, `PATCH`, `DELETE` and custom methods). Without it only the exact uppercase methods `GET`, `HEAD`, `OPTIONS` and `TRACE` are retried. |
+| `--report FORMAT:PATH` | Write a report after the run. Repeat it for `json`, `junit` and/or `html`; format names are case-insensitive and each destination path must be unique. See [Reports for CI](#reports-for-ci). |
 | `--allow-scripts` | Opt in to inline JavaScript hooks and tests for this run. |
 
 ### Order, context and matrices
@@ -119,7 +121,7 @@ and 10,000 rows (256 columns maximum):
 
 Invalid datasets fail before any request is sent, with a fixed message on
 stderr that never copies values, rows or file content (exit code `1`).
-Dataset values are never written to YAML, history, recovery or stdout.
+Dataset values are never written to YAML, history, recovery, reports or stdout.
 
 ### Concurrency, cancellation and retries
 
@@ -197,21 +199,82 @@ already evaluated. Optional top-level fields `concurrency`, `retries`,
 planned number of tasks; `executed` is the number recorded in `results`.
 Results never include response bodies, headers, resolved URLs, runtime secret
 values or dataset values. This CLI does not write YAML, history or recovery
-files.
+files; report files are written only to the explicit `--report` destinations.
 
 Runner exit codes:
 
 | Code | Meaning |
 | --- | --- |
 | `0` | All planned executions completed and every enabled check passed, including HTTP 4xx/5xx responses. |
-| `1` | Configuration/selection/dataset/environment/plan error before execution (reported on stderr, no JSON on stdout) or at least one request result is `error` during execution (JSON is printed). |
-| `2` | Invalid CLI arguments or option values, including `--iterations` with `--data`. |
+| `1` | Configuration/selection/dataset/environment/plan error before execution (reported on stderr, no JSON on stdout), at least one request result is `error` during execution (JSON is printed), or a report cannot be written (JSON is still printed; cancellation keeps `130`). |
+| `2` | Invalid CLI arguments or option values, including `--iterations` with `--data` and malformed/empty/duplicate `--report` targets. |
 | `3` | At least one request result is `failed` (assertion/test failure) with no request execution errors; JSON is printed. |
 | `130` | Cancelled with Ctrl+C; in-flight requests or pauses stop promptly and the cancelled JSON result is printed. |
 
 After a run starts, cancellation takes precedence over execution errors, which
 take precedence over failed checks, which take precedence over success.
 Cancellation cannot undo effects already sent to a server.
+
+### Reports for CI
+
+`run-collection` can write reproducible JSON, JUnit XML and HTML reports from
+the same `RunResult` printed to stdout. Reports contain only runner metadata,
+redacted errors and assertion check results; response bodies, headers, resolved
+URLs, runtime secret values and dataset values are never included. Reports are
+deterministic: no timestamps or random identifiers are added.
+
+```sh
+mkdir -p reports
+nimblepost run-collection ./api --env ci \
+  --secret-env token=API_TOKEN \
+  --report json:reports/result.json \
+  --report junit:reports/junit.xml \
+  --report html:reports/report.html
+```
+
+`--report FORMAT:PATH` is repeatable. `FORMAT` is `json`, `junit` or `html`
+(case-insensitive) and `PATH` must be non-empty and unique among the report
+targets. A malformed option, unknown format, empty path or duplicate
+destination exits with code `2` before sending requests. The CLI resolves parent
+directories and checks existing file identities, including hard links. On
+macOS and Windows it conservatively treats case variants as duplicates. It
+also rejects the dataset, collection YAML paths, final symlinks and special
+files (including stdout and named pipes) as destinations before execution.
+
+- **JSON** is the same camelCase `RunResult` schema as stdout, pretty-printed
+  with a trailing newline. Its optional fields (`environment`, `attempts`,
+  `concurrency`, `retries`, `retryDelayMs`, `environments`) follow the runner
+  rules above.
+- **JUnit XML** uses a `<testsuites name="NimblePost">` root and one
+  `<testsuite name="NimblePost">`. Each executed result is one `<testcase>` with
+  its relative path as `classname` and a deterministic name containing the
+  display name (or path), iteration and optional environment. `tests` counts
+  executed results, `failures` counts `failed`, `errors` counts `error`,
+  `skipped` counts `cancelled`, and `time` sums elapsed milliseconds as seconds
+  with three decimals. Failed checks emit `<failure type="AssertionFailure">`,
+  execution errors emit `<error type="ExecutionError">`, and cancelled results
+  emit `<skipped message="Run cancelled"/>`. Available assertion details are
+  included as escaped text/system-out. Unstarted tasks omitted by fail-fast or
+  cancellation are not fabricated as test cases; `planned` remains in JSON and
+  HTML. All text and attributes are XML-escaped (including quotes and
+  apostrophes) and invalid XML 1.0 control characters become U+FFFD.
+- **HTML** is a self-contained English document with inline CSS, no JavaScript
+  or external resources, and a content security policy of
+  `default-src 'none'; style-src 'unsafe-inline'`. It shows the summary,
+  configuration, exit-relevant totals and a results table with checks and
+  errors. Every dynamic value is HTML-escaped; NUL and other control characters
+  are replaced by U+FFFD. Failed or errored checks are expanded by default.
+
+Each requested format is rendered once in memory and shared across its
+destinations. Reports are written in argument order for every started run,
+including failed, cancelled and execution-error runs. Each file is staged in
+its destination directory, checked again and published by renaming it. An
+existing writable report is replaced. Separate destinations are independent.
+Parent directories are not created automatically. If a report cannot be
+written, stderr reports the failure, stdout still contains the runner JSON and
+the exit code becomes `1` unless the run was cancelled (which keeps precedence
+with `130`). Report writing does not change checks/error/cancellation
+precedence otherwise. `run` (single request) does not support reports.
 
 ## Connect an MCP client
 

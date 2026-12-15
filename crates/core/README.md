@@ -138,6 +138,55 @@ runtime secrets and dataset values are never included. It does not write files,
 history, or recovery data. CLI exit codes and JSON fields are documented in
 [the CLI guide](../../bins/cli/README.md).
 
+## Report rendering
+
+`report.rs` renders deterministic CI reports directly from a completed
+`RunResult` without touching the filesystem, network or environment:
+
+```rust,no_run
+use nimblepost_core::{ReportFormat, render_report};
+
+# fn example(result: &nimblepost_core::RunResult) {
+let junit = render_report(result, ReportFormat::Junit);
+let html = render_report(result, ReportFormat::Html);
+let json = render_report(result, ReportFormat::Json);
+# let _ = (junit, html, json);
+# }
+```
+
+`ReportFormat` has `Json`, `Junit` and `Html` variants with case-insensitive
+`parse` and canonical `as_str`. The individual functions
+`render_json_report`, `render_junit_report` and `render_html_report` are also
+exported. Every renderer ends with a newline and is deterministic (no
+timestamps or random identifiers).
+
+- **JSON** is the canonical pretty-printed `RunResult` JSON (the same camelCase
+  schema printed by the CLI), without adding timestamps or extra wrapper fields.
+- **JUnit XML** is UTF-8 XML 1.0 with a `<testsuites name="NimblePost">` root and
+  one `<testsuite>`. Each executed `RunRequestResult` is a `<testcase>` using
+  its path as `classname` and a deterministic name with display name/path,
+  iteration and optional environment. `tests` counts executed results,
+  `failures` counts `failed`, `errors` counts `error`, `skipped` counts
+  `cancelled`, and `time` sums `elapsed_ms` as seconds with three decimals.
+  Failed results contain `<failure type="AssertionFailure">`, execution errors
+  contain `<error type="ExecutionError">`, cancelled results contain
+  `<skipped message="Run cancelled"/>`, and assertion details appear in escaped
+  failure/error text or `<system-out>`. XML text and attributes escape `&`,
+  `<`, `>`, `"` and `'`; invalid XML 1.0 characters become U+FFFD. Unexecuted
+  planned tasks are not synthesized as test cases.
+- **HTML** is a self-contained HTML5 document with inline CSS, no JavaScript or
+  external resources, and CSP `default-src 'none'; style-src 'unsafe-inline'`.
+  It renders the run summary, configuration and results table with checks and
+  errors. The results table scrolls horizontally inside a keyboard-focusable
+  region on narrow screens. Every dynamic value is escaped for HTML (`&`, `<`, `>`, `"`, `'`),
+  and NUL/control characters become U+FFFD.
+
+Reports contain only data already present in `RunResult`, so response bodies,
+headers, resolved URLs, runtime secrets and dataset values are excluded by
+construction. They never write files; the CLI adapter handles `--report`
+destinations and write errors. Limits and the CLI contract are documented in
+[the CLI guide](../../bins/cli/README.md#reports-for-ci).
+
 `load_defaults(root, folder)` reads the scope and its ancestors without writing,
 even if `folder.yml` is absent. `Document::edited` supports collection and folder
 headers, auth, and variables. `create_folder_defaults` creates missing metadata

@@ -1,7 +1,8 @@
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use nimblepost_cli::{
-    mcp, parse_concurrency, parse_delay, parse_iterations, parse_retries, parse_variable,
+    ReportPlan, ReportTarget, mcp, parse_concurrency, parse_delay, parse_iterations, parse_report,
+    parse_retries, parse_variable,
 };
 use nimblepost_core::{
     CancellationToken, Document, Error, ExecutionContext, LoadedRequest, RunOptions, RunStatus,
@@ -91,11 +92,15 @@ enum Command {
         /// Allow retries for non-safe methods such as POST, PUT, PATCH or DELETE.
         #[arg(long)]
         retry_mutations: bool,
+        /// Write a report after the run; repeat for json, junit or html destinations.
+        #[arg(long = "report", value_name = "FORMAT:PATH", value_parser = parse_report)]
+        report: Vec<ReportTarget>,
     },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
+    InvalidArguments,
     Passed,
     ChecksFailed,
     ExecutionFailed,
@@ -115,6 +120,7 @@ async fn main() -> ExitCode {
         };
     }
     match run(command).await {
+        Ok(Outcome::InvalidArguments) => ExitCode::from(2),
         Ok(Outcome::Passed) => ExitCode::SUCCESS,
         Ok(Outcome::ChecksFailed) => ExitCode::from(3),
         Ok(Outcome::ExecutionFailed) => ExitCode::from(1),
@@ -227,7 +233,15 @@ async fn run(command: Command) -> nimblepost_core::Result<Outcome> {
             retries,
             retry_delay,
             retry_mutations,
+            report,
         } => {
+            let reports = match ReportPlan::prepare(&report, Some(&collection), data.as_deref()) {
+                Ok(plan) => plan,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return Ok(Outcome::InvalidArguments);
+                }
+            };
             let context = build_context(&collection, variables, secret_environment)?;
             let options = RunOptions {
                 folder,
@@ -257,6 +271,7 @@ async fn run(command: Command) -> nimblepost_core::Result<Outcome> {
                     future.as_mut().await?
                 }
             };
+            let reports_written = reports.write(&result);
             // Avoid allocating a second copy of the full run in JSON form.
             let mut output = BufWriter::new(io::stdout().lock());
             if serde_json::to_writer_pretty(&mut output, &result).is_err()
@@ -265,12 +280,17 @@ async fn run(command: Command) -> nimblepost_core::Result<Outcome> {
                 eprintln!("Could not write the collection result");
                 return Ok(Outcome::ExecutionFailed);
             }
-            Ok(match result.status {
+            let outcome = match result.status {
                 RunStatus::Passed => Outcome::Passed,
                 RunStatus::Cancelled => Outcome::Cancelled,
                 RunStatus::Failed if result.errors > 0 => Outcome::ExecutionFailed,
                 RunStatus::Failed => Outcome::ChecksFailed,
-            })
+            };
+            if !reports_written && outcome != Outcome::Cancelled {
+                Ok(Outcome::ExecutionFailed)
+            } else {
+                Ok(outcome)
+            }
         }
     }
 }
