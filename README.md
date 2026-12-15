@@ -124,6 +124,7 @@ The **Sources** tab shows which YAML file defines each inherited or local value.
 - Use **Appearance** to set Light, Dark, or System mode and choose the Nimble,
   Ocean, or Violet palette. Resize the sidebar and response panel.
 - Execute a saved request, collection, or folder from the CLI using the same Rust engine. The collection runner supports ordered iterations, CSV/JSON datasets, environment matrices, bounded concurrency, explicit retries, delays, fail-fast, Ctrl+C cancellation and deterministic JSON/JUnit/HTML CI reports. The standalone CLI runs headless without a WebView.
+- Run a saved collection or folder from Desktop with **Run collection** / **Run folder**: configure scope, datasets, ordered environments, concurrency and retries, follow live progress, cancel, and review the final summary without disturbing open tabs or drafts. Protected destination approvals and explicit per-run script consent apply to batches; so do Core's limits and isolated per-execution contexts.
 - Connect Codex, Claude Code or OpenCode from **Workspace → Connect agent**. The desktop installer includes the local MCP server. Choose Codex permissions when connecting, including running requests against current and future APIs. Connect directly or copy the setup command. [MCP setup and tools](bins/cli/README.md#connect-an-mcp-client).
 
 ## Your data stays local
@@ -338,7 +339,9 @@ package acceptance or performance on every platform.
   a clean working tree and index. Fetch and Push leave local changes in place.
   Use your Git tools to manage remotes, resolve divergence, sign commits, run
   hooks, or work with Git LFS files.
-- Reports cover the collection runner (`run-collection`), not the
+- Runner retry backoff strategies and per-request result detail/export in
+  Desktop are not yet available (NP-112). Desktop runner history is not
+  persisted. Reports cover the collection runner (`run-collection`), not the
   single-request `run` command. GraphQL, gRPC and WebSocket support are planned.
 
 ## Repository layout

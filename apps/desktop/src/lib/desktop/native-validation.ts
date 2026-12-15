@@ -188,6 +188,15 @@ export async function validateNative(state: { error: string; requests: number; t
     const workspace = await api.refreshCollections();
     if (workspace.warning || workspace.watchWarning) throw new Error(workspace.warning || workspace.watchWarning!);
     checks.push('collection-refresh');
+    const runPlan = await api.prepareCollectionRun({
+      root: example.root, folder: null, iterations: 1, datasetId: null, environments: ['local'],
+      secrets: { local: { token: 'preview-only' } }, delayMs: 0, failFast: false, concurrency: 1, retries: 0, retryDelayMs: 0,
+      retryMutations: false, allowScripts: false, protectedEnvironments: [], approvedOrigins: {},
+    });
+    if (!runPlan.planId || runPlan.planned !== example.requests.length || runPlan.requests.length !== example.requests.length) {
+      throw new Error('Collection runner plan mismatch');
+    }
+    checks.push('collection-runner-plan');
     await emit('native-validation-smoke', { checks, error: '' });
   } catch (error) {
     await emit('native-validation-smoke', { checks, error: String(error) });

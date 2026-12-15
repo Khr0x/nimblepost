@@ -44,7 +44,7 @@
   import * as Select from '$lib/components/ui/select';
   import * as ContextMenu from '$lib/components/ui/context-menu';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, Inbox, LoaderCircle, LockKeyhole, Monitor, Moon, Palette, Pencil, Plug, Plus, RotateCcw, Save, Send, Settings2, Shield, Sun, Trash2, X } from '@lucide/svelte';
+  import { Check, ChevronDown, ClipboardPaste, Copy, Ellipsis, FileInput, Folder, FolderOpen, FolderPlus, GitCompareArrows, History, House, Inbox, LoaderCircle, LockKeyhole, Monitor, Moon, Palette, Pencil, Play, Plug, Plus, RotateCcw, Save, Send, Settings2, Shield, Sun, Trash2, X } from '@lucide/svelte';
 
   let { initialAppearance, systemTheme }: { initialAppearance: Appearance; systemTheme: MediaQueryList } = $props();
   let appearance = $state(untrack(() => initialAppearance));
@@ -319,7 +319,12 @@
   type GitTab = { id: string; collection: Collection; repoRoot: string | null; filesVersion: number; operating: boolean; panel?: { cancel: () => Promise<void> } };
   let gitTabs = $state<GitTab[]>([]);
   const gitOperating = $derived(gitTabs.some(tab => tab.operating));
-  const workspaceBusy = $derived(busy || loading || gitOperating || defaultsTabs.some(tab => tab.pending));
+  let runnerRunning = $state(false);
+  let runnerTarget = $state<{ owner: Collection; folder: string | null; folderLabel: string | null } | null>(null);
+  let RunCollection = $state<typeof import('$lib/features/runner/RunCollection.svelte').default | null>(null);
+  let runReturnFocus: HTMLElement | null = null;
+  const approvedRunOrigins = new Map<string, Set<string>>();
+  const workspaceBusy = $derived(busy || loading || gitOperating || runnerRunning || defaultsTabs.some(tab => tab.pending));
   let nextGitTab = 0;
   let gitOpening = false;
   const draftLocation = $derived(untitled ? proposalLocation(requestTabs.find(item => item.id === activeRequestTab)) : undefined);
@@ -406,6 +411,7 @@
     const key = protectionKey(root, name);
     protections.set(key, enabled);
     approvedOrigins.delete(key);
+    approvedRunOrigins.delete(key);
     try {
       if (enabled) localStorage.setItem(key, 'true');
       else localStorage.removeItem(key);
@@ -611,7 +617,7 @@
   }
   async function refreshExternalCollections() {
     if (externalDisposed || closingWindow) return;
-    if (reviewingAgent || workspaceBusy || chunkLoading || creation || collectionImportFormat || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || deletingEnvironment || protectedSend || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
+    if (reviewingAgent || workspaceBusy || chunkLoading || creation || collectionImportFormat || runnerTarget || deletingRequest || deletingWorkspace || closingRequestTab !== null || addingEnvironment || deletingEnvironment || protectedSend || closingTool || clearingHistory || requestNameEdit !== null) { externalTimer = setTimeout(() => { void refreshExternalCollections(); }, 500); return; }
     if (!workspace) return;
     const roots = new Set(pendingExternalRoots); pendingExternalRoots.clear();
     const canSwitch = !workspaceEditorsDirty;
@@ -1318,6 +1324,41 @@
     } else await activateToolTab(tab.id);
   }
 
+  function getApprovedRunOrigins(root: string, name: string): string[] {
+    return [...(approvedRunOrigins.get(protectionKey(root, name)) ?? [])];
+  }
+  function approveRunOrigins(root: string, name: string, origins: string[]) {
+    const key = protectionKey(root, name);
+    const approved = approvedRunOrigins.get(key) ?? new Set<string>();
+    for (const origin of origins) if (origin) approved.add(origin);
+    approvedRunOrigins.set(key, approved);
+  }
+  async function openRunCollection(owner: Collection, folder: string | null = null, trigger?: HTMLElement | null) {
+    if (workspaceBusy || chunkLoading || runnerTarget) return;
+    if (owner.warning || owner.missing) { error = 'This collection is unavailable.'; return; }
+    runReturnFocus = rememberTreeFocus(trigger ?? menuInvoker);
+    runnerTarget = { owner, folder, folderLabel: folder ? folderLabel(folder, owner.folderNames) : null };
+    try {
+      RunCollection ??= (await import('$lib/features/runner/RunCollection.svelte')).default;
+    } catch (issue) {
+      runnerTarget = null;
+      runReturnFocus = null;
+      error = 'Collection runner could not be opened. Please retry.';
+      console.warn('Collection runner could not be loaded.', issue);
+      return;
+    }
+    await tick();
+  }
+  async function closeRunCollection() {
+    if (runnerRunning) return;
+    runnerTarget = null;
+    await tick();
+    if (pendingExternalRoots.size || pendingWorkspaceSelection || pendingRegistryRefresh) queueExternalRefresh();
+    const target = runReturnFocus;
+    runReturnFocus = null;
+    if (!await restoreTreeFocus(target)) (collectionActionsTrigger ?? workspaceMenuTrigger)?.focus();
+  }
+
   async function openGit(root: string) {
     const owner = workspace?.collections.find(item => item.root === root);
     if (!owner || owner.readOnly || owner.warning || workspaceBusy || chunkLoading) return;
@@ -1500,8 +1541,9 @@
     const owner = workspace?.collections.find(collection => collection.root === row.dataset.treeRoot);
     if (!owner) { event.preventDefault(); return; }
     const collectionRow = row.dataset.treeCollection === 'true' || !!owner.missing;
-    if ((owner.readOnly || owner.warning) && !collectionRow) { event.preventDefault(); return; }
-    menuRoot = owner.root; menuPath = row.dataset.treePath!; menuFolder = row.dataset.treeFolder === 'true'; menuCollection = collectionRow;
+    const folderRow = row.dataset.treeFolder === 'true';
+    if ((owner.readOnly || owner.warning) && !collectionRow && !folderRow) { event.preventDefault(); return; }
+    menuRoot = owner.root; menuPath = row.dataset.treePath!; menuFolder = folderRow; menuCollection = collectionRow;
   }
   async function restoreTreeFocus(target: HTMLElement | null) {
     const previous = target && treeFocusTargets.get(target);
@@ -2042,7 +2084,7 @@
   }
 
   function shortcut(e: KeyboardEvent) {
-    if (setup || reviewDraftsOpen || gitOperating || creation || collectionImportFormat || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
+    if (setup || reviewDraftsOpen || gitOperating || creation || collectionImportFormat || runnerTarget || addingEnvironment || deletingWorkspace || deletingRequest || manageWorkspacesOpen
       || closingRequestTab !== null || deletingEnvironment || protectedSend || closingTool || clearingHistory || settingsOpen) return;
     if (!(e.metaKey || e.ctrlKey)) return;
     if (e.key === 'Enter' && !activeToolId) { e.preventDefault(); void send(); }
@@ -2106,6 +2148,10 @@
               onCloseAutoFocus={(event) => { if (creation || collectionImportFormat || loading) event.preventDefault(); }}>
               <DropdownMenu.Item class="tree-menu-item" onSelect={() => beginCreate('collection', '', collectionActionsTrigger ?? undefined)}><FolderPlus size={14} aria-hidden="true" />New collection</DropdownMenu.Item>
               <DropdownMenu.Item class="tree-menu-item" onSelect={() => openCollectionFrom(collectionActionsTrigger)}><FolderOpen size={14} aria-hidden="true" />Open collection</DropdownMenu.Item>
+              {#if collection}
+                <DropdownMenu.Item class="tree-menu-item" disabled={workspaceBusy || !!collection.warning || collection.missing}
+                  onSelect={() => { if (collection) void openRunCollection(collection, null, collectionActionsTrigger); }}><Play size={14} aria-hidden="true" />Run collection</DropdownMenu.Item>
+              {/if}
               <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger class="tree-menu-item"><FileInput size={14} aria-hidden="true" />Import</DropdownMenu.SubTrigger>
                 <DropdownMenu.SubContent class="tree-menu motion-reduce:animate-none" sideOffset={6}>
@@ -2129,7 +2175,14 @@
             {#if menuMissing}
               <ContextMenu.Item class="tree-menu-item" onSelect={() => removeCollection(menuRoot)}><X size={14} aria-hidden="true" />Remove from workspace</ContextMenu.Item>
             {:else if menuCollection || menuFolder}
-              <ContextMenu.Item class="tree-menu-item" disabled={menuIsBundled} onSelect={() => openDefaults(menuRoot, menuPath)}><Settings2 size={14} aria-hidden="true" />Settings</ContextMenu.Item>
+              {@const runOwner = workspace?.collections.find(owner => owner.root === menuRoot)}
+              {#if runOwner}
+                <ContextMenu.Item class="tree-menu-item" disabled={workspaceBusy || !!runOwner.warning || runOwner.missing}
+                  onSelect={() => { void openRunCollection(runOwner, menuFolder ? menuPath : null, menuInvoker); }}>
+                  <Play size={14} aria-hidden="true" />{menuFolder ? 'Run folder' : 'Run collection'}
+                </ContextMenu.Item>
+              {/if}
+              <ContextMenu.Item class="tree-menu-item" disabled={menuIsBundled || (menuFolder && menuCannotCreate)} onSelect={() => openDefaults(menuRoot, menuPath)}><Settings2 size={14} aria-hidden="true" />Settings</ContextMenu.Item>
               <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => createIn(menuRoot, 'request', menuPath)}><Plus size={14} aria-hidden="true" />New request</ContextMenu.Item>
               <ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => createIn(menuRoot, 'folder', menuPath)}><FolderPlus size={14} aria-hidden="true" />New folder</ContextMenu.Item>
               {#if menuFolder}<ContextMenu.Item class="tree-menu-item" disabled={menuCannotCreate || menuIsBundled} onSelect={() => beginFolderRename(menuRoot, menuPath)}><Pencil size={14} aria-hidden="true" />Rename</ContextMenu.Item>{/if}
@@ -2642,6 +2695,16 @@
 {/if}
 
 {#if collectionImportFormat}<CollectionImport format={collectionImportFormat} onclose={closeCollectionImport} onimport={useCollectionImport} />{/if}
+
+{#if runnerTarget && RunCollection}
+  <RunCollection target={runnerTarget}
+    getSecrets={(name) => runnerTarget?.owner.root === collection?.root ? { ...(secretsByEnvironment.get(name) ?? {}) } : {}}
+    isProtected={(name) => !!runnerTarget && environmentProtected(name, runnerTarget.owner)}
+    getApprovedOrigins={(name) => runnerTarget ? getApprovedRunOrigins(runnerTarget.owner.root, name) : []}
+    approveOrigins={(name, origins) => { if (runnerTarget) approveRunOrigins(runnerTarget.owner.root, name, origins); }}
+    onrunningchange={(value) => { runnerRunning = value; }}
+    onclose={closeRunCollection} />
+{/if}
 
 {#if setup}<AgentSetup client={setup} trigger={workspaceMenuTrigger} onclose={() => { setup = null; }} />{/if}
 

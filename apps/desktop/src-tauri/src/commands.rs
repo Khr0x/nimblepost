@@ -1,14 +1,85 @@
 use crate::git;
 use crate::recovery::{RecoverySnapshot, RecoveryView};
 use crate::session::{
-    CollectionView, CreateRequestInput, DefaultsView, HistoryView, RelocatedRequest,
-    RenameRequestInput, RequestDeletion, RequestInspection, RequestSummary, RequestUpdate,
-    RequestView, ResponseMeta, SaveInput, SendInput, Session, WorkspaceRefresh, WorkspaceView,
+    CollectionView, CreateRequestInput, DefaultsView, DesktopRunPreview, HistoryView,
+    RelocatedRequest, RenameRequestInput, RequestDeletion, RequestInspection, RequestSummary,
+    RequestUpdate, RequestView, ResponseMeta, RunCollectionInput, RunDataset, RunSummary,
+    SaveInput, SendInput, Session, WorkspaceRefresh, WorkspaceView,
 };
-use nimblepost_core::CollectionBase;
+use nimblepost_core::{CollectionBase, RunProgress};
+use serde::Serialize;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunProgressEvent {
+    run_id: String,
+    progress: RunProgress,
+}
+
+#[tauri::command]
+pub(crate) async fn choose_run_dataset(
+    app: AppHandle,
+    session: State<'_, Session>,
+) -> Result<Option<RunDataset>, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a CSV or JSON dataset")
+        .add_filter("CSV or JSON dataset", &["csv", "json"])
+        .pick_file(move |file| {
+            let _ = sender.send(file);
+        });
+    let Some(file) = receiver
+        .await
+        .map_err(|_| "File picker closed unexpectedly")?
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|_| "Invalid dataset path")?;
+    session.authorize_run_dataset(path).await.map(Some)
+}
+
+#[tauri::command]
+pub(crate) async fn prepare_collection_run(
+    input: RunCollectionInput,
+    session: State<'_, Session>,
+) -> Result<DesktopRunPreview, String> {
+    session.prepare_collection_run(input).await
+}
+
+#[tauri::command]
+pub(crate) async fn run_collection(
+    app: AppHandle,
+    run_id: String,
+    plan_id: u32,
+    input: RunCollectionInput,
+    session: State<'_, Session>,
+) -> Result<RunSummary, String> {
+    let event_id = run_id.clone();
+    session
+        .run_collection(run_id, plan_id, input, move |progress| {
+            let _ = app.emit(
+                "collection-run-progress",
+                RunProgressEvent {
+                    run_id: event_id.clone(),
+                    progress,
+                },
+            );
+        })
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn cancel_collection_run(
+    run_id: String,
+    plan_id: Option<u32>,
+    session: State<'_, Session>,
+) -> bool {
+    session.cancel_collection_run(&run_id, plan_id)
+}
 
 #[tauri::command]
 pub(crate) async fn preview_curl_import(

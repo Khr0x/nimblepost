@@ -54,6 +54,47 @@ following command to compile just the executable.
 npm run desktop:build
 ```
 
+## Collection Runner
+
+Use **Run collection** or **Run folder** from the collection tree actions (including
+the collection header actions menu) to open the Collection Runner. It uses only
+saved files: opening and configuring the dialog sends no requests and runs no
+scripts, and open tabs, drafts and YAML remain untouched. The scope shows the
+collection, folder, included request paths (logical paths for bundled collections),
+planned tasks and the saved-files note. Starting a run rechecks the reviewed
+selection, settings, dataset and saved documents. If any changed, review the new
+plan and start again. A file replaced during dispatch fails the affected task
+before it can send. New files cannot join a running batch.
+
+Configure iterations (`1`–`10000`) or choose a CSV/JSON dataset with the native
+file dialog; a selected dataset replaces iterations. The dialog authorizes only
+files chosen through the native picker and cancels without changing the previous
+selection. Select zero or up to 32 environments in a chosen order (no environment
+is the default), set delay, concurrency (`1`–`32`), fail-fast, retries (`0`–`10`),
+retry delay and optional mutation retries. Validation errors stay next to their
+field. The planned total comes from Core's validated plan, and retries are counted
+as extra attempts beyond that total. Desktop checks the 100,000-task limit
+before resolving protected destinations. It checks static references for every
+selected environment and dataset row, including missing secrets. Authorized
+before-request hooks can still supply public variables at execution time.
+
+Inline scripts and tests are off by default for each run; check **Run inline scripts
+and tests for this run** explicitly. Single-request **Send** keeps its existing
+behavior of running enabled hooks. For protected environments, every destination
+origin resolved from the plan (including dataset rows) must be approved before
+starting; approvals live in memory for the session and clear when Protected is
+turned off. Core rechecks the effective origin after before-request hooks before
+sending any traffic, so a script or row changing to an unapproved origin blocks
+that request.
+
+Starting shows live bounded counters (planned, started, completed, passed, failed,
+errors, cancelled) and keeps the dialog open while running. **Cancel run** works
+during preparation, requests, delays and retries. Completed tasks stay available. The
+summary shows the final status and counts from Core's `RunResult`. Desktop keeps
+the last eight results in completion order, keyed by run ID, in session memory
+only. Results stay out of history and recovery. While a run is active, another request/run or workspace
+or collection switch is rejected; a stale run ID cannot cancel a newer run.
+
 ## Collections, requests, and workspaces
 
 Choose **New collection**, name it, and select its location. Choose

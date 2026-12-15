@@ -59,6 +59,21 @@ export interface ResolvedVariable { name: string; value: string | null; scope: s
 export interface RequestResolution { origin: string | null; destinationIssue: string | null; variables: ResolvedVariable[] }
 export interface DraftLocation { root: string | null; folder: string }
 export interface SendInput { draftLocation?: DraftLocation; tabId: number; path: string; environment: string | null; dotenvId?: number | null; method: string; url: string; baseUrl: string; revision?: number; edits: FieldEdit[]; secrets: Record<string, string>; document?: Record<string, any> | string; approvedOrigin?: string }
+export interface RunProgress { planned: number; started: number; executed: number; passed: number; failed: number; errors: number; cancelled: number }
+export interface RunProgressEvent { runId: string; progress: RunProgress }
+export interface RunPlanPreview { planId: number; folder: string | null; requests: string[]; iterations: number; environments: string[]; planned: number; origins: Record<string, string[]> }
+export interface RunDataset { id: number; name: string }
+export interface RunCollectionInput {
+  root: string; folder: string | null; iterations: number; datasetId: number | null; environments: string[];
+  secrets: Record<string, Record<string, string>>; delayMs: number; failFast: boolean; concurrency: number;
+  retries: number; retryDelayMs: number; retryMutations: boolean; allowScripts: boolean;
+  protectedEnvironments: string[]; approvedOrigins: Record<string, string[]>;
+}
+export interface RunSummary {
+  runId: string; root: string; folder?: string; status: 'passed' | 'failed' | 'cancelled';
+  iterations: number; delayMs: number; failFast: boolean; concurrency: number; retries: number; retryDelayMs: number;
+  environments: string[]; planned: number; executed: number; passed: number; failed: number; errors: number; cancelled: number;
+}
 export interface HistoryEntry { timestamp: number; requestPath: string; collectionKey?: string; requestUrl?: string; method: string; status: number | null; outcome: string; elapsedMs: number; bodyBytes: number }
 export interface HistoryView {
   entries: HistoryEntry[];
@@ -163,6 +178,10 @@ export const api = {
   requestSummaries: (root: string, paths: string[]) => invoke<Record<string, RequestSummary>>('read_request_summaries', { root, paths }),
   send: (input: SendInput) => invoke<ResponseMeta>('send_request', { input }),
   cancel: () => invoke<void>('cancel_request'),
+  chooseRunDataset: () => invoke<RunDataset | null>('choose_run_dataset'),
+  prepareCollectionRun: (input: RunCollectionInput) => invoke<RunPlanPreview>('prepare_collection_run', { input }),
+  runCollection: (runId: string, planId: number, input: RunCollectionInput) => invoke<RunSummary>('run_collection', { runId, planId, input }),
+  cancelCollectionRun: (runId: string, planId: number) => invoke<boolean>('cancel_collection_run', { runId, planId }),
   chunk: (id: number, offset: number) => invoke<string>('read_response', { id, offset }),
   releaseResponse: (id: number) => invoke<void>('release_response', { id }),
   save: (revision: number, edits: FieldEdit[]) => invoke<RequestInfo>('save_document', { input: { revision, edits } }),

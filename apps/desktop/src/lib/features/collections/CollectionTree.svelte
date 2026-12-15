@@ -167,7 +167,7 @@
         {:else if row.kind === 'empty'}
           <Button variant="ghost" class="tree-create" tabindex={-1} aria-label={`New request in ${row.owner.name}${row.path ? ` / ${row.path}` : ''}`} disabled={row.owner.readOnly || row.owner.bundled} onclick={() => activate(row)}><Plus size={14} aria-hidden="true" />Request</Button>
         {:else}<span class="tree-warning" role="alert" title={row.name}>{row.name}</span>{/if}
-        {#if branch || row.kind === 'request'}<Button variant="ghost" class="tree-action" tabindex={-1} aria-label={row.kind === 'collection' ? `Actions for collection ${row.name}` : row.kind === 'folder' ? `Actions for folder ${row.name}` : `Actions for ${row.name}`} title={`${row.kind === 'request' ? 'Request' : row.kind === 'folder' ? 'Folder' : 'Collection'} actions`} aria-haspopup="menu" disabled={row.kind !== 'collection' && (row.owner.readOnly || row.owner.bundled)} onclick={onactions}><Ellipsis size={14} aria-hidden="true" /></Button>{/if}
+        {#if branch || row.kind === 'request'}<Button variant="ghost" class="tree-action" tabindex={-1} aria-label={row.kind === 'collection' ? `Actions for collection ${row.name}` : row.kind === 'folder' ? `Actions for folder ${row.name}` : `Actions for ${row.name}`} title={`${row.kind === 'request' ? 'Request' : row.kind === 'folder' ? 'Folder' : 'Collection'} actions`} aria-haspopup="menu" disabled={row.kind !== 'collection' && row.kind !== 'folder' && (row.owner.readOnly || row.owner.bundled)} onclick={onactions}><Ellipsis size={14} aria-hidden="true" /></Button>{/if}
       </div>
     {/each}
   </div>

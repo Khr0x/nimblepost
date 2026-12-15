@@ -6,17 +6,19 @@ use crate::workspaces::{
 use crate::{dotenv, git};
 use base64::Engine;
 use nimblepost_core::{
-    BundledEnvironmentRevision, CancellationToken, CollectionIndex, DEFAULT_HISTORY_LIMIT,
-    Document, DocumentKind, ExecutionContext, FieldEdit, History, HistoryEntry, LoadedRequest,
-    MAX_HISTORY_LIMIT, VariablePreview, collection_index, create_collection, create_folder,
-    create_folder_defaults, create_request_from_draft_with_edits, create_request_with_edits,
-    delete_environment_with_revision, delete_request, duplicate_request, inherited_variables,
-    load_defaults, load_environment, load_request, read_collection_request, rename_folder,
-    rename_request, save_document, visit_collection_requests, write_environment,
+    BundledEnvironmentRevision, CancellationToken, CheckedRun, CollectionIndex,
+    DEFAULT_HISTORY_LIMIT, Document, DocumentKind, ExecutionContext, FieldEdit, History,
+    HistoryEntry, LoadedRequest, MAX_HISTORY_LIMIT, RunOptions, RunOriginPolicy, RunPlanPreview,
+    RunProgress, RunResult, RunRevision, RunStatus, VariablePreview, collection_index,
+    create_collection, create_folder, create_folder_defaults, create_request_from_draft_with_edits,
+    create_request_with_edits, delete_environment_with_revision, delete_request, duplicate_request,
+    inherited_variables, load_defaults, load_environment, load_request, prepare_checked_run,
+    read_collection_request, rename_folder, rename_request, save_document,
+    visit_collection_requests, write_environment,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -25,6 +27,12 @@ use std::{
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SNAPSHOTS: usize = 8;
+pub(crate) const MAX_DESKTOP_RUN_TASKS: usize = 100_000;
+const MAX_RETAINED_RUNS: usize = 8;
+const MAX_REVIEWED_PLANS: usize = 8;
+const REVIEW_AGAIN: &str =
+    "The saved files or run settings changed. Review the updated plan and start again.";
+const MAX_AUTHORIZED_DATASETS: usize = 16;
 
 #[derive(Default)]
 pub struct Session {
@@ -37,6 +45,41 @@ pub struct Session {
     workspace_warning: Mutex<Option<String>>,
     recovery: Arc<Mutex<RecoveryStore>>,
     watcher: Mutex<CollectionWatcher>,
+    run_state: Mutex<RunState>,
+    run_datasets: Mutex<RunDatasets>,
+}
+
+#[derive(Default)]
+struct RunState {
+    active: Option<ActiveRun>,
+    retained: BTreeMap<String, RetainedRun>,
+    completion_order: VecDeque<String>,
+    next_plan_id: u32,
+    reviewed: BTreeMap<u32, ReviewedPlan>,
+}
+
+struct ActiveRun {
+    plan_id: u32,
+    id: String,
+    token: CancellationToken,
+    #[allow(dead_code)]
+    workspace_id: u32,
+    #[allow(dead_code)]
+    root: PathBuf,
+}
+
+#[allow(dead_code)]
+struct RetainedRun {
+    workspace_id: u32,
+    root: PathBuf,
+    folder: Option<String>,
+    result: RunResult,
+}
+
+#[derive(Default)]
+struct RunDatasets {
+    next_id: u32,
+    files: BTreeMap<u32, PathBuf>,
 }
 
 #[derive(Default)]
@@ -293,6 +336,115 @@ pub struct SaveInput {
     pub edits: Vec<FieldEdit>,
 }
 
+fn default_run_iterations() -> usize {
+    1
+}
+
+fn default_run_concurrency() -> usize {
+    1
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunCollectionInput {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default = "default_run_iterations")]
+    pub iterations: usize,
+    #[serde(default)]
+    pub dataset_id: Option<u32>,
+    #[serde(default)]
+    pub environments: Vec<String>,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub delay_ms: u64,
+    #[serde(default)]
+    pub fail_fast: bool,
+    #[serde(default = "default_run_concurrency")]
+    pub concurrency: usize,
+    #[serde(default)]
+    pub retries: usize,
+    #[serde(default)]
+    pub retry_delay_ms: u64,
+    #[serde(default)]
+    pub retry_mutations: bool,
+    #[serde(default)]
+    pub allow_scripts: bool,
+    #[serde(default)]
+    pub protected_environments: Vec<String>,
+    #[serde(default)]
+    pub approved_origins: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDataset {
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub run_id: String,
+    pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    pub status: RunStatus,
+    pub iterations: usize,
+    pub delay_ms: u64,
+    pub fail_fast: bool,
+    pub concurrency: usize,
+    pub retries: usize,
+    pub retry_delay_ms: u64,
+    pub environments: Vec<String>,
+    pub planned: usize,
+    pub executed: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub errors: usize,
+    pub cancelled: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopRunPreview {
+    pub plan_id: u32,
+    #[serde(flatten)]
+    pub plan: RunPlanPreview,
+}
+
+struct ReviewedPlan {
+    cancelled_run: Option<String>,
+    workspace_id: u32,
+    root: PathBuf,
+    folder: Option<String>,
+    revision: RunRevision,
+}
+
+struct PreparedDesktopRun {
+    workspace_id: u32,
+    root: PathBuf,
+    policy: RunOriginPolicy,
+    checked: CheckedRun,
+}
+
+struct ActiveRunGuard<'a> {
+    session: &'a Session,
+    id: String,
+}
+
+impl Drop for ActiveRunGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.session.run_state.lock().unwrap();
+        if state.active.as_ref().is_some_and(|run| run.id == self.id) {
+            state.active = None;
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateRequestInput {
@@ -519,6 +671,12 @@ impl Session {
         if self.inner.lock().unwrap().active.is_some() {
             return Err(
                 "Cancel the active request before switching collections or workspaces".into(),
+            );
+        }
+        if self.run_state.lock().unwrap().active.is_some() {
+            return Err(
+                "Cancel the active collection run before switching collections or workspaces"
+                    .into(),
             );
         }
         Ok(())
@@ -2284,6 +2442,321 @@ impl Session {
         Ok(meta)
     }
 
+    pub async fn authorize_run_dataset(&self, path: PathBuf) -> Result<RunDataset, String> {
+        let canonical = tokio::fs::canonicalize(&path)
+            .await
+            .map_err(|_| "Choose a CSV or JSON dataset file")?;
+        let metadata = tokio::fs::symlink_metadata(&canonical)
+            .await
+            .map_err(|_| "Choose a CSV or JSON dataset file")?;
+        if !metadata.is_file() {
+            return Err("Choose a CSV or JSON dataset file".into());
+        }
+        let extension = canonical
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("csv" | "json")) {
+            return Err("Choose a .csv or .json dataset file".into());
+        }
+        let name = canonical
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or("Choose a CSV or JSON dataset file")?;
+        let mut datasets = self.run_datasets.lock().unwrap();
+        datasets.next_id = datasets.next_id.wrapping_add(1).max(1);
+        let id = datasets.next_id;
+        while datasets.files.len() >= MAX_AUTHORIZED_DATASETS {
+            let Some(oldest) = datasets.files.keys().next().copied() else {
+                break;
+            };
+            datasets.files.remove(&oldest);
+        }
+        datasets.files.insert(id, canonical);
+        Ok(RunDataset { id, name })
+    }
+
+    fn run_dataset_path(&self, id: Option<u32>) -> Result<Option<PathBuf>, String> {
+        match id {
+            Some(id) => self
+                .run_datasets
+                .lock()
+                .unwrap()
+                .files
+                .get(&id)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| "Choose the dataset again before starting the run.".to_owned()),
+            None => Ok(None),
+        }
+    }
+
+    async fn verify_run_root(&self, root: &Path) -> Result<(u32, PathBuf), String> {
+        let registry = self.workspaces.lock().unwrap().registry.clone();
+        let workspace_id = registry.active_workspace;
+        if !registry
+            .active()
+            .collections
+            .iter()
+            .any(|owner| owner.root == root)
+        {
+            return Err("Collection is not in the active workspace".into());
+        }
+        let canonical = tokio::fs::canonicalize(root)
+            .await
+            .map_err(|_| "Collection is not available in the active workspace")?;
+        if canonical != root {
+            return Err(
+                "Collection folder now points to a different location. Remove its reference and open it again"
+                    .into(),
+            );
+        }
+        Ok((workspace_id, root.to_owned()))
+    }
+
+    async fn prepare_run_input(
+        &self,
+        input: RunCollectionInput,
+    ) -> Result<PreparedDesktopRun, String> {
+        let (workspace_id, root) = self.verify_run_root(&input.root).await?;
+        let protected: BTreeSet<String> = input.protected_environments.iter().cloned().collect();
+        for name in &protected {
+            if name.is_empty() || !input.environments.contains(name) {
+                return Err("Protected environments must be selected for the run.".into());
+            }
+        }
+        let dataset = self.run_dataset_path(input.dataset_id)?;
+        let mut contexts = BTreeMap::new();
+        for environment in &input.environments {
+            contexts.insert(
+                environment.clone(),
+                ExecutionContext {
+                    overrides: BTreeMap::new(),
+                    secrets: input.secrets.get(environment).cloned().unwrap_or_default(),
+                },
+            );
+        }
+        let options = RunOptions {
+            folder: input.folder.clone(),
+            iterations: input.iterations,
+            delay_ms: input.delay_ms,
+            fail_fast: input.fail_fast,
+            allow_scripts: input.allow_scripts,
+            concurrency: input.concurrency,
+            retries: input.retries,
+            retry_delay_ms: input.retry_delay_ms,
+            retry_mutations: input.retry_mutations,
+            dataset,
+            environments: input.environments.clone(),
+        };
+        let checked = prepare_checked_run(
+            &root,
+            None,
+            &ExecutionContext::default(),
+            &options,
+            &contexts,
+            &protected,
+            MAX_DESKTOP_RUN_TASKS,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let mut policy = RunOriginPolicy::default();
+        for environment in &protected {
+            let approved: BTreeSet<String> = input
+                .approved_origins
+                .get(environment)
+                .into_iter()
+                .flatten()
+                .filter(|origin| !origin.is_empty())
+                .cloned()
+                .collect();
+            policy
+                .approved_origins
+                .insert(environment.clone(), approved);
+        }
+        Ok(PreparedDesktopRun {
+            workspace_id,
+            root,
+            policy,
+            checked,
+        })
+    }
+
+    pub async fn prepare_collection_run(
+        &self,
+        input: RunCollectionInput,
+    ) -> Result<DesktopRunPreview, String> {
+        if self.inner.lock().unwrap().active.is_some() {
+            return Err(
+                "Wait for the active request to finish before preparing a collection run".into(),
+            );
+        }
+        if self.run_state.lock().unwrap().active.is_some() {
+            return Err("A collection run is already running".into());
+        }
+        let prepared = self.prepare_run_input(input).await?;
+        let mut state = self.run_state.lock().unwrap();
+        // Overlapping preview commands may return out of order. Keep a small
+        // set of one-use IDs without retaining datasets or execution secrets.
+        state.next_plan_id = state
+            .next_plan_id
+            .checked_add(1)
+            .ok_or("Restart Desktop to prepare another run.")?;
+        let plan_id = state.next_plan_id;
+        if state.reviewed.len() >= MAX_REVIEWED_PLANS {
+            state.reviewed.pop_first();
+        }
+        let (plan, revision) = prepared.checked.into_review();
+        state.reviewed.insert(
+            plan_id,
+            ReviewedPlan {
+                workspace_id: prepared.workspace_id,
+                root: prepared.root,
+                folder: plan.folder.clone(),
+                cancelled_run: None,
+                revision,
+            },
+        );
+        Ok(DesktopRunPreview { plan_id, plan })
+    }
+
+    pub async fn run_collection<F>(
+        &self,
+        run_id: String,
+        plan_id: u32,
+        input: RunCollectionInput,
+        on_progress: F,
+    ) -> Result<RunSummary, String>
+    where
+        F: FnMut(RunProgress) + Send,
+    {
+        if run_id.is_empty()
+            || run_id.len() > 128
+            || !run_id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err("Invalid run identifier".into());
+        }
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Another operation is running")?;
+        if self.inner.lock().unwrap().active.is_some() {
+            return Err(
+                "Wait for the active request to finish before starting a collection run".into(),
+            );
+        }
+        let token = CancellationToken::new();
+        let reviewed = {
+            let mut state = self.run_state.lock().unwrap();
+            if state.active.is_some() {
+                return Err("A collection run is already running".into());
+            }
+            if state.retained.contains_key(&run_id) {
+                return Err("This run identifier is no longer available. Start a new run.".into());
+            }
+            let reviewed = state.reviewed.remove(&plan_id).ok_or(REVIEW_AGAIN)?;
+            if input.root != reviewed.root {
+                return Err(REVIEW_AGAIN.into());
+            }
+            if reviewed.cancelled_run.as_deref() == Some(&run_id) {
+                token.cancel();
+            }
+            state.active = Some(ActiveRun {
+                plan_id,
+                id: run_id.clone(),
+                token: token.clone(),
+                workspace_id: reviewed.workspace_id,
+                root: reviewed.root.clone(),
+            });
+            reviewed
+        };
+        let _guard = ActiveRunGuard {
+            session: self,
+            id: run_id.clone(),
+        };
+        let result = tokio::select! {
+            biased;
+            _ = token.cancelled() => reviewed.revision.cancelled_result(),
+            prepared = self.prepare_run_input(input) => {
+                let prepared = prepared?;
+                if prepared.workspace_id != reviewed.workspace_id || !prepared.checked.matches(&reviewed.revision) {
+                    return Err(REVIEW_AGAIN.into());
+                }
+                prepared.checked.execute(prepared.policy, &token, on_progress).await.map_err(|error| error.to_string())?
+            }
+        };
+        let cancelled = result
+            .results
+            .iter()
+            .filter(|row| row.status == nimblepost_core::RunRequestStatus::Cancelled)
+            .count();
+        let summary = RunSummary {
+            run_id: run_id.clone(),
+            root: reviewed.root.to_string_lossy().into_owned(),
+            folder: reviewed.folder.clone(),
+            status: result.status,
+            iterations: result.iterations,
+            delay_ms: result.delay_ms,
+            fail_fast: result.fail_fast,
+            concurrency: result.concurrency,
+            retries: result.retries,
+            retry_delay_ms: result.retry_delay_ms,
+            environments: result.environments.clone(),
+            planned: result.planned,
+            executed: result.executed,
+            passed: result.passed,
+            failed: result.failed,
+            errors: result.errors,
+            cancelled,
+        };
+        {
+            let mut state = self.run_state.lock().unwrap();
+            if state.active.as_ref().is_some_and(|run| run.id == run_id) {
+                state.active = None;
+            }
+            state.completion_order.push_back(run_id.clone());
+            state.retained.insert(
+                run_id,
+                RetainedRun {
+                    workspace_id: reviewed.workspace_id,
+                    root: reviewed.root,
+                    folder: reviewed.folder,
+                    result,
+                },
+            );
+            if state.retained.len() > MAX_RETAINED_RUNS
+                && let Some(oldest) = state.completion_order.pop_front()
+            {
+                state.retained.remove(&oldest);
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn cancel_collection_run(&self, run_id: &str, plan_id: Option<u32>) -> bool {
+        let mut state = self.run_state.lock().unwrap();
+        if let Some(run) = &state.active {
+            if run.id != run_id || plan_id.is_some_and(|id| id != run.plan_id) {
+                return false;
+            }
+            run.token.cancel();
+            return true;
+        }
+        // The synchronous cancel IPC can arrive before the async start command.
+        // Remember it only for this one-use plan and this exact run ID.
+        if run_id.is_empty() || run_id.len() > 128 || state.retained.contains_key(run_id) {
+            return false;
+        }
+        if let Some(plan) = plan_id.and_then(|id| state.reviewed.get_mut(&id)) {
+            plan.cancelled_run = Some(run_id.to_owned());
+            return true;
+        }
+        false
+    }
+
     pub fn cancel(&self) {
         if let Some((_, token)) = &self.inner.lock().unwrap().active {
             token.cancel();
@@ -2324,5 +2797,7 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod runner_tests;
 #[cfg(test)]
 mod tests;
