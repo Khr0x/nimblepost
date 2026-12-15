@@ -123,7 +123,7 @@ The **Sources** tab shows which YAML file defines each inherited or local value.
   arrays, or switch to Text, Raw or Hex views.
 - Use **Appearance** to set Light, Dark, or System mode and choose the Nimble,
   Ocean, or Violet palette. Resize the sidebar and response panel.
-- Execute a saved request from the CLI using the same Rust engine.
+- Execute a saved request, collection, or folder from the CLI using the same Rust engine. The collection runner supports ordered iterations, CSV/JSON datasets, environment matrices, bounded concurrency, explicit retries, delays, fail-fast, Ctrl+C cancellation and deterministic JSON/JUnit/HTML CI reports. The standalone CLI runs headless without a WebView.
 - Connect Codex, Claude Code or OpenCode from **Workspace → Connect agent**. The desktop installer includes the local MCP server. Choose Codex permissions when connecting, including running requests against current and future APIs. Connect directly or copy the setup command. [MCP setup and tools](bins/cli/README.md#connect-an-mcp-client).
 
 ## Your data stays local
@@ -253,14 +253,31 @@ To execute the same saved request from the CLI:
 cargo run -p nimblepost-cli -- run users/list.yml --collection examples/basic-http --env local
 ```
 
-The CLI executes one request per invocation and prints the response as JSON.
-Ctrl+C cancels execution. It supports repeatable `--var NAME=VALUE` overrides
-and declared secrets supplied through `--secret-env NAME=ENV_VAR` without
-putting the secret value in command-line arguments. The CLI returns 0 for a
-completed response when all enabled checks pass, including for HTTP 4xx/5xx.
-A failed or errored check returns 3 and preserves the response. Load, hook
-and transport failures return 1, invalid arguments return 2, and cancellation
-returns 130.
+To run the whole collection or one folder, use `run-collection`:
+
+```sh
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --folder users --env local --iterations 2 --delay 100 --fail-fast
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --env dev --env qa --data users.csv --concurrency 4 --retries 1
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --env local --report json:report.json --report junit:junit.xml --report html:report.html
+```
+
+`run` executes one request per invocation and prints the response as JSON.
+`run-collection` prints ordered per-request results and metadata without
+response bodies, dataset values or runtime secrets. It supports CSV/JSON
+datasets, repeatable environment matrices, bounded concurrency, explicit
+retries (safe methods by default; `--retry-mutations` opts into mutation
+retries), delays, fail-fast and reproducible JSON, JUnit XML and HTML reports
+via repeatable `--report FORMAT:PATH`. Reports contain only runner metadata and
+redacted checks, never secrets or dataset values, and leave stdout unchanged.
+Both commands accept repeatable `--var NAME=VALUE` overrides and declared
+secrets supplied through `--secret-env NAME=ENV_VAR` without putting the secret
+value in command-line arguments. Ctrl+C cancels execution with exit code 130. A
+completed response or run with passing checks returns 0, including for HTTP
+4xx/5xx; a failed check returns 3. Load, plan, dataset, environment, report
+write, hook and transport failures return 1, and invalid arguments return 2. See
+the [CLI guide](bins/cli/README.md#run-a-collection-or-folder) for the full
+contract, including [reports](bins/cli/README.md#reports-for-ci) and the
+[headless packaging and CI example](examples/ci/README.md).
 
 To build the CLI binary separately:
 
@@ -268,8 +285,17 @@ To build the CLI binary separately:
 cargo build -p nimblepost-cli --release --locked
 ```
 
-The executable is `target/release/nimblepost` (`nimblepost.exe` on Windows).
-See the [CLI guide](bins/cli/README.md) for standalone requests and secrets.
+The executable is `target/release/nimblepost` (`nimblepost.exe` on Windows). It
+is a standalone Rust binary without Tauri or WebView dependencies. Create a
+versioned package with license, notices, CLI guide and SHA-256 checksums:
+
+```sh
+npm run package:cli -- --target linux-x64
+node scripts/verify-cli-package.mjs dist/nimblepost-cli-linux-x64
+```
+
+See the [CLI guide](bins/cli/README.md#package-and-run-headless-in-ci) and
+[CI example](examples/ci/README.md) for the package layout and workflow.
 
 ## Development checks
 
@@ -312,16 +338,16 @@ package acceptance or performance on every platform.
   a clean working tree and index. Fetch and Push leave local changes in place.
   Use your Git tools to manage remotes, resolve divergence, sign commits, run
   hooks, or work with Git LFS files.
-- Collection runners, GraphQL, gRPC and WebSocket
-  support are planned.
+- Reports cover the collection runner (`run-collection`), not the
+  single-request `run` command. GraphQL, gRPC and WebSocket support are planned.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
 | `apps/desktop` | Svelte UI, Tauri backend and desktop unit tests |
-| `crates/core` | Shared Rust HTTP engine and filesystem storage |
-| `bins/cli` | Command-line adapter for executing a saved request |
+| `crates/core` | Shared Rust HTTP engine, sequential runner and filesystem storage |
+| `bins/cli` | Command-line adapter for requests, collections and MCP |
 | `examples/basic-http` | Demo API and example collection |
 | `schemas` / `tests` | Pinned OpenCollection schema, fixtures and contract tests |
 | `scripts` / `.github/workflows` | Release tooling, validation and CI |

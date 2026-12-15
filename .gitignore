@@ -17,6 +17,7 @@ AGENTS.md
 node_modules/
 target/
 apps/desktop/dist/
+/dist/
 apps/desktop/src-tauri/gen/
 coverage/
 *.tsbuildinfo

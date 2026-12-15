@@ -93,3 +93,52 @@ jobs:
 
       - name: Test Rust workspace
         run: cargo test --workspace --locked
+
+  cli-headless:
+    name: Headless CLI package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: '1.96.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
+      - name: Build standalone CLI without WebView dependencies
+        run: cargo build -p nimblepost-cli --release --locked
+
+      - name: Package CLI with licenses and checksums
+        run: node scripts/package-cli.mjs --output dist --target linux-x64
+
+      - name: Verify archived CLI headless
+        run: |
+          (cd dist && sha256sum --check nimblepost-cli-linux-x64.tar.gz.sha256)
+          tar -xzf dist/nimblepost-cli-linux-x64.tar.gz -C "$RUNNER_TEMP"
+          package="$RUNNER_TEMP/nimblepost-cli-linux-x64"
+          node scripts/verify-cli-package.mjs "$package" "$RUNNER_TEMP/smoke-reports"
+
+      - name: Upload CLI package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nimblepost-cli-linux-x64
+          path: |
+            dist/nimblepost-cli-linux-x64/
+            dist/nimblepost-cli-linux-x64.tar.gz
+            dist/nimblepost-cli-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Upload headless smoke reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nimblepost-cli-smoke-reports
+          path: ${{ runner.temp }}/smoke-reports/
+          if-no-files-found: ignore

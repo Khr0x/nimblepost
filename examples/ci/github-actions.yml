@@ -1,0 +1,43 @@
+name: API collection
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  api-collection:
+    name: Run API collection headless
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # Extract a packaged nimblepost-cli-<target> directory into this path
+      # (for example the artifact produced by NimblePost's headless CI job).
+      - name: Check packaged CLI
+        run: test -x ./tools/nimblepost-cli-linux-x64/nimblepost
+
+      - name: Run collection and write reports
+        run: |
+          mkdir -p reports
+          ./tools/nimblepost-cli-linux-x64/nimblepost run-collection ./api \
+            --env ci \
+            --secret-env token=API_TOKEN \
+            --report json:reports/result.json \
+            --report junit:reports/junit.xml \
+            --report html:reports/report.html
+        env:
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nimblepost-reports
+          path: reports/

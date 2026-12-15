@@ -276,6 +276,46 @@ the exit code becomes `1` unless the run was cancelled (which keeps precedence
 with `130`). Report writing does not change checks/error/cancellation
 precedence otherwise. `run` (single request) does not support reports.
 
+## Package and run headless in CI
+
+The CLI is a standalone Rust executable with no Tauri or WebView dependency.
+Build a release binary and package it with its license, notices, CLI guide and
+checksums:
+
+```sh
+cargo build -p nimblepost-cli --release --locked
+npm run package:cli -- --target linux-x64
+```
+
+The package script accepts `--binary PATH`, `--output DIR` and `--target LABEL`
+(default output `dist/` and host label such as `macos-arm64`). It creates
+`dist/nimblepost-cli-<target>/` containing `nimblepost` (or `nimblepost.exe`),
+`LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.md` and `SHA256SUMS`, plus
+`dist/nimblepost-cli-<target>.tar.gz` and its `.sha256` file. Packaging requires
+`tar`. The binary name inside the package is fixed for the host even when
+`--binary` points to a custom filename. Keep all inputs outside the package
+directory and its archive and checksum paths. Overlaps are rejected before
+replacing previous output. The target label does not cross-compile the binary.
+
+Verify a package without a display or WebView:
+
+```sh
+node scripts/verify-cli-package.mjs dist/nimblepost-cli-linux-x64
+```
+
+For a package directory, the verifier requires exactly one matching SHA-256
+entry for the binary, license, notices and CLI guide. It rejects duplicate,
+unexpected or missing entries before execution. It clears `DISPLAY`, `WAYLAND_DISPLAY` and
+`XDG_RUNTIME_DIR`, starts a local HTTP server, runs the packaged executable with
+a runtime secret and all three report formats, and asserts that the secret does
+not appear in stdout, stderr or any report. The `cli-headless` job in CI builds
+and packages the CLI on Ubuntu 24.04 without installing WebKit/GTK or a virtual
+display, verifies the archive checksum, tests the extracted CLI and uploads
+the package and smoke reports. See
+[the CI example](../../examples/ci/README.md) and
+[`examples/ci/github-actions.yml`](../../examples/ci/github-actions.yml) for a
+collection repository workflow.
+
 ## Connect an MCP client
 
 The desktop installer includes the local MCP server. Install NimblePost in its final location, open **Workspace → Connect agent** and choose a client.
