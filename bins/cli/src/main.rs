@@ -1,6 +1,8 @@
 use base64::Engine;
 use clap::{Parser, Subcommand};
-use nimblepost_cli::{mcp, parse_delay, parse_iterations, parse_variable};
+use nimblepost_cli::{
+    mcp, parse_concurrency, parse_delay, parse_iterations, parse_retries, parse_variable,
+};
 use nimblepost_core::{
     CancellationToken, Document, Error, ExecutionContext, LoadedRequest, RunOptions, RunStatus,
     load_request, run_collection, run_request,
@@ -49,9 +51,9 @@ enum Command {
         /// Run only requests inside this relative collection folder.
         #[arg(long)]
         folder: Option<String>,
-        /// Environment to run.
+        /// Environment to run; repeat to execute a matrix in order.
         #[arg(short, long = "env")]
-        env: Option<String>,
+        env: Vec<String>,
         #[arg(long = "var", value_name = "NAME=VALUE", value_parser = parse_variable)]
         variables: Vec<(String, String)>,
         /// Supply a declared secret from one explicitly named process variable.
@@ -60,8 +62,13 @@ enum Command {
         /// Allow request inline JavaScript hooks and tests for this run.
         #[arg(long)]
         allow_scripts: bool,
-        /// Number of times to execute the selection.
-        #[arg(long, default_value_t = 1, value_parser = parse_iterations)]
+        /// Number of times to execute the selection. Conflicts with --data.
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = parse_iterations,
+            conflicts_with = "data"
+        )]
         iterations: usize,
         /// Pause in milliseconds between consecutive request executions.
         #[arg(long, default_value_t = 0, value_parser = parse_delay)]
@@ -69,6 +76,21 @@ enum Command {
         /// Stop after the first failed check or request error.
         #[arg(long)]
         fail_fast: bool,
+        /// CSV (.csv) or JSON (.json) dataset; each row is one iteration.
+        #[arg(long, value_name = "PATH")]
+        data: Option<PathBuf>,
+        /// Maximum number of requests in flight.
+        #[arg(long, default_value_t = 1, value_parser = parse_concurrency)]
+        concurrency: usize,
+        /// Extra attempts for retryable failures.
+        #[arg(long, default_value_t = 0, value_parser = parse_retries)]
+        retries: usize,
+        /// Pause in milliseconds between retry attempts.
+        #[arg(long = "retry-delay", default_value_t = 0, value_parser = parse_delay)]
+        retry_delay: u64,
+        /// Allow retries for non-safe methods such as POST, PUT, PATCH or DELETE.
+        #[arg(long)]
+        retry_mutations: bool,
     },
 }
 
@@ -200,6 +222,11 @@ async fn run(command: Command) -> nimblepost_core::Result<Outcome> {
             iterations,
             delay,
             fail_fast,
+            data,
+            concurrency,
+            retries,
+            retry_delay,
+            retry_mutations,
         } => {
             let context = build_context(&collection, variables, secret_environment)?;
             let options = RunOptions {
@@ -208,12 +235,17 @@ async fn run(command: Command) -> nimblepost_core::Result<Outcome> {
                 delay_ms: delay,
                 fail_fast,
                 allow_scripts,
-                ..Default::default()
+                concurrency,
+                retries,
+                retry_delay_ms: retry_delay,
+                retry_mutations,
+                dataset: data,
+                environments: env,
             };
             let cancel = CancellationToken::new();
             let mut future = Box::pin(run_collection(
                 &collection,
-                env.as_deref(),
+                None,
                 &context,
                 &options,
                 &cancel,

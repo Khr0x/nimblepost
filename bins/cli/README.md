@@ -54,12 +54,15 @@ shares the same engine and storage library with the CLI.
 ## Run a collection or folder
 
 Use `run-collection` to execute a collection or one of its folders from the
-terminal. The existing `run` command keeps its arguments, output,
+terminal, with optional datasets, environment matrices, bounded concurrency
+and explicit retries. The existing `run` command keeps its arguments, output,
 and exit codes.
 
 ```sh
 cargo run -p nimblepost-cli -- run-collection examples/basic-http --env local
 cargo run -p nimblepost-cli -- run-collection examples/basic-http --folder users --env local --iterations 2 --delay 100 --fail-fast
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --env dev --env qa --data users.csv --concurrency 4
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --retries 2 --retry-delay 250
 ```
 
 `run-collection` accepts `--folder`, `--env`, `--var`, `--secret-env`, and
@@ -69,11 +72,146 @@ cargo run -p nimblepost-cli -- run-collection examples/basic-http --folder users
 | Option | Meaning |
 | --- | --- |
 | `--folder PATH` | Restrict the run to a relative folder and its descendants. Filesystem paths use `/` (for example `users/admin`); bundled collections use their logical folder IDs (for example `00001`). A missing, invalid, or empty selection is a configuration error. |
-| `--env NAME` | Environment for the run. |
-| `--iterations N` | Repeat the selection 1 to 10000 times. |
-| `--delay MS` | Pause between consecutive requests. |
-| `--fail-fast` | Stop after a failed check or request error. |
+| `--env NAME` | Environment for the run. Repeat `-e`/`--env` for a matrix in the given order (up to `32`, nonempty and unique). Without it the run has no environment. Every named environment is validated before the first request. |
+| `--iterations N` | Run the whole selection `N` times. Default `1`; accepted range `1`–`10000`. Cannot be combined with `--data`. |
+| `--data PATH` | CSV (`.csv`) or JSON (`.json`) dataset. Each row is one iteration and replaces `--iterations`. See the dataset rules below. |
+| `--delay MS` | Pause in milliseconds. With concurrency `1`, wait after each completed execution before the next, as in NP-024. With concurrency greater than `1`, keep consecutive dispatch starts at least `MS` apart. Default `0`; accepted range `0`–`3600000`. There is no pause before the first execution or after the last one. |
+| `--concurrency N` | Maximum requests in flight. Default `1`; accepted range `1`–`32`. `1` preserves the sequential runner; higher values run independent tasks concurrently. |
+| `--fail-fast` | Stop dispatching new executions after the first final failed or errored check or request error. With concurrency greater than `1`, executions already in flight finish and are included. Without it, the runner continues with the remaining tasks. |
+| `--retries N` | Extra attempts for retryable failures. Default `0`; accepted range `0`–`10`. |
+| `--retry-delay MS` | Wait between retry attempts. Default `0`; accepted range `0`–`3600000`. Ctrl+C interrupts the wait. |
+| `--retry-mutations` | Permit retries for non-safe methods (`POST`, `PUT`, `PATCH`, `DELETE` and custom methods). Without it only the exact uppercase methods `GET`, `HEAD`, `OPTIONS` and `TRACE` are retried. |
 | `--allow-scripts` | Opt in to inline JavaScript hooks and tests for this run. |
+
+### Order, context and matrices
+
+Filesystem collections run in the collection index order (stable sorted
+relative paths). Bundled collections run in the order declared by `items`. A
+folder selection includes all requests below that folder without matching
+partial prefixes. A bundled run uses the indexed YAML for the entire run;
+edits take effect on the next invocation. Literal backslashes in Unix file or
+folder names cause an index error before anything is sent. Windows directory
+separators are supported.
+
+The planned tasks have a deterministic order: **iteration (or dataset row) →
+environment → request**. Each execution gets an isolated copy of the execution
+context and rebuilds request variables, so script variable writes, iteration
+values and runtime secrets do not leak between tasks. `--secret-env` values
+remain in memory only; values from dataset rows override `--var` values for
+that row and follow the existing variable precedence otherwise.
+
+### Datasets
+
+`--data` reads a file relative to the current terminal directory, up to 8 MiB
+and 10,000 rows (256 columns maximum):
+
+- **CSV:** UTF-8 with optional BOM, required header row, comma separator, RFC
+  4180 quoting (`""` for a literal quote; commas and newlines inside quoted
+  fields are preserved), CRLF or LF. A lone CR outside quotes is invalid.
+  Headers must be nonempty, unique valid
+  variable names; every row must match the header column count. Values are
+  kept exactly without trimming.
+- **JSON:** nonempty array of flat objects. Keys must be valid variable names
+  and unique within each object (duplicate JSON keys are rejected). Scalar
+  values are accepted: strings stay strings, numbers keep their exact JSON
+  text (including `-0` and `1E2`), booleans become `"true"`/`"false"`, and `null` becomes an empty
+  string. Nested objects or arrays are invalid.
+
+Invalid datasets fail before any request is sent, with a fixed message on
+stderr that never copies values, rows or file content (exit code `1`).
+Dataset values are never written to YAML, history, recovery or stdout.
+
+### Concurrency, cancellation and retries
+
+With `--concurrency` greater than `1`, the runner dispatches tasks in planned
+order while limiting requests in flight. Results are always sorted by the
+planned task index, even when tasks finish in a different order. Ctrl+C stops
+dispatching, cancels in-flight requests and retry waits promptly, includes
+started tasks as `cancelled`, omits unscheduled tasks, prints the JSON result
+and exits `130`. With `--fail-fast`, a final failed/errored result stops new
+dispatches. Cancelling a retry wait keeps the previous attempt’s HTTP status,
+byte count and completed checks. If a parallel task fails to return a result,
+the runner records an error at its planned position and applies `--fail-fast`
+when enabled.
+
+A request is retried when its final attempt is a failed/errored check (`failed`)
+or a network/timeout error (`error`). Loading, configuration, variable, script,
+body-size and cancellation errors are not retried. Retries are off by default
+and only apply to safe methods unless `--retry-mutations` is supplied, so
+mutations are never retried implicitly. Each retry is a full request attempt;
+the result keeps only the final attempt, includes `attempts` when it is greater
+than `1`, and `elapsedMs` covers all attempts and retry delays. `planned`,
+`executed`, `passed`, `failed` and `errors` count final tasks, not attempts.
+
+HTTP 4xx/5xx statuses are valid responses, as in `run`. A request result is
+`passed` when it receives a response and every enabled assertion/test passes
+(or there are none); it is `failed` when an assertion/test fails or errors, and
+`error` when loading, preparation, scripts, timeout, or transport fails.
+
+The runner prints one JSON object for every run that starts:
+
+```json
+{
+  "status": "passed",
+  "iterations": 2,
+  "delayMs": 100,
+  "failFast": true,
+  "concurrency": 2,
+  "retries": 1,
+  "retryDelayMs": 250,
+  "environments": ["dev", "qa"],
+  "planned": 8,
+  "executed": 8,
+  "passed": 8,
+  "failed": 0,
+  "errors": 0,
+  "results": [
+    {
+      "iteration": 1,
+      "environment": "dev",
+      "path": "users/list.yml",
+      "name": "List Users",
+      "method": "GET",
+      "status": "passed",
+      "httpStatus": 200,
+      "elapsedMs": 12,
+      "bodyBytes": 42,
+      "attempts": 2,
+      "assertions": [
+        {"kind": "declarative", "index": 1, "status": "passed", "message": "Condition matched"}
+      ]
+    }
+  ]
+}
+```
+
+`status` is `passed`, `failed`, or `cancelled`. Each result includes
+`iteration`, `path`, optional `environment`, `name`/`method`, `status`
+(`passed`, `failed`, `error`, or `cancelled`), `httpStatus`/`bodyBytes` when a
+response arrived, `elapsedMs`, optional `attempts` when it is greater than `1`,
+optional `assertions`, and a redacted `error` message when applicable. If an
+after-response hook fails, the row keeps the HTTP status, byte count and checks
+already evaluated. Optional top-level fields `concurrency`, `retries`,
+`retryDelayMs` and `environments` appear when non-default/applicable.
+`iterations` reflects dataset rows when `--data` is used. `planned` is the
+planned number of tasks; `executed` is the number recorded in `results`.
+Results never include response bodies, headers, resolved URLs, runtime secret
+values or dataset values. This CLI does not write YAML, history or recovery
+files.
+
+Runner exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All planned executions completed and every enabled check passed, including HTTP 4xx/5xx responses. |
+| `1` | Configuration/selection/dataset/environment/plan error before execution (reported on stderr, no JSON on stdout) or at least one request result is `error` during execution (JSON is printed). |
+| `2` | Invalid CLI arguments or option values, including `--iterations` with `--data`. |
+| `3` | At least one request result is `failed` (assertion/test failure) with no request execution errors; JSON is printed. |
+| `130` | Cancelled with Ctrl+C; in-flight requests or pauses stop promptly and the cancelled JSON result is printed. |
+
+After a run starts, cancellation takes precedence over execution errors, which
+take precedence over failed checks, which take precedence over success.
+Cancellation cannot undo effects already sent to a server.
 
 ## Connect an MCP client
 
@@ -127,10 +265,6 @@ The options below work with either executable. For the installed app, append opt
 | `--root DIR` | Permit attaching or creating collections under this directory. Repeat for additional directories. Already registered collections are accessible through the profile. |
 | `--allow-origin URL` | Permit execution at this exact HTTP(S) origin. Repeat for each approved destination. The motor checks the final origin after scripts and limits redirects to the initial origin. |
 | `--allow-any-origin` | Permit any resolved HTTP(S) destination for this connection. Each run stays bound to its initial origin. For an explicit list instead, use `--allow-origin`. |
-| `--env NAME` | Environment for the run. |
-| `--iterations N` | Repeat the selection 1 to 10000 times. |
-| `--delay MS` | Pause between consecutive requests. |
-| `--fail-fast` | Stop after a failed check or request error. |
 | `--allow-scripts` | Permit JavaScript when a particular run also supplies `allow_scripts: true`. |
 | `--share-responses` | Permit body reads for this connection. A read returns a JSON Pointer or up to 16 KiB of bytes. |
 | `--secret-env NAME=ENV_VAR` | Supply a declared secret at execution from a named process environment variable. |
