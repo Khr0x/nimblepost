@@ -1,7 +1,6 @@
 # NimblePost CLI
 
-The `nimblepost` binary reads and runs one request with `nimblepost-core`.
-From the repository root, start the demo API in a separate terminal.
+The `nimblepost` binary is a standalone Rust CLI that reads and runs one request, or a collection or folder, with `nimblepost-core`. It runs headless without Desktop, Tauri or a system WebView. From the repository root, start the demo API in a separate terminal.
 
 ```sh
 node examples/basic-http/server.mjs
@@ -49,8 +48,32 @@ command-line arguments and YAML.
 cargo run -p nimblepost-cli -- run users/create.yml --collection examples/basic-http --env local --secret-env token=NIMBLEPOST_TOKEN
 ```
 
-Desktop provides the editor, saving, and history, and shares the same engine
-and storage library. Collection-wide execution is planned.
+Desktop provides the editor, saving, history, and single-request Send, and
+shares the same engine and storage library with the CLI.
+
+## Run a collection or folder
+
+Use `run-collection` to execute a collection or one of its folders from the
+terminal. The existing `run` command keeps its arguments, output,
+and exit codes.
+
+```sh
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --env local
+cargo run -p nimblepost-cli -- run-collection examples/basic-http --folder users --env local --iterations 2 --delay 100 --fail-fast
+```
+
+`run-collection` accepts `--folder`, `--env`, `--var`, `--secret-env`, and
+`--allow-scripts` with the same variable, secret, and script opt-in rules as
+`run`.
+
+| Option | Meaning |
+| --- | --- |
+| `--folder PATH` | Restrict the run to a relative folder and its descendants. Filesystem paths use `/` (for example `users/admin`); bundled collections use their logical folder IDs (for example `00001`). A missing, invalid, or empty selection is a configuration error. |
+| `--env NAME` | Environment for the run. |
+| `--iterations N` | Repeat the selection 1 to 10000 times. |
+| `--delay MS` | Pause between consecutive requests. |
+| `--fail-fast` | Stop after a failed check or request error. |
+| `--allow-scripts` | Opt in to inline JavaScript hooks and tests for this run. |
 
 ## Connect an MCP client
 
@@ -104,6 +127,10 @@ The options below work with either executable. For the installed app, append opt
 | `--root DIR` | Permit attaching or creating collections under this directory. Repeat for additional directories. Already registered collections are accessible through the profile. |
 | `--allow-origin URL` | Permit execution at this exact HTTP(S) origin. Repeat for each approved destination. The motor checks the final origin after scripts and limits redirects to the initial origin. |
 | `--allow-any-origin` | Permit any resolved HTTP(S) destination for this connection. Each run stays bound to its initial origin. For an explicit list instead, use `--allow-origin`. |
+| `--env NAME` | Environment for the run. |
+| `--iterations N` | Repeat the selection 1 to 10000 times. |
+| `--delay MS` | Pause between consecutive requests. |
+| `--fail-fast` | Stop after a failed check or request error. |
 | `--allow-scripts` | Permit JavaScript when a particular run also supplies `allow_scripts: true`. |
 | `--share-responses` | Permit body reads for this connection. A read returns a JSON Pointer or up to 16 KiB of bytes. |
 | `--secret-env NAME=ENV_VAR` | Supply a declared secret at execution from a named process environment variable. |
